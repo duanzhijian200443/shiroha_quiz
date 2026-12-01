@@ -59,12 +59,14 @@ Smart uses local choice/fill keys and explicitly requested single short-answer
 text AI. Mixed uses the local keys and manual short-answer judgement. Full
 self-review reveals the reference for manual judgement. Typed IDs and content
 remain authoritative. Typed choice keys with multiple resolvable IDs permit
-selecting the full set. A legacy placeholder or a reference that cannot be
-represented completely as text can still be reviewed on screen. An absent or
-incomparable key, partial verdict or AI
-failure requires an explicit user decision. The user may correct either local
-or AI judgements before confirming. Blank or skipped items produce no attempt,
-review log or scheduling update.
+selecting the full set. Legacy fill answers containing a Markdown image or a
+visual placeholder require manual judgement. The same rule applies to either
+the stem or reference for text AI. Revealing a legacy subjective answer uses
+the existing renderer for its images and formulas. A stored placeholder remains
+visible when it is the only reference available. An absent or incomparable key,
+partial verdict or AI failure requires an explicit user decision. The user may
+correct either local or AI judgements before confirming. Blank or skipped items
+produce no attempt, review log or scheduling update.
 
 Next confirms final correctness and applies Good (3) for correct or Again (1)
 for incorrect by default. Optional manual rating exposes all four existing

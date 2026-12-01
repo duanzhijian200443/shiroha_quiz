@@ -43,6 +43,7 @@ import 'package:shiroha_quiz/ui/dependencies/ai_dependencies_scope.dart';
 import 'package:shiroha_quiz/ui/dependencies/practice_command_dependencies.dart';
 import 'package:shiroha_quiz/ui/models/practice_question_view.dart';
 import 'package:shiroha_quiz/ui/pages/practice_page.dart';
+import 'package:shiroha_quiz/ui/widgets/markdown_extensions.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 class _SpyAiService extends Fake implements AiService {
@@ -241,7 +242,11 @@ Future<void> pumpUntilLoaded(
           child: app));
   for (var frame = 0; frame < 60; frame++) {
     await tester.pump();
-    if (find.byType(CircularProgressIndicator).evaluate().isEmpty) {
+    if (find
+            .byKey(const ValueKey('practice-question-card'))
+            .evaluate()
+            .isNotEmpty ||
+        find.byType(CircularProgressIndicator).evaluate().isEmpty) {
       await tester.runAsync(
         () => Future<void>.delayed(const Duration(milliseconds: 25)),
       );
@@ -571,6 +576,92 @@ void main() {
       expect(keyFor(answer), isEmpty);
     }
   });
+
+  test('legacy text judgement preserves formulas and textual tables', () {
+    PracticeQuestionView legacy(String stem, String answer) =>
+        PracticeQuestionViewAdapter.fromLegacyQuestion(Question(
+            type: 3,
+            content: stem,
+            answer: answer,
+            createdAt: 0,
+            bankName: _bankName));
+    const math = r'\(x^2\)';
+    const table = '|a|b|\n|1|2|';
+    expect(legacy(math, table).canJudgeShortAnswerAsText, isTrue);
+    expect(legacy(table, math).comparableAnswer, math);
+    for (final missing in [
+      '见[图片]',
+      '[表格]',
+      '见 ![图](sandbox://practice/ref.png)'
+    ]) {
+      expect(legacy(missing, math).canJudgeShortAnswerAsText, isFalse);
+      expect(legacy(math, missing).comparableAnswer, isNull);
+    }
+    final typed = PracticeQuestionViewAdapter.fromPersisted(
+        TypedPersistedQuestion(
+            storageId: 'typed-literal',
+            bankName: _bankName,
+            createdAt: 0,
+            draft: QuestionDraftV2(
+                questionId: 'typed-literal',
+                kind: QuestionKind.shortAnswer,
+                stem: _text('[图片]'),
+                answer: ContentAnswer(content: _text('[图片]')))));
+    expect(typed.canJudgeShortAnswerAsText, isTrue);
+    expect(typed.comparableAnswer, '[图片]');
+  });
+
+  for (final type in [2, 3]) {
+    testWidgets(
+        'legacy image in ${type == 2 ? 'fill reference' : 'short-answer stem'} requires manual judgement',
+        (tester) async {
+      const diagram = '![图示](sandbox://practice/ref.png)';
+      final stub = _SpyAiService();
+      await tester.runAsync(() async {
+        final db = await DatabaseHelper.instance.database;
+        await db.insert('questions', {
+          'id': _storageIdA,
+          'bank_name': _bankName,
+          'type': type,
+          'content': type == 3 ? '按图作答 $diagram' : '给出结果',
+          'standard_answer': type == 2 ? diagram : '参考说明',
+          'created_at': 100
+        });
+        await db.insert('review_states', {'question_id': _storageIdA});
+      });
+      await pumpUntilLoaded(tester,
+          bankName: _bankName, immediate: true, ai: stub);
+      await tester.enterText(find.byType(TextField), '用户解答');
+      await settle(tester);
+      expect(find.text('提交给 AI 判题'), findsNothing);
+      await tester.tap(find.text('核对答案'));
+      await settle(tester);
+      expect(stub.practiceCalls, 0);
+      expect(stub.judgeAnswerCallCount, 0);
+      expect(find.text('请对照标准答案自评'), findsOneWidget);
+      expect(
+          find.byWidgetPredicate((widget) =>
+              widget is SandboxImageWidget &&
+              widget.uri.toString() == 'sandbox://practice/ref.png'),
+          findsOneWidget);
+      expect(
+          tester
+              .widget<FilledButton>(find.widgetWithText(FilledButton, '下一题'))
+              .onPressed,
+          isNull);
+      await tester.tap(find.widgetWithText(ChoiceChip, '正确'));
+      await settle(tester);
+      await tester.tap(find.text('下一题'));
+      await settle(tester);
+      await tester.runAsync(() async {
+        final db = await DatabaseHelper.instance.database;
+        expect((await db.query('answer_attempts')).single['correctness'], 1);
+        expect((await db.query('review_logs')).single['grade'], 3);
+        expect((await db.query('practice_confirmations')).single['original'],
+            'none');
+      });
+    });
+  }
 
   test('repair: automated judgement requires a complete readable reference',
       () {

@@ -7,6 +7,8 @@ import '../../domain/content/content_node.dart';
 import '../../domain/content/rich_content.dart';
 import '../../domain/content/rich_content_text_projection.dart';
 import '../../domain/question/question_draft_v2.dart';
+import '../../utils/content_normalizer.dart';
+import '../../utils/content_tokenizer.dart';
 
 /// Practice interaction kind projected from the underlying row.
 enum PracticeQuestionKind {
@@ -381,15 +383,31 @@ extension PracticeAnswerKey on PracticeQuestionView {
   bool get canJudgeShortAnswerAsText =>
       kind == PracticeQuestionKind.shortAnswer &&
       comparableAnswer != null &&
-      (isTyped ? _completeText(typedStem) != null : stemText.trim().isNotEmpty);
+      (isTyped
+          ? _completeText(typedStem) != null
+          : legacyStem.trim().isNotEmpty && !_usesLegacyVisual(legacyStem));
 
   /// Automated text judgement needs a complete textual reference. An image,
   /// fallback, or table can still be shown in full for user judgement.
-  String? get comparableAnswer => isTyped
-      ? _completeText(contentAnswer)
-      : isMeaningfulAnswer(legacyAnswer)
-          ? legacyAnswer
-          : null;
+  String? get comparableAnswer {
+    if (isTyped) return _completeText(contentAnswer);
+    if (!isMeaningfulAnswer(legacyAnswer) || _usesLegacyVisual(legacyAnswer)) {
+      return null;
+    }
+    return legacyAnswer;
+  }
+
+  bool _usesLegacyVisual(String source) {
+    if (!source.contains('[')) return false;
+    final tokens =
+        ContentTokenizer.tokenize(ContentNormalizer.normalizeForRender(source));
+    return tokens.any((token) => switch (token) {
+          ImageToken() => true,
+          TextToken(:final text) =>
+            text.contains('[图片]') || text.contains('[表格]'),
+          _ => false,
+        });
+  }
 
   String? _completeText(RichContent? content) {
     final nodes = content?.nodes;

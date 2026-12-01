@@ -1422,17 +1422,20 @@ class _PracticePageState extends State<PracticePage> {
 
   Widget _buildAnalysis(PracticeQuestionView view) {
     final colors = _practiceTheme.colorScheme;
+    final renderLegacyAnswer = _immediate && isSubjective && !view.isTyped;
     return _section(
       title: '答案与解析',
       icon: Icons.info_outline,
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        if (view.isTyped) ...[
+        if (view.isTyped || renderLegacyAnswer) ...[
           Text('正确答案:',
               style: TextStyle(
                   fontSize: 16,
                   color: colors.onSurface,
                   fontWeight: FontWeight.bold)),
           const SizedBox(height: 4),
+        ],
+        if (view.isTyped) ...[
           if (view.typedAnswer != null)
             RichContentRenderer(content: view.typedAnswer!, fontSize: 16)
           else
@@ -1452,11 +1455,14 @@ class _PracticePageState extends State<PracticePage> {
                     fontSize: 16,
                     color: _practiceTheme.colorScheme.onSurfaceVariant)),
         ] else ...[
-          Text('正确答案: ${view.legacyAnswer}',
-              style: TextStyle(
-                  fontSize: 16,
-                  color: colors.onSurface,
-                  fontWeight: FontWeight.bold)),
+          if (renderLegacyAnswer)
+            _buildMarkdown(view.legacyAnswer)
+          else
+            Text('正确答案: ${view.legacyAnswer}',
+                style: TextStyle(
+                    fontSize: 16,
+                    color: colors.onSurface,
+                    fontWeight: FontWeight.bold)),
           if ((view.legacyRawExplanation != null &&
                   view.legacyRawExplanation!.isNotEmpty) ||
               (view.legacyExplanation != null &&
