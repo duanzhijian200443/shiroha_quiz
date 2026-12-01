@@ -64,10 +64,17 @@ final class BatchPracticeRepository implements BatchPracticeStore {
           issue = BatchRecapSourceIssue.deleted;
         } else {
           try {
-            final question = (await materializeExactQuestions(
-                    txn, [item.questionId],
-                    maxIds: 1))
-                .single;
+            final questions = await materializeExactQuestions(
+                txn, [item.questionId],
+                maxIds: 1,
+                // Legacy rows have SQLite integer affinity, but the decoder
+                // needs actual integers. Typed rows use the sidecar authority.
+                acceptsRow: (row) =>
+                    row[QuestionV2PersistenceMapper
+                            .payloadSchemaVersionAlias] !=
+                        null ||
+                    (row['type'] is int && row['created_at'] is int));
+            final question = questions.single;
             if (question.practiceFingerprint == item.fingerprint) {
               source = PracticeQuestionViewAdapter.fromPersisted(question);
             } else {

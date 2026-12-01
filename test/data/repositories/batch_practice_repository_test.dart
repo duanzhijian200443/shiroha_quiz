@@ -309,6 +309,36 @@ void main() {
   });
 
   test(
+      'unreadable legacy integer fields leave each settled response accessible',
+      () async {
+    final questions = [await seed('bad-type'), await seed('bad-time')];
+    var round = await start(questions);
+    for (final item in round.items) {
+      round = await repo.edit(round, item.id, textAnswer('saved'));
+    }
+    round = await repo.freeze(round);
+    round = await repo.decide(round, round.items.first.id, true);
+    final completed = await repo.confirm(round);
+
+    await db.update('questions', {'type': 'corrupt'},
+        where: 'id=?', whereArgs: ['bad-type']);
+    await db.update('questions', {'created_at': 'corrupt'},
+        where: 'id=?', whereArgs: ['bad-time']);
+    final before = await db.rawQuery('SELECT total_changes()');
+    for (var i = 0; i < completed.items.length; i++) {
+      final recap = (await repo.readRecap(completed.id, position: i))!;
+      final item = recap.session.items[i];
+      expect(recap.sourceIssue, BatchRecapSourceIssue.unreadable);
+      expect(recap.source, isNull);
+      expect(item.payload, textAnswer('saved'));
+      expect(item.original, PracticeVerdict.incorrect);
+      expect(item.finalCorrect, i == 0);
+      expect(item.invalid, isFalse);
+    }
+    expect(await db.rawQuery('SELECT total_changes()'), before);
+  });
+
+  test(
       'forged review projections cannot conclude unsettled database work or switch target',
       () async {
     final q = await seed('short', type: 3);
@@ -374,6 +404,9 @@ void main() {
     expect(session.items.single.original, PracticeVerdict.correct);
     final completed = await repo.confirm(session);
     expect((await db.query('answer_attempts')).single['correctness'], 1);
+    // The typed source remains readable when its legacy type projection is bad.
+    await db.update('questions', {'type': 'corrupt'},
+        where: 'id=?', whereArgs: [storageId]);
     final matched = (await repo.readRecap(completed.id, position: 0))!;
     expect(matched.source?.answerText, 'B');
     expect(matched.source?.isTyped, true);
