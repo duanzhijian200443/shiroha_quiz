@@ -119,6 +119,11 @@
       "before": "    if (oldVersion < externalAccessSchemaVersion) {\n      await migrateExternalAccessToV35(db);\n    }\n",
       "after": "    if (oldVersion < externalAccessSchemaVersion) {\n      await migrateExternalAccessToV35(db);\n    }\n    if (oldVersion < externalStudyStatisticsSchemaVersion) {\n      await migrateExternalStudyStatisticsToV36(db);\n    }\n",
       "count": 1
+    },
+    {
+      "before": "  Future<Map<DateTime, int>> getHeatmapData() async {\n    final db = await database;\n",
+      "after": "  Future<Map<DateTime, int>> getHeatmapData() async {\n    final db = await database;\n    final localDate = await db\n        .rawQuery(\"SELECT date(0, 'unixepoch', 'localtime') AS local_date\");\n    if (localDate.single['local_date'] == null) {\n      // Some bundled SQLite builds omit localtime. Use the platform's local\n      // calendar for those builds, keeping the same review-log counts.\n      final rows = await db.rawQuery('''\n        SELECT CAST(review_time * 1000 AS INTEGER) AS review_time_ms,\n               COUNT(id) AS count\n        FROM review_logs\n        WHERE date(review_time, 'unixepoch') IS NOT NULL\n        GROUP BY review_time_ms\n      ''');\n      final heatmap = <DateTime, int>{};\n      for (final row in rows) {\n        final time =\n            DateTime.fromMillisecondsSinceEpoch(row['review_time_ms'] as int);\n        final day = DateTime(time.year, time.month, time.day);\n        final count = row['count'] as int;\n        heatmap.update(day, (total) => total + count, ifAbsent: () => count);\n      }\n      return heatmap;\n    }\n",
+      "count": 1
     }
   ],
   "lib/data/repositories/backup_snapshot_repository.dart": [
