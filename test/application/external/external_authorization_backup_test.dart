@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+import 'package:shiroha_quiz/core/database/batch_practice_v38_schema.dart';
 import 'package:shiroha_quiz/application/capabilities/capability.dart';
 import 'package:shiroha_quiz/application/external/external_authorization.dart';
 import 'package:shiroha_quiz/core/database/external_authorization_schema.dart';
@@ -122,7 +123,7 @@ void main() {
     final before = await authRows();
     final copyPath = p.join(h.temp.path, 'scrub.db');
     final snapshot = await snapshots.createSanitizedSnapshot(copyPath);
-    expect(snapshot.schemaVersion, 37);
+    expect(snapshot.schemaVersion, batchPracticeSchemaVersion);
     final copy = await databaseFactory.openDatabase(copyPath);
     try {
       for (final table in externalAuthorizationTables) {
@@ -222,7 +223,7 @@ void main() {
     expect(await authRows(), before);
     await restoring.commitPreparedRestore();
     h.db = await h.helper.database;
-    expect(await h.db.getVersion(), 37);
+    expect(await h.db.getVersion(), batchPracticeSchemaVersion);
     for (final table in externalAuthorizationTables) {
       expect(await h.db.query(table), isEmpty);
     }

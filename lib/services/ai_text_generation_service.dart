@@ -1,8 +1,9 @@
 import 'dart:convert';
 
-import '../application/practice/immediate_practice.dart';
 import 'package:flutter/foundation.dart';
 
+import '../application/practice/batch_practice_judgement.dart';
+import '../application/practice/immediate_practice.dart';
 import '../application/questions/question_write_mutation_command.dart';
 import '../data/models/ai_engine_profile.dart';
 import '../data/models/question_draft.dart';
@@ -81,24 +82,66 @@ class AiTextGenerationService {
           jsonResponse: true,
           timeout: const Duration(seconds: 15));
       if (raw.length > 8192) return failed;
-      final value = jsonDecode(raw);
-      if (value is! Map ||
-          value['feedback'] is! String ||
-          (value['feedback'] as String).length > 2048) {
-        return failed;
-      }
-      final verdict = switch (value['verdict']) {
-        'correct' => PracticeVerdict.correct,
-        'incorrect' => PracticeVerdict.incorrect,
-        'partial' => PracticeVerdict.partial,
-        _ => PracticeVerdict.failed,
-      };
-      return verdict == PracticeVerdict.failed
-          ? failed
-          : (verdict: verdict, feedback: value['feedback'] as String);
+      return _parsePracticeJudgement(jsonDecode(raw)) ?? failed;
     } catch (_) {
       return failed;
     }
+  }
+
+  /// Attempts one planned batch once. The caller persists successful IDs and
+  /// keeps missing IDs eligible for explicit retry or self-review.
+  Future<Map<String, PracticeJudgement>> judgePracticeBatch(
+      List<BatchPracticeInput> items) async {
+    final plan = planPracticeBatches(items);
+    if (plan.unbatchableIds.isNotEmpty || plan.batches.length != 1) {
+      return const {};
+    }
+    final batch = plan.batches.single;
+    try {
+      final profile = await _engineRepository.getActiveTextEngine();
+      if (profile == null) return const {};
+      final raw = await _apiClient.callText(
+          profile: profile,
+          systemPrompt: practiceBatchSystemPrompt,
+          prompt: encodePracticeBatch(batch),
+          maxTokens: practiceBatchOutputTokens(batch),
+          temperature: 0.2,
+          jsonResponse: true,
+          timeout: const Duration(seconds: 30));
+      if (raw.length > 8192 * batch.length) return const {};
+      final value = jsonDecode(raw);
+      if (value is! Map || value['results'] is! List) return const {};
+      final expected = batch.map((item) => item.itemId).toSet();
+      final seen = <String>{};
+      final results = <String, PracticeJudgement>{};
+      for (final row in value['results'] as List) {
+        if (row is! Map) continue;
+        final id = row['id'];
+        if (id is! String || !expected.contains(id)) continue;
+        if (!seen.add(id)) {
+          results.remove(id);
+          continue;
+        }
+        final judgement = _parsePracticeJudgement(row);
+        if (judgement != null) results[id] = judgement;
+      }
+      return results;
+    } catch (_) {
+      return const {};
+    }
+  }
+
+  PracticeJudgement? _parsePracticeJudgement(Object? value) {
+    if (value is! Map) return null;
+    final feedback = value['feedback'];
+    if (feedback is! String || feedback.length > 2048) return null;
+    final verdict = switch (value['verdict']) {
+      'correct' => PracticeVerdict.correct,
+      'incorrect' => PracticeVerdict.incorrect,
+      'partial' => PracticeVerdict.partial,
+      _ => null,
+    };
+    return verdict == null ? null : (verdict: verdict, feedback: feedback);
   }
 
   Future<List<QuestionDraft>> generateQuestions(

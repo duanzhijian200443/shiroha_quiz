@@ -14,6 +14,33 @@ closure) are COMPLETE. B0 itself added no migration or dependency changes. At
 that closure point the runtime schema was v23 because the additive
 AnswerAttempt migration followed the original B0-P0 v22 freeze.
 
+### Batch practice sessions, schema v38
+
+The sanitized profile database includes `batch_practice_sessions` and
+`batch_practice_items`. A session retains its bank and filter, ordered
+question references, cursor, revision, chosen strategy, rating setting and
+phase. Each item retains its original question fingerprint, saved answer,
+judgement progress and user decision. The same payload column becomes the
+submitted snapshot when the session enters review. Stable item IDs identify
+formal learning confirmations through the existing Attempt and receipt tables.
+Question references are soft so that removal or modification of a question
+preserves the rest of the session and the user's saved input.
+
+Portable validation checks the fixed order and cursor, decodes each answer
+against its modality, and checks judging state against the session phase and
+strategy. Every settled item must match its formal Attempt and confirmation.
+Deleting a source question preserves the Attempt and receipt. Explicit cleanup
+of all Attempts also removes their receipts and completed sessions. An in-flight AI request
+retains its internal UUID for matching replies.
+Recovery waits for an explicit retry or user judgement. Provider credentials,
+raw request/response envelopes and live callbacks stay outside the snapshot.
+
+The archive stays at package version 2, with existing version 1 reading rules.
+Valid v37 databases migrate in staging with empty batch tables and preserve
+the immediate draft, receipts and learning history. Earlier supported databases
+follow the same ordered DatabaseHelper migration chain. Portable checks complete
+before the live profile is replaced. Raw rollback uses the existing B0 policy.
+
 ### Bank practice confirmation, schema v37
 
 The profile database includes one editable `practice_pending` row per bank
@@ -82,7 +109,7 @@ be delivered together if exchange persistence is implemented.
 
 ### Current-state amendment: AnswerAttempt schema v26
 
-This amendment raised the runtime to v26; the current runtime is v34 as stated
+This amendment raised the runtime to v26; the current runtime is v38 as stated
 below. Staged v25 databases rebuild `answer_attempts` inside
 DatabaseHelper's upgrade transaction, preserving all rows and both indexes;
 only the modality CHECK gains `image`. Image payload v1 uses `source_file_id`
@@ -96,7 +123,7 @@ prior schema boundary.
 ### Current-state amendment: Answer Completion schema v28
 
 ANSWER-COMP-D1 implemented the frozen Answer Completion relation as the
-additive v28 schema; **the current runtime is v34**. `imported_question_sets` /
+additive v28 schema; **the current runtime is v38**. `imported_question_sets` /
 `imported_question_set_items` — with their constraints, bank lookup index and
 required relationship triggers — are durable INCLUDE state, protected by the
 existing strict schema validator and by B0 portable-data relationship
@@ -295,7 +322,7 @@ closure are both implemented; the successor document records the evidence.
 ### Historical amendment: AI Config schema v24
 
 At that amendment's closure, runtime and current-runtime backup fixtures used
-schema **v24**; the current runtime is v34 as stated above.
+schema **v24**; the current runtime is v38 as stated above.
 The four additive AI configuration tables (`ai_providers`, `ai_models`,
 `ai_model_capability_claims`, `ai_capability_bindings`) are authoritative
 INCLUDE state. None has a credential column. Legacy `ai_engines.api_key` and
@@ -351,7 +378,7 @@ schemaVersion  = SQLite PRAGMA user_version
 - `schemaVersion` versions the SQLite schema carried inside the snapshot.
 - The manifest carries both; compatibility checks for each are separate
   (§8).
-- Current runtime schema is **v34**: v27 added the derived ContentAsset
+- Current SQLite schema is **v38**. Version 27 added the derived ContentAsset
   reclamation-observation ledger, which the package excludes and scrubs like
   other derived state, and v28 is the additive durable `ImportedQuestionSet` /
   ordered-membership schema. v29 adds durable TrainingContent configuration;
@@ -359,7 +386,10 @@ schemaVersion  = SQLite PRAGMA user_version
   ImportTask event times and v32 durable generated Proposal originals, review,
   receipts and mappings. v33 adds non-secret external authorization metadata
   under SCRUB; v34 adds tagged external historical Origin under INCLUDE.
-  Both are governed by the amendments above.
+  Version 35 adds external access preferences and v36 adds study-statistics
+  egress policy. Both follow the external authorization SCRUB rules. Version
+  37 includes immediate pending answers and confirmation receipts. Version 38
+  includes batch sessions and their ordered items.
   v24 and v26 references below retain their
   historical amendment or compatibility-fixture meaning.
 
@@ -431,9 +461,7 @@ payloads, or user file bytes. Those bytes remain only inside
 ## 3. Portable snapshot — INCLUDE
 
 The sanitized SQLite snapshot must preserve all authoritative durable user
-state. The v24 amendment froze the INCLUDE set below; current runtime is v34
-and retains these authoritative rows, including `answer_attempts` with image
-modality and the v28 Answer Completion question-set rows:
+state. The v38 runtime retains the following authoritative rows.
 
 | Durable state | Current schema rows |
 |---|---|
@@ -445,6 +473,8 @@ modality and the v28 Answer Completion question-set rows:
 | Review / FSRS | `review_states` |
 | Review logs / learning history | `review_logs` |
 | AnswerAttempt / append-only answer history | `answer_attempts` |
+| Immediate practice and shared confirmations | `practice_pending`, `practice_confirmations`, `practice_preferences_v1` in `app_settings` |
+| Batch practice | `batch_practice_sessions` and `batch_practice_items`, including frozen answers and review progress |
 | Durable study statistics/history | `pomodoro_sessions`, `exam_papers`, `paper_questions` |
 | LibraryFile metadata | `library_files` |
 | Library Folder relations | `library_folders`, `library_file_folders` |
@@ -491,7 +521,7 @@ The package must never contain:
 - secrets.
 
 In the sanitized snapshot, all legacy/current credential columns must be in an
-empty/null safe state. For current schema v34 this includes at least:
+empty/null safe state. For schema v38 this includes at least:
 
 ```text
 ai_engines.api_key
@@ -1147,7 +1177,7 @@ B0 v0 explicitly excludes:
 - credential backup;
 - ParsedArtifact backup;
 - RAG cache backup;
-- future database schema migrations beyond the current runtime (v34);
+- future database schema migrations beyond the current runtime (v38);
 - DATA-MGMT destructive features;
 - UI redesign.
 
@@ -1206,7 +1236,7 @@ B0 .shiroha Backup / Restore — CLOSED / FROZEN
 The B0-V0 acceptance suite must cover:
 
 1. empty/fresh app export + restore;
-2. realistic populated current-schema v34 round trip;
+2. realistic populated current-schema v38 round trip;
 3. Questions + typed sidecars + `answer_attempts` preserved;
 4. FSRS/review history preserved;
 5. Library files + bytes/digests preserved;

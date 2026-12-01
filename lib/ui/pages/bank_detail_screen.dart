@@ -2,6 +2,7 @@ import 'answer_completion_screen.dart';
 import '../dependencies/answer_completion_dependencies_scope.dart';
 import 'package:flutter/material.dart';
 import 'practice_page.dart';
+import 'batch_practice_page.dart';
 import '../../application/study_activity/study_activity_contracts.dart';
 import '../../domain/study_activity/study_activity_values.dart';
 import '../study_activity/study_activity_route_binding.dart';
@@ -43,6 +44,7 @@ class BankDetailScreen extends StatefulWidget {
 }
 
 class _BankDetailScreenState extends State<BankDetailScreen> {
+  bool _batch = false;
   QuestionBankMutationCommand get _questionBankMutation =>
       widget.questionBankMutation ??
       QuestionBankMutationCommand(_requireQuestionBankMutationPersistence);
@@ -57,6 +59,16 @@ class _BankDetailScreenState extends State<BankDetailScreen> {
   }
 
   void _startPractice(BuildContext context, int? filterType) {
+    if (_batch) {
+      final command = widget.practiceCommands?.batch;
+      if (command == null) return;
+      Navigator.of(context).push(MaterialPageRoute<void>(
+          builder: (_) => BatchPracticePage(
+              bankName: widget.bankName,
+              filterType: filterType,
+              command: command)));
+      return;
+    }
     Navigator.push(
       context,
       MaterialPageRoute(
@@ -148,12 +160,27 @@ class _BankDetailScreenState extends State<BankDetailScreen> {
                           _BankDetailHeader(bankName: widget.bankName),
                           const _BankDetailSection(
                               title: '开始练习', subtitle: '智能规划，高效提升'),
+                          if (widget.practiceCommands?.batch != null)
+                            Padding(
+                              padding: const EdgeInsets.only(bottom: 12),
+                              child: SegmentedButton<bool>(
+                                segments: const [
+                                  ButtonSegment(
+                                      value: false, label: Text('即时答题')),
+                                  ButtonSegment(
+                                      value: true, label: Text('集中答题')),
+                                ],
+                                selected: {_batch},
+                                onSelectionChanged: (values) =>
+                                    setState(() => _batch = values.single),
+                              ),
+                            ),
                           _BankDetailActionCard(
                               key: const ValueKey('bank-practice-all'),
                               prominent: true,
                               icon: Icons.track_changes_rounded,
-                              title: '全类型自适应复习',
-                              subtitle: '智能混排，全面提升',
+                              title: _batch ? '全类型集中答题' : '全类型自适应复习',
+                              subtitle: _batch ? '自由作答，统一提交' : '智能混排，全面提升',
                               onTap: () => _startPractice(context, null)),
                           const SizedBox(height: DesignTokens.sectionGap),
                           const _BankDetailSection(

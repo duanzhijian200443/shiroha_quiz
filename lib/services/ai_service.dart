@@ -1,5 +1,6 @@
-import '../application/practice/immediate_practice.dart';
 import '../application/exam/exam_mutation_command.dart';
+import '../application/practice/batch_practice_judgement.dart';
+import '../application/practice/immediate_practice.dart';
 import '../data/models/question_draft.dart';
 import '../data/models/question_parse_mode.dart';
 import '../data/repositories/ai_engine_repository.dart';
@@ -75,6 +76,10 @@ class AiService {
           String question, String standardAnswer, String answer) =>
       _textGenerationService.judgePracticeText(
           question, standardAnswer, answer);
+
+  Future<Map<String, PracticeJudgement>> judgePracticeBatch(
+          List<BatchPracticeInput> items) =>
+      _textGenerationService.judgePracticeBatch(items);
 
   Future<String> judgeAnswer(
       String question, String standardAnswer, String userAnswer) async {

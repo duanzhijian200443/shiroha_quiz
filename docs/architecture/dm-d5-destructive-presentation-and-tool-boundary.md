@@ -37,7 +37,8 @@ current ParsedArtifact is cleaned up, the action is irreversible, and a B0
 export is recommended. Cancellation executes zero mutation.
 
 Profile clear-all keeps exactly one dialog. It states that this is a bulk
-purge of Questions, ReviewState, ReviewLog and AnswerAttempt, recommends a B0
+purge of Questions, ReviewState, ReviewLog, AnswerAttempt and fixed-list
+practice drafts/submitted answers, recommends a B0
 export, and states irreversibility. Failure copy is fixed and does not include
 an exception string. Destructive UI errors elsewhere use the same safe-copy
 rule; they never include raw exceptions, paths, storage keys or content.

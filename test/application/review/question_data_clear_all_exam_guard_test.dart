@@ -21,6 +21,22 @@ Future<void> _seedQuestionData(dynamic db, String questionId) async {
     'payload_schema_version': 2,
     'payload_json': '{"kind":"synthetic","version":2}',
   });
+  await db.insert('batch_practice_sessions', {
+    'id': 'session-$questionId',
+    'bank': 'bank-$questionId',
+    'filter_type': -1,
+    'strategy': 'self',
+    'manual_rating': 0,
+  });
+  await db.insert('batch_practice_items', {
+    'id': 'item-$questionId',
+    'session_id': 'session-$questionId',
+    'position': 0,
+    'question_id': questionId,
+    'fingerprint': 'a' * 64,
+    'modality': 'text',
+    'payload': '{"version":1,"kind":"text","text":"draft"}',
+  });
   await db.insert('review_states', <String, Object?>{
     'question_id': questionId,
     'state': 0,
@@ -111,6 +127,9 @@ Future<void> _expectQuestionDataPresent(
   List<String> questionIds,
 ) async {
   expect(
+      (await db.query('batch_practice_items')).map((row) => row['question_id']),
+      unorderedEquals(questionIds));
+  expect(
     (await db.query('questions')).map((row) => row['id']),
     unorderedEquals(questionIds),
   );
@@ -137,6 +156,8 @@ Future<void> _expectQuestionDataPresent(
 }
 
 Future<void> _expectQuestionDataPurged(dynamic db) async {
+  expect(await db.query('batch_practice_items'), isEmpty);
+  expect(await db.query('batch_practice_sessions'), isEmpty);
   expect(await db.query('questions'), isEmpty);
   expect(await db.query('question_v2_payloads'), isEmpty);
   expect(await db.query('review_states'), isEmpty);

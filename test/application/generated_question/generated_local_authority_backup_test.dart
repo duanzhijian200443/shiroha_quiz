@@ -2,6 +2,7 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:uuid/uuid.dart';
+import 'package:shiroha_quiz/core/database/batch_practice_v38_schema.dart';
 import 'package:shiroha_quiz/application/backup/backup_restore_coordinator.dart';
 import 'package:shiroha_quiz/application/backup/backup_restore_gate.dart';
 import 'package:shiroha_quiz/application/generated_question/generated_local_authority.dart';
@@ -119,7 +120,7 @@ void main() {
     await backup.exportTo(path);
     final manifest = await BackupArchiveIo.readManifestOnly(path);
     expect(manifest.packageVersion, 2);
-    expect(manifest.schemaVersion, 37);
+    expect(manifest.schemaVersion, batchPracticeSchemaVersion);
     await backup.prepareRestore(path);
     expect(oldSession.isCurrent, isTrue); // Staging is not a restore/approval.
     await backup.commitPreparedRestore();

@@ -151,9 +151,6 @@ final class PracticeConfirmationRepository
           answer.payload == null) {
         throw _conflict;
       }
-      final state = await txn.query('review_states',
-          where: 'question_id=?', whereArgs: [answer.questionId]);
-      final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
       final attempt = AnswerAttempt(
           attemptId: id,
           questionId: answer.questionId,
@@ -163,35 +160,53 @@ final class PracticeConfirmationRepository
           correctness: correct,
           answeredAt: answer.answeredAt,
           durationMs: answer.durationMs);
-      await txn.insert('answer_attempts', attempt.toMap());
-      final next =
-          calculatePracticeReviewState(state.singleOrNull ?? {}, grade, now);
-      if (state.isEmpty) {
-        // Legacy wrong-book entries may have only an incorrect attempt.
-        await txn.insert(
-            'review_states', {'question_id': answer.questionId, ...next});
-      } else {
-        await txn.update('review_states', next,
-            where: 'question_id=?', whereArgs: [answer.questionId]);
-      }
-      await txn.insert('review_logs', {
-        'id': id,
-        'question_id': answer.questionId,
-        'grade': grade,
-        'llm_score': 0.0,
-        'review_time': now,
-        'duration_ms': 0
-      });
-      await txn.insert('practice_confirmations', {
-        'attempt_id': id,
-        'revision': revision,
-        'grade': grade,
-        'strategy': answer.strategy.name,
-        'original': answer.original.name,
-        'feedback': answer.feedback
-      });
+      await writePracticeConfirmation(txn, attempt,
+          revision: revision,
+          grade: grade,
+          strategy: answer.strategy,
+          original: answer.original,
+          feedback: answer.feedback);
       await txn.delete('practice_pending', where: 'id=?', whereArgs: [id]);
       return true;
     });
   }
+}
+
+/// Records one formal practice result inside its owning session transaction.
+Future<void> writePracticeConfirmation(Transaction txn, AnswerAttempt attempt,
+    {required int revision,
+    required int grade,
+    required PracticeStrategy strategy,
+    required PracticeVerdict original,
+    required String feedback}) async {
+  final questionId = attempt.questionId;
+  final state = await txn
+      .query('review_states', where: 'question_id=?', whereArgs: [questionId]);
+  final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+  final next =
+      calculatePracticeReviewState(state.singleOrNull ?? {}, grade, now);
+  await txn.insert('answer_attempts', attempt.toMap());
+  if (state.isEmpty) {
+    // Legacy wrong-book entries may have only an incorrect attempt.
+    await txn.insert('review_states', {'question_id': questionId, ...next});
+  } else {
+    await txn.update('review_states', next,
+        where: 'question_id=?', whereArgs: [questionId]);
+  }
+  await txn.insert('review_logs', {
+    'id': attempt.attemptId,
+    'question_id': questionId,
+    'grade': grade,
+    'llm_score': 0.0,
+    'review_time': now,
+    'duration_ms': 0
+  });
+  await txn.insert('practice_confirmations', {
+    'attempt_id': attempt.attemptId,
+    'revision': revision,
+    'grade': grade,
+    'strategy': strategy.name,
+    'original': original.name,
+    'feedback': feedback
+  });
 }

@@ -1,3 +1,4 @@
+import '../../application/practice/batch_practice.dart';
 import '../../application/practice/immediate_practice.dart';
 import '../../application/practice/practice_session_mutation_command.dart';
 import '../../application/practice/record_answer_attempt_command.dart';
@@ -16,6 +17,7 @@ import '../../application/questions/question_write_mutation_command.dart';
 final class PracticeCommandDependencies {
   const PracticeCommandDependencies({
     this.immediate,
+    this.batch,
     required this.questionMutation,
     required this.practiceSessionMutation,
     required this.questionWriteMutation,
@@ -23,6 +25,7 @@ final class PracticeCommandDependencies {
   });
 
   final ImmediatePracticeCommand? immediate;
+  final BatchPracticeCommand? batch;
 
   /// Legacy question delete/update authority.
   final QuestionMutationCommand questionMutation;

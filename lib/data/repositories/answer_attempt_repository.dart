@@ -56,9 +56,12 @@ final class AnswerAttemptRepository
     return (rows.first['count'] as num?)?.toInt() ?? 0;
   }
 
-  /// Clears all answer attempt data. Used exclusively by [clearAllData].
+  /// Clears formal attempts and completed practice snapshots that refer to them.
   Future<void> clearAllData() async {
     final db = await _db;
-    await db.delete('answer_attempts');
+    await db.transaction((txn) async {
+      await txn.delete('batch_practice_sessions', where: "phase = 'completed'");
+      await txn.delete('answer_attempts');
+    });
   }
 }

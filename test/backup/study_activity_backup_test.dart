@@ -1,4 +1,8 @@
+import 'package:shiroha_quiz/data/repositories/answer_attempt_repository.dart';
+import 'package:shiroha_quiz/core/database/batch_practice_v38_schema.dart';
 import 'package:shiroha_quiz/application/practice/immediate_practice.dart';
+import 'package:shiroha_quiz/application/practice/batch_practice.dart';
+import 'package:shiroha_quiz/data/repositories/batch_practice_repository.dart';
 import 'package:shiroha_quiz/data/repositories/practice_confirmation_repository.dart';
 import 'package:shiroha_quiz/data/repositories/exact_question_materializer.dart';
 import 'package:shiroha_quiz/domain/attempt/answer_attempt.dart';
@@ -112,6 +116,314 @@ void main() {
     return result;
   }
 
+  Future<void> seedBatchReview(Database db) async {
+    await db.insert('questions', {
+      'id': 'live-choice',
+      'bank_name': 'B',
+      'type': 0,
+      'content': 'Synthetic choice',
+      'options': '["One","Two"]',
+      'standard_answer': 'A',
+      'created_at': 100,
+    });
+    final choice =
+        (await materializeExactQuestions(db, ['live-choice'], maxIds: 1))
+            .single;
+    await db.insert('batch_practice_sessions', {
+      'id': 'session',
+      'bank': 'B',
+      'filter_type': -1,
+      'strategy': 'smart',
+      'manual_rating': 0,
+      'phase': 'review',
+      'current_index': 1,
+      'revision': 5,
+    });
+    // A soft question reference also survives deletion of its source question.
+    for (final item in [
+      {
+        'id': 'one',
+        'position': 0,
+        'original': 'correct',
+        'ai_state': 'done',
+        'feedback': 'Synthetic',
+        'final_correct': 0
+      },
+      {
+        'id': 'two',
+        'position': 1,
+        'ai_state': 'sending',
+        'ticket': '5bf032ef-b1cb-47a6-a00f-cd4a1b809734'
+      },
+      {
+        'id': 'three',
+        'position': 2,
+        'original': 'failed',
+        'ai_state': 'failed',
+        'feedback': 'Synthetic failure'
+      },
+      {'id': 'four', 'position': 3, 'invalid': 1}
+    ]) {
+      await db.insert('batch_practice_items', {
+        ...item,
+        'session_id': 'session',
+        'question_id': 'source-${item['id']}',
+        'fingerprint': 'a' * 64,
+        'modality': 'text',
+        'answered_at': 123,
+        'payload': AnswerAttemptPayload.text(
+            text: 'Synthetic draft ${item['position']}'),
+      });
+    }
+    await db.insert('batch_practice_items', {
+      'id': 'five',
+      'session_id': 'session',
+      'position': 4,
+      'question_id': choice.storageId,
+      'fingerprint': choice.practiceFingerprint,
+      'modality': 'choice',
+      'answered_at': 123,
+      'payload': AnswerAttemptPayload.legacyChoice(labels: ['A']),
+      'original': 'correct',
+      'final_correct': 1,
+    });
+  }
+
+  test(
+      'v38 portable restore preserves batch drafts, review progress and outstanding requests',
+      () async {
+    final db = await helper.database;
+    await seedBatchReview(db);
+    await db.insert('batch_practice_sessions', {
+      'id': 'editing',
+      'bank': 'drafts',
+      'filter_type': 2,
+      'strategy': 'mixed',
+      'manual_rating': 1,
+    });
+    await db.insert('batch_practice_items', {
+      'id': 'draft',
+      'session_id': 'editing',
+      'position': 0,
+      'question_id': 'edited-source',
+      'fingerprint': 'b' * 64,
+      'modality': 'text',
+      'payload': AnswerAttemptPayload.text(text: 'Edited'),
+      'answered_at': 456
+    });
+    final beforeSessions =
+        await db.query('batch_practice_sessions', orderBy: 'id');
+    final beforeItems = await db.query('batch_practice_items', orderBy: 'id');
+    final archive = p.join(temp.path, 'batch.shiroha');
+    await runtime().exportTo(archive);
+    final manifest = await BackupArchiveIo.readManifestOnly(archive);
+    expect(manifest.packageVersion, 2);
+    expect(manifest.schemaVersion, batchPracticeSchemaVersion);
+    await db.delete('batch_practice_sessions');
+    expect(await db.query('batch_practice_items'), isEmpty);
+    final restoring = runtime();
+    await restoring.prepareRestore(archive);
+    expect(await db.query('batch_practice_sessions'), isEmpty);
+    await restoring.commitPreparedRestore();
+    final restored = await helper.database;
+    expect(await restored.query('batch_practice_sessions', orderBy: 'id'),
+        beforeSessions);
+    expect(await restored.query('batch_practice_items', orderBy: 'id'),
+        beforeItems);
+    expect(await restored.query('answer_attempts'), isEmpty);
+    expect(await restored.query('review_logs'), isEmpty);
+    expect(await restored.query('practice_confirmations'), isEmpty);
+  });
+
+  test(
+      'v37 archive migrates in staging and retains immediate answers and receipts',
+      () async {
+    final db = await helper.database;
+    await db.insert('questions', {
+      'id': 'q',
+      'bank_name': 'ordinary',
+      'type': 2,
+      'content': 'Synthetic',
+      'options': '[]',
+      'standard_answer': 'One',
+      'created_at': 100
+    });
+    final question =
+        (await materializeExactQuestions(db, ['q'], maxIds: 1)).single;
+    PendingPracticeAnswer answer(String id) => PendingPracticeAnswer(
+        id: id,
+        bank: 'ordinary',
+        filterType: 2,
+        questionId: 'q',
+        fingerprint: question.practiceFingerprint,
+        revision: 1,
+        modality: AnswerAttemptModality.text,
+        payload: AnswerAttemptPayload.text(text: 'One'),
+        strategy: PracticeStrategy.mixed,
+        revealed: true,
+        original: PracticeVerdict.correct,
+        feedback: '',
+        finalCorrect: true,
+        answeredAt: 100);
+    final immediate = ImmediatePracticeCommand(
+        PracticeConfirmationRepository(helper.database));
+    final settled = answer('settled');
+    await immediate.save(settled);
+    await immediate.confirm(settled);
+    final waiting = answer('waiting');
+    await immediate.save(waiting);
+    final path = p.join(temp.path, 'real-v37.db');
+    await snapshots.createSanitizedSnapshot(path);
+    final legacy = await databaseFactory.openDatabase(path);
+    await legacy.execute('DROP TABLE batch_practice_items');
+    await legacy.execute('DROP TABLE batch_practice_sessions');
+    await legacy.setVersion(37);
+    await legacy.close();
+    final archive = await package(path, 37, 'pre-batch');
+    await immediate.discard(waiting.id, 1);
+    await seedBatchReview(db);
+    final restoring = runtime();
+    await restoring.prepareRestore(archive);
+    expect(await immediate.pending(waiting.bank, waiting.filterType), isNull);
+    expect(await db.query('batch_practice_sessions'), hasLength(1));
+    await restoring.commitPreparedRestore();
+    final restored = await helper.database;
+    expect(await restored.getVersion(), batchPracticeSchemaVersion);
+    expect(await restored.query('batch_practice_sessions'), isEmpty);
+    expect(await restored.query('batch_practice_items'), isEmpty);
+    final resumed = ImmediatePracticeCommand(
+        PracticeConfirmationRepository(helper.database));
+    expect((await resumed.pending(waiting.bank, waiting.filterType))?.id,
+        waiting.id);
+    expect(await resumed.confirm(settled), (grade: 3, newlySettled: false));
+    expect(await restored.query('answer_attempts'), hasLength(1));
+    expect(await restored.query('review_logs'), hasLength(1));
+  });
+
+  test('staged pre-v38 database cannot supply pre-existing batch answers',
+      () async {
+    final live = await helper.database;
+    await seedBatchReview(live);
+    final path = p.join(temp.path, 'mismatched-version.db');
+    await snapshots.createSanitizedSnapshot(path);
+    final candidate = await databaseFactory.openDatabase(path);
+    await candidate.setVersion(37);
+    await candidate.close();
+    final archive = await package(path, 37, 'mismatched-version');
+    await expectLater(runtime().prepareRestore(archive), _invalid);
+    expect(await live.getVersion(), batchPracticeSchemaVersion);
+    expect(await live.query('batch_practice_items'), hasLength(5));
+  });
+
+  for (final corrupt in {
+    'order': "DELETE FROM batch_practice_items WHERE position=1",
+    'cursor': "UPDATE batch_practice_sessions SET current_index=10",
+    'unexpected schema object':
+        "CREATE INDEX unexpected_batch_feedback ON batch_practice_items(feedback)",
+    'payload': "UPDATE batch_practice_items SET payload='{}' WHERE position=0",
+    'unknown choice':
+        '''UPDATE batch_practice_items SET payload='{"version":1,"kind":"legacy_choice","labels":["Z"]}' WHERE position=4''',
+    'extra payload field':
+        '''UPDATE batch_practice_items SET payload='{"version":1,"kind":"text","text":"answer","extra":"x"}' WHERE position=3''',
+    'repeated choice':
+        '''UPDATE batch_practice_items SET payload='{"version":1,"kind":"legacy_choice","labels":["A","A"]}' WHERE position=4''',
+    'strategy': "UPDATE batch_practice_sessions SET strategy='mixed'",
+    'phase': "UPDATE batch_practice_sessions SET phase='completed'"
+  }.entries) {
+    test('v38 refuses invalid batch ${corrupt.key} before live swap', () async {
+      final live = await helper.database;
+      await seedBatchReview(live);
+      final path = p.join(temp.path, 'rejected.db');
+      await snapshots.createSanitizedSnapshot(path);
+      final candidate = await databaseFactory.openDatabase(path);
+      await candidate.execute(corrupt.value);
+      await candidate.close();
+      final archive =
+          await package(path, batchPracticeSchemaVersion, 'corrupt-batch');
+      final before =
+          await live.query('batch_practice_items', orderBy: 'position');
+      await expectLater(runtime().prepareRestore(archive), _invalid);
+      expect(await live.query('batch_practice_items', orderBy: 'position'),
+          before);
+      expect(await live.query('answer_attempts'), isEmpty);
+    });
+  }
+
+  test('completed batch restore replays once and rejects a mismatched receipt',
+      () async {
+    final db = await helper.database;
+    await db.insert('questions', {
+      'id': 'fill',
+      'bank_name': 'B',
+      'type': 2,
+      'content': 'Synthetic fill',
+      'options': '[]',
+      'standard_answer': 'One',
+      'created_at': 100,
+    });
+    final repo = BatchPracticeRepository(helper.database);
+    var session = await repo.start(
+        'B',
+        2,
+        batchPracticeCandidates(
+            await materializeExactQuestions(db, ['fill'], maxIds: 1)),
+        (strategy: PracticeStrategy.mixed, manualRating: false));
+    final itemId = session.items.single.id;
+    session = await repo.edit(
+        session, itemId, AnswerAttemptPayload.text(text: 'Two'));
+    session = await repo.freeze(session);
+    expect(session.items.single.original, PracticeVerdict.incorrect);
+    session = await repo.decide(session, itemId, true);
+    session = await repo.confirm(session);
+    expect(session.phase, BatchPracticePhase.completed);
+
+    // Removing the source preserves formal history and its completed card.
+    await db.delete('questions', where: 'id=?', whereArgs: ['fill']);
+    final good = p.join(temp.path, 'completed.shiroha');
+    await runtime().exportTo(good);
+    final badPath = p.join(temp.path, 'bad-receipt.db');
+    await snapshots.createSanitizedSnapshot(badPath);
+    final badDb = await databaseFactory.openDatabase(badPath);
+    await badDb.update('practice_confirmations', {'grade': 1},
+        where: 'attempt_id=?', whereArgs: [itemId]);
+    await badDb.close();
+    final bad =
+        await package(badPath, batchPracticeSchemaVersion, 'bad-receipt');
+    await expectLater(runtime().prepareRestore(bad), _invalid);
+    expect((await db.query('practice_confirmations')).single['grade'], 3);
+
+    final missing = await databaseFactory.openDatabase(badPath);
+    await missing.delete('practice_confirmations');
+    await missing.delete('answer_attempts');
+    await missing.close();
+    final missingAttempt =
+        await package(badPath, batchPracticeSchemaVersion, 'missing-attempt');
+    await expectLater(runtime().prepareRestore(missingAttempt), _invalid);
+    expect((await db.query('answer_attempts')).single['attempt_id'], itemId);
+
+    final restoring = runtime();
+    await restoring.prepareRestore(good);
+    await restoring.commitPreparedRestore();
+    final reopened = BatchPracticeRepository(helper.database);
+    final loaded = (await reopened.load('B', 2))!;
+    expect(
+        (await reopened.confirm(loaded)).phase, BatchPracticePhase.completed);
+    final restored = await helper.database;
+    expect(
+        (await restored.query('answer_attempts')).single['attempt_id'], itemId);
+    final receipt = (await restored.query('practice_confirmations')).single;
+    expect(receipt['attempt_id'], itemId);
+    expect(receipt['grade'], 3);
+    expect(receipt['original'], 'incorrect');
+
+    await seedBatchReview(restored);
+    await AnswerAttemptRepository(databaseHelper: helper).clearAllData();
+    expect(await reopened.load('B', 2), isNull);
+    expect((await reopened.load('B', -1))!.phase, BatchPracticePhase.review);
+    expect(await restored.query('answer_attempts'), isEmpty);
+    expect(await restored.query('practice_confirmations'), isEmpty);
+  });
+
   test('P1 v36 migration, rollback, archive restore and duplicate confirmation',
       () async {
     var db = await helper.database;
@@ -125,12 +437,14 @@ void main() {
       'created_at': 100
     });
     await db.insert('review_states', {'question_id': 'synthetic-p1'});
+    await db.execute('DROP TABLE batch_practice_items');
+    await db.execute('DROP TABLE batch_practice_sessions');
     await db.execute('DROP TABLE practice_confirmations');
     await db.execute('DROP TABLE practice_pending');
     await db.setVersion(36);
     await helper.close();
     db = await helper.database;
-    expect(await db.getVersion(), 37);
+    expect(await db.getVersion(), batchPracticeSchemaVersion);
     expect(await db.query('practice_pending'), isEmpty);
     var command = ImmediatePracticeCommand(
         PracticeConfirmationRepository(helper.database));
