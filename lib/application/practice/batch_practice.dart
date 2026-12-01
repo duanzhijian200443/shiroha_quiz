@@ -19,6 +19,10 @@ final class BatchPracticeEmpty implements Exception {
   const BatchPracticeEmpty();
 }
 
+final class BatchPracticeConflict extends StateError {
+  BatchPracticeConflict() : super('集中练习已变化，请重新打开');
+}
+
 final class BatchPracticeItem {
   const BatchPracticeItem({
     required this.id,
@@ -165,6 +169,10 @@ class BatchPracticeCommand {
         if (saved != null) return saved;
         return _start(bank, filter);
       });
+
+  /// Reconcile an existing screen without starting a round after a purge.
+  Future<BatchPracticeSession?> loadExisting(BatchPracticeSession session) =>
+      _mutate(() => _store.load(session.bank, session.filterType));
 
   Future<BatchPracticeSession> restart(BatchPracticeSession session) =>
       _mutate(() {

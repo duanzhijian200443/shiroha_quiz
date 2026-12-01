@@ -33,7 +33,7 @@ final class BatchPracticeRepository implements BatchPracticeStore {
 
   // A callback bound to the old composition cannot acquire the restored DB.
   final Future<Database> _database;
-  StateError get _conflict => StateError('集中练习已变化，请重新打开');
+  BatchPracticeConflict get _conflict => BatchPracticeConflict();
 
   @override
   Future<BatchPracticeSession?> load(String bank, int filter) async {

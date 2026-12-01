@@ -99,6 +99,17 @@ the answers. Reopening a session restores its phase and position. Starting a
 new round explicitly replaces a completed session. Profile’s explicit global
 question-data purge clears sessions and answers in its guarded transaction.
 
+When saving an edit encounters a newer session revision or an unavailable
+source question, the screen keeps its latest local input, including a cleared
+answer or changed selections. The user can select and copy this input and
+compare it with the saved answer for the original item. Reapplying a draft
+requires an explicit action against the displayed revision of the same
+answering round, item and source fingerprint. A further conflict requires a
+new comparison. Submitted, replaced, removed and invalid items cannot receive
+the draft. Comparing progress never starts a round, sends answers or settles
+learning records. Other save failures allow a normal retry. A draft displayed
+as unsaved is held on screen until discarded, saved or the process ends.
+
 Content and local keys use the same typed/legacy authority as immediate
 practice. When a source question changes or disappears, its position retains the entered
 answer and shows the item as unavailable. Settlement skips that item.
