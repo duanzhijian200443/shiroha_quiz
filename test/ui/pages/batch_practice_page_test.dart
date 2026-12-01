@@ -163,6 +163,7 @@ void main() {
         tester.widget<EditableText>(find.byType(EditableText)).controller.text,
         '离线作答');
     await _tap(tester, find.text('统一提交'));
+    await _wait(tester, () => find.text('确认提交').evaluate().isNotEmpty);
     await tester.pumpAndSettle();
     await _tap(tester, find.text('确认提交'));
     await _wait(tester, () => find.text('标准答案').evaluate().isNotEmpty);
@@ -225,6 +226,7 @@ void main() {
     await _tap(tester, tiles.first);
     await _tap(tester, tiles.last);
     await _tap(tester, find.text('统一提交'));
+    await _wait(tester, () => find.text('确认提交').evaluate().isNotEmpty);
     await tester.pumpAndSettle();
     await _tap(tester, find.text('确认提交'));
     await _wait(tester, () => find.text('原判：正确').evaluate().isNotEmpty);
@@ -242,6 +244,95 @@ void main() {
     });
   });
 
+  testWidgets('submission counts the last edit and can jump to a valid blank',
+      (tester) async {
+    await tester.runAsync(() async {
+      final extra = {
+        ..._questions.last.toMap(),
+        'id': 'removed',
+        'created_at': 3
+      };
+      await db.insert('questions', extra);
+      await command.open(_bank, null);
+      await db.delete('questions', where: 'id=?', whereArgs: ['removed']);
+    });
+    await renderPage(tester);
+    await tester.enterText(find.byType(TextFormField), '刚填的作答');
+    await _tap(tester, find.text('统一提交'));
+    await _wait(
+        tester,
+        () =>
+            find.textContaining('已答 1 题，未答 1 题，已失效 1 题').evaluate().isNotEmpty);
+    await _tap(tester, find.text('返回首道未答题'));
+    await _wait(
+        tester, () => find.text('第 2 / 3 题 · 未答').evaluate().isNotEmpty);
+    expect(find.text('标准答案'), findsNothing);
+    expect(sends, isEmpty);
+    await tester.runAsync(() async {
+      final s = await command.open(_bank, null);
+      expect(s.phase, BatchPracticePhase.answering);
+      expect(s.items.first.payload, AnswerAttemptPayload.text(text: '刚填的作答'));
+      expect(await db.query('answer_attempts'), isEmpty);
+    });
+  });
+
+  testWidgets('card jumps to missing manual grade and unlocks settlement',
+      (tester) async {
+    await tester.runAsync(() async {
+      var s = await command.open(_bank, null);
+      s = await command.configure(s, PracticeStrategy.self, true);
+      for (final item in s.items) {
+        s = await command.edit(
+            s, item.id, AnswerAttemptPayload.text(text: '作答'));
+      }
+      s = await command.freeze(s);
+      s = await command.decide(s, s.items.first.id, true, manualGrade: 3);
+      await command.decide(s, s.items.last.id, true);
+    });
+    await renderPage(tester);
+    final confirm = find.widgetWithText(FilledButton, '确认全部结果并结算');
+    expect(tester.widget<FilledButton>(confirm).onPressed, isNull);
+    await _tap(tester, find.byTooltip('答题卡'));
+    await tester.pumpAndSettle();
+    expect(find.text('2 · 正确 · 待评级'), findsOneWidget);
+    await _tap(tester, find.text('前往首道待处理题（第 2 题）'));
+    await _wait(
+        tester, () => find.text('第 2 / 2 题 · 正确 · 待评级').evaluate().isNotEmpty);
+    await _tap(tester, find.widgetWithText(ChoiceChip, '困难'));
+    await _wait(
+        tester, () => tester.widget<FilledButton>(confirm).onPressed != null);
+    await _tap(tester, confirm);
+    await _wait(tester, () => find.text('本次练习已结算').evaluate().isNotEmpty);
+    await tester.runAsync(() async {
+      expect(
+          (await db.query('review_logs', orderBy: 'question_id'))
+              .map((r) => r['grade']),
+          [3, 2]);
+    });
+    expect(sends, isEmpty);
+  });
+
+  testWidgets('oversized frozen answer offers self-review after reopen',
+      (tester) async {
+    strategy = PracticeStrategy.smart;
+    await tester.runAsync(() async {
+      var s = await command.open(_bank, null);
+      s = await command.edit(
+          s, s.items.first.id, AnswerAttemptPayload.text(text: '汉' * 3000));
+      await command.freeze(s);
+    });
+    await renderPage(tester);
+    await tester.scrollUntilVisible(find.textContaining('超出单次 AI 判题预算'), 450,
+        scrollable: find.byType(Scrollable).last);
+    expect(find.textContaining('超出单次 AI 判题预算'), findsOneWidget);
+    expect(find.text('批量 AI 判题'), findsNothing);
+    expect(find.text('重试未完成的 AI 判题'), findsNothing);
+    final correct = find.widgetWithText(ChoiceChip, '正确');
+    await _tap(tester, correct);
+    await _wait(tester, () => tester.widget<ChoiceChip>(correct).selected);
+    expect(sends, isEmpty);
+  });
+
   testWidgets(
       'restoring frozen or failed AI review never sends until explicit confirmation',
       (tester) async {
@@ -253,6 +344,7 @@ void main() {
         tester, () => find.text('第 2 / 2 题 · 未答').evaluate().isNotEmpty);
     await tester.enterText(find.byType(TextFormField), '作答乙');
     await _tap(tester, find.text('统一提交'));
+    await _wait(tester, () => find.text('确认提交').evaluate().isNotEmpty);
     await tester.pumpAndSettle();
     await _tap(tester, find.text('确认提交'));
     final send = find.text('批量 AI 判题');

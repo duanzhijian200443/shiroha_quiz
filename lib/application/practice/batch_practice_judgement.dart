@@ -54,6 +54,13 @@ bool _fits(List<BatchPracticeInput> items) {
   return input + output <= _contextBudget;
 }
 
+/// Checks whether one complete item can fit in an otherwise empty request.
+/// The cheap length check avoids encoding a very large frozen answer.
+bool fitsPracticeItemBudget(BatchPracticeInput item) =>
+    [item.itemId, item.question, item.standardAnswer, item.answer]
+        .every((field) => field.length <= _contextBudget) &&
+    _fits([item]);
+
 /// Preserves source order and whole inputs. A duplicated ID is ambiguous at
 /// every occurrence, including when its copies would land in separate batches.
 PracticeBatchPlan planPracticeBatches(List<BatchPracticeInput> items) {
@@ -72,8 +79,7 @@ PracticeBatchPlan planPracticeBatches(List<BatchPracticeInput> items) {
       item.standardAnswer,
       item.answer
     ];
-    if (fields.any((v) => v.length > _contextBudget || v.trim().isEmpty) ||
-        !_fits([item])) {
+    if (!fitsPracticeItemBudget(item) || fields.any((v) => v.trim().isEmpty)) {
       rejected.add(item.itemId);
       continue;
     }

@@ -194,6 +194,30 @@ void main() {
       () async {
     final db = await helper.database;
     await seedBatchReview(db);
+    for (final (index, previousFailure) in [false, true].indexed) {
+      final id = 'oversize-$index';
+      await db.insert('questions', {
+        'id': id,
+        'type': 3,
+        'content': 'Question',
+        'standard_answer': 'Reference',
+        'created_at': 100,
+        'bank_name': 'B'
+      });
+      final question =
+          (await materializeExactQuestions(db, [id], maxIds: 1)).single;
+      await db.insert('batch_practice_items', {
+        'id': id,
+        'session_id': 'session',
+        'position': 5 + index,
+        'question_id': id,
+        'fingerprint': question.practiceFingerprint,
+        'modality': 'text',
+        'payload': AnswerAttemptPayload.text(text: '汉' * 3000),
+        'answered_at': 123,
+        if (previousFailure) ...{'original': 'failed', 'ai_state': 'failed'}
+      });
+    }
     await db.insert('batch_practice_sessions', {
       'id': 'editing',
       'bank': 'drafts',
@@ -233,6 +257,14 @@ void main() {
     expect(await restored.query('answer_attempts'), isEmpty);
     expect(await restored.query('review_logs'), isEmpty);
     expect(await restored.query('practice_confirmations'), isEmpty);
+    final saved =
+        (await BatchPracticeRepository(helper.database).load('B', -1))!;
+    for (final item in saved.items.where((i) => i.id.startsWith('oversize-'))) {
+      expect(item.exceedsAiBudget, isTrue);
+      expect(item.pendingAi, isFalse);
+      expect(item.retryableAi, isFalse);
+      expect(item.finalCorrect, isNull);
+    }
   });
 
   test(

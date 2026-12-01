@@ -61,7 +61,8 @@ void main() {
       );
 
   Future<BatchPracticeSession> submit(
-      BatchPracticeCommand app, Map<String, int> types) async {
+      BatchPracticeCommand app, Map<String, int> types,
+      {Map<String, String> answers = const {}}) async {
     questions = types;
     final db = await helper.database;
     for (final entry in types.entries) {
@@ -80,7 +81,8 @@ void main() {
       final payload = switch (types[item.questionId]) {
         0 => AnswerAttemptPayload.legacyChoice(labels: ['A']),
         2 => AnswerAttemptPayload.text(text: 'Reference ${item.questionId}'),
-        _ => AnswerAttemptPayload.text(text: 'My response ${item.questionId}'),
+        _ => AnswerAttemptPayload.text(
+            text: answers[item.questionId] ?? 'My response ${item.questionId}'),
       };
       session = await app.edit(session, item.id, payload);
     }
@@ -139,6 +141,52 @@ void main() {
     expect(_question(retried, 's0').original, PracticeVerdict.partial);
     expect(_question(retried, 's7').feedback, _correct.feedback);
     expect(await (await helper.database).query('answer_attempts'), isEmpty);
+  });
+
+  test(
+      'over-budget frozen items can only be self-reviewed, including legacy failure after restart',
+      () async {
+    final sent = <List<String>>[];
+    final app = command((inputs) async {
+      sent.add(inputs.map((i) => i.answer).toList());
+      return sent.length == 1 ? {} : {inputs.single.itemId: _correct};
+    });
+    final session =
+        await submit(app, {'big': 3, 'short': 3}, answers: {'big': '汉' * 3000});
+    final big = _question(session, 'big');
+    expect(big.aiState, BatchAiState.none);
+    expect(big.exceedsAiBudget, isTrue);
+    final first = await app.judgeAi(session, retry: false);
+    expect(sent, [
+      ['My response short']
+    ]);
+    expect(_question(first, 'short').retryableAi, isTrue);
+    final db = await helper.database;
+    // A v38 backup made before oversized inputs were directed to self-review.
+    await db.update(
+        'batch_practice_items', {'ai_state': 'failed', 'original': 'failed'},
+        where: 'id=?', whereArgs: [big.id]);
+    await helper.close();
+    final restored = command((inputs) async {
+      sent.add(inputs.map((i) => i.answer).toList());
+      return {inputs.single.itemId: _correct};
+    });
+    var s = await restored.open(_bank, null);
+    expect(_question(s, 'big').retryableAi, isFalse);
+    s = await restored.judgeAi(s, retry: true);
+    expect(sent, [
+      ['My response short'],
+      ['My response short']
+    ]);
+    expect(s.readyToConfirm, isFalse);
+    final revision = s.revision;
+    s = await restored.judgeAi(s, retry: true);
+    expect(s.revision, revision);
+    expect(sent, hasLength(2));
+    s = await restored.decide(s, big.id, true);
+    await restored.confirm(s);
+    expect(
+        await (await helper.database).query('answer_attempts'), hasLength(2));
   });
 
   test('a persisted sending claim survives a database reopen without replay',
