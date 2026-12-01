@@ -300,7 +300,8 @@ final class BatchPracticeRepository implements BatchPracticeStore {
             verdict = judgePracticeFill(
                 data['text'] as String, view.comparableAnswer);
           } else if (current.strategy == PracticeStrategy.smart &&
-              view.canJudgeShortAnswerAsText) {
+              view.canJudgeShortAnswerAsText &&
+              !item.exceedsAiBudget) {
             ai = BatchAiState.pending;
           }
           await _updateItem(txn, item.id, {
@@ -361,7 +362,8 @@ final class BatchPracticeRepository implements BatchPracticeStore {
           if (!wanted.contains(item.id) ||
               item.invalid ||
               item.finalCorrect != null ||
-              !allowed.contains(item.aiState)) {
+              !allowed.contains(item.aiState) ||
+              item.exceedsAiBudget) {
             continue;
           }
           await _updateItem(txn, item.id,

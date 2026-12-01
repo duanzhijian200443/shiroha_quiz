@@ -16,6 +16,8 @@ import '../theme/design_tokens.dart';
 import '../widgets/markdown_extensions.dart';
 import '../widgets/structured_content_renderer.dart';
 
+enum _SubmitAction { firstBlank, freeze }
+
 class BatchPracticePage extends StatefulWidget {
   const BatchPracticePage(
       {super.key,
@@ -283,10 +285,43 @@ class _BatchPracticePageState extends State<BatchPracticePage> {
               ]))) ??
       false;
 
-  Future<void> _freeze() async {
-    final accepted = await _ask('统一提交本次作答？', '提交后答案将锁定，空白题会跳过。', '确认提交');
-    if (mounted && accepted) await _act(widget.command.freeze);
-  }
+  Future<void> _freeze() => _act((session) async {
+        // _act drains pending input before taking the counts and revision.
+        final valid = session.items.where((item) => !item.invalid);
+        final answered = valid.where((item) => item.payload != null).length;
+        final blank = valid.length - answered;
+        final invalid = session.items.length - valid.length;
+        final firstBlank =
+            session.items.indexWhere((i) => !i.invalid && i.payload == null);
+        final action = await _covered(() => showDialog<_SubmitAction>(
+              context: context,
+              builder: (ctx) => AlertDialog(
+                title: const Text('统一提交本次作答？'),
+                content: Text(
+                    '已答 $answered 题，未答 $blank 题，已失效 $invalid 题。提交后答案将锁定，未答和失效题跳过结算。'),
+                actions: [
+                  TextButton(
+                      onPressed: () => Navigator.pop(ctx),
+                      child: const Text('取消')),
+                  if (firstBlank >= 0)
+                    TextButton(
+                        onPressed: () =>
+                            Navigator.pop(ctx, _SubmitAction.firstBlank),
+                        child: const Text('返回首道未答题')),
+                  FilledButton(
+                      onPressed: () => Navigator.pop(ctx, _SubmitAction.freeze),
+                      child: const Text('确认提交')),
+                ],
+              ),
+            ));
+        if (!mounted || action == null) return session;
+        if (action == _SubmitAction.firstBlank) {
+          return firstBlank == session.currentIndex
+              ? session
+              : widget.command.move(session, firstBlank);
+        }
+        return widget.command.freeze(session);
+      });
 
   Future<void> _ai(bool retry) async {
     final accepted = await _ask(
@@ -351,12 +386,21 @@ class _BatchPracticePageState extends State<BatchPracticePage> {
     }
   }
 
-  String _status(BatchPracticeItem item, bool answering, String? payload) {
+  String _status(
+      BatchPracticeItem item, BatchPracticeSession session, String? payload) {
     if (item.invalid) return '已失效';
-    if (answering) return payload == null ? '未答' : '已答';
+    if (session.phase == BatchPracticePhase.answering) {
+      return payload == null ? '未答' : '已答';
+    }
     if (payload == null) return '跳过';
-    if (item.finalCorrect != null) return item.finalCorrect! ? '正确' : '错误';
+    if (item.finalCorrect != null) {
+      final label = item.finalCorrect! ? '正确' : '错误';
+      return session.needsReview(item) ? '$label · 待评级' : label;
+    }
     if (item.original == PracticeVerdict.partial) return '部分正确';
+    if (session.requiresBudgetSelfReview(item)) {
+      return '超出预算 · 待自评';
+    }
     return switch (item.aiState) {
       BatchAiState.sending => '结果待核对',
       BatchAiState.failed => '判题失败',
@@ -366,6 +410,9 @@ class _BatchPracticePageState extends State<BatchPracticePage> {
   }
 
   Future<void> _card(BatchPracticeSession session) async {
+    final unfinished = session.phase == BatchPracticePhase.review
+        ? session.firstUnfinishedReview
+        : -1;
     final index = await _covered(() => showModalBottomSheet<int>(
         context: context,
         showDragHandle: true,
@@ -379,13 +426,18 @@ class _BatchPracticePageState extends State<BatchPracticePage> {
                     padding: const EdgeInsets.all(16),
                     children: [
                       Text('答题卡', style: Theme.of(ctx).textTheme.titleLarge),
+                      if (unfinished >= 0)
+                        TextButton(
+                          onPressed: () => Navigator.pop(ctx, unfinished),
+                          child: Text('前往首道待处理题（第 ${unfinished + 1} 题）'),
+                        ),
                       const SizedBox(height: 12),
                       Wrap(spacing: 8, runSpacing: 8, children: [
                         for (final (index, item) in session.items.indexed)
                           ChoiceChip(
                               selected: index == session.currentIndex,
                               label: Text(
-                                  '${index + 1} · ${_status(item, session.phase == BatchPracticePhase.answering, _dirty && index == session.currentIndex ? _draft : item.payload)}'),
+                                  '${index + 1} · ${_status(item, session, _dirty && index == session.currentIndex ? _draft : item.payload)}'),
                               onSelected: (_) => Navigator.pop(ctx, index)),
                       ]),
                     ])))));
@@ -565,7 +617,7 @@ class _BatchPracticePageState extends State<BatchPracticePage> {
     void edit(String? payload) => _edit(editor, payload);
     return [
       Text(
-          '第 ${index + 1} / ${session.items.length} 题 · ${_status(item, answering, payload)}',
+          '第 ${index + 1} / ${session.items.length} 题 · ${_status(item, session, payload)}',
           style: Theme.of(context).textTheme.titleMedium),
       const SizedBox(height: 12),
       if (item.invalid || view == null) ...[
@@ -621,18 +673,11 @@ class _BatchPracticePageState extends State<BatchPracticePage> {
         FilledButton(
             onPressed: _busy ? null : _freeze, child: const Text('统一提交'))
       else ...[
-        if (session.items.any((i) =>
-            !i.invalid &&
-            i.finalCorrect == null &&
-            i.aiState == BatchAiState.pending))
+        if (session.items.any((i) => i.pendingAi))
           OutlinedButton(
               onPressed: _busy ? null : () => _ai(false),
               child: const Text('批量 AI 判题')),
-        if (session.items.any((i) =>
-            !i.invalid &&
-            i.finalCorrect == null &&
-            (i.aiState == BatchAiState.failed ||
-                i.aiState == BatchAiState.sending)))
+        if (session.items.any((i) => i.retryableAi))
           OutlinedButton(
               onPressed: _busy ? null : () => _ai(true),
               child: const Text('重试未完成的 AI 判题')),
@@ -693,10 +738,13 @@ class _BatchPracticePageState extends State<BatchPracticePage> {
       PracticeVerdict.partial => '原判：部分正确',
       PracticeVerdict.correct => '原判：正确',
       PracticeVerdict.incorrect => '原判：错误',
-      PracticeVerdict.failed => 'AI 判题未完成，请自评或重试',
+      PracticeVerdict.failed =>
+        item.finalCorrect == null ? 'AI 判题未完成，请自评或重试' : '原判：AI 未取得结果',
     };
     return [
-      Text(label),
+      Text(session.requiresBudgetSelfReview(item)
+          ? '本题超出单次 AI 判题预算，请对照标准答案自评。'
+          : label),
       if (item.feedback.isNotEmpty) Text(item.feedback),
       Wrap(spacing: 8, children: [
         for (final value in [true, false])

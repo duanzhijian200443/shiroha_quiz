@@ -50,6 +50,40 @@ final class BatchPracticeItem {
   final int? manualGrade;
   final BatchAiState aiState;
   final String? ticket;
+
+  BatchPracticeInput? get _aiInput {
+    final content = view;
+    if (invalid ||
+        content == null ||
+        !content.canJudgeShortAnswerAsText ||
+        modality != AnswerAttemptModality.text ||
+        payload == null) {
+      return null;
+    }
+    return (
+      itemId: id,
+      question: content.stemText,
+      standardAnswer: content.answerText,
+      answer: jsonDecode(payload!)['text'] as String
+    );
+  }
+
+  bool get exceedsAiBudget {
+    final input = _aiInput;
+    return input != null && !fitsPracticeItemBudget(input);
+  }
+
+  bool get pendingAi =>
+      !invalid &&
+      finalCorrect == null &&
+      aiState == BatchAiState.pending &&
+      !exceedsAiBudget;
+
+  bool get retryableAi =>
+      !invalid &&
+      finalCorrect == null &&
+      (aiState == BatchAiState.failed || aiState == BatchAiState.sending) &&
+      !exceedsAiBudget;
 }
 
 final class BatchPracticeSession {
@@ -69,10 +103,21 @@ final class BatchPracticeSession {
   final PracticeStrategy strategy;
   final bool manualRating;
   final List<BatchPracticeItem> items;
+  bool needsReview(BatchPracticeItem item) =>
+      !item.invalid &&
+      item.payload != null &&
+      (item.finalCorrect == null || (manualRating && item.manualGrade == null));
+
+  bool requiresBudgetSelfReview(BatchPracticeItem item) =>
+      strategy == PracticeStrategy.smart &&
+      item.finalCorrect == null &&
+      item.original != PracticeVerdict.partial &&
+      item.exceedsAiBudget;
+
+  int get firstUnfinishedReview => items.indexWhere(needsReview);
+
   bool get readyToConfirm =>
-      phase == BatchPracticePhase.review &&
-      items.where((i) => !i.invalid && i.payload != null).every((i) =>
-          i.finalCorrect != null && (!manualRating || i.manualGrade != null));
+      phase == BatchPracticePhase.review && firstUnfinishedReview < 0;
 }
 
 abstract interface class BatchPracticeStore {
@@ -165,23 +210,6 @@ class BatchPracticeCommand {
   Future<BatchPracticeSession> confirm(BatchPracticeSession session) =>
       _mutate(() => _store.confirm(session));
 
-  BatchPracticeInput? _input(BatchPracticeItem item) {
-    final view = item.view;
-    if (item.invalid ||
-        view == null ||
-        !view.canJudgeShortAnswerAsText ||
-        item.modality != AnswerAttemptModality.text ||
-        item.payload == null) {
-      return null;
-    }
-    return (
-      itemId: item.id,
-      question: view.stemText,
-      standardAnswer: view.answerText,
-      answer: jsonDecode(item.payload!)['text'] as String
-    );
-  }
-
   Future<BatchPracticeSession> judgeAi(BatchPracticeSession session,
       {required bool retry,
       bool Function()? canContinue,
@@ -208,10 +236,9 @@ class BatchPracticeCommand {
     };
     final plan = planPracticeBatches([
       for (final item in candidates.values)
-        if (_input(item) case final value?) value
+        if (item._aiInput case final value?) value
     ]);
     final groups = [
-      if (plan.unbatchableIds.isNotEmpty) plan.unbatchableIds.toList(),
       for (final batch in plan.batches)
         [for (final value in batch) value.itemId],
     ];
@@ -235,9 +262,8 @@ class BatchPracticeCommand {
         for (final item in current.items)
           if (ids.contains(item.id) &&
               item.ticket == ticket &&
-              !plan.unbatchableIds.contains(item.id) &&
               item.aiState == BatchAiState.sending)
-            if (_input(item) case final value?) value
+            if (item._aiInput case final value?) value
       ];
       var results = <String, PracticeJudgement>{};
       if (inputs.isNotEmpty && canContinue?.call() != false) {
