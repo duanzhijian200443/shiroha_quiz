@@ -1,11 +1,14 @@
 import 'dart:convert';
 
+import '../../data/models/import_question_validation.dart';
 import '../../data/models/persisted_question.dart';
 import '../../data/models/question.dart';
 import '../../domain/content/content_node.dart';
 import '../../domain/content/rich_content.dart';
 import '../../domain/content/rich_content_text_projection.dart';
 import '../../domain/question/question_draft_v2.dart';
+import '../../utils/content_normalizer.dart';
+import '../../utils/content_tokenizer.dart';
 
 /// Practice interaction kind projected from the underlying row.
 enum PracticeQuestionKind {
@@ -344,4 +347,85 @@ int _legacyTypeCode(PracticeQuestionKind kind) {
     PracticeQuestionKind.shortAnswer => 3,
     PracticeQuestionKind.unknown => 0,
   };
+}
+
+extension PracticeAnswerKey on PracticeQuestionView {
+  bool get allowsMultipleChoices =>
+      kind == PracticeQuestionKind.multipleChoice ||
+      (isTyped && answerOptionIds.length > 1);
+
+  Set<String> get choiceKey {
+    final keys = isTyped ? answerOptionIds : _legacyChoiceKeys();
+    final expected = keys.toSet();
+    final available = displayOptions.map((o) => o.optionId ?? o.label).toSet();
+    if (expected.length != keys.length ||
+        available.length != displayOptions.length ||
+        !available.containsAll(expected) ||
+        (!allowsMultipleChoices && expected.length != 1)) {
+      return {};
+    }
+    return expected;
+  }
+
+  List<String> _legacyChoiceKeys() {
+    final parsed = parseChoiceAnswerLabels(legacyAnswer);
+    if (parsed.parsed || kind != PracticeQuestionKind.multipleChoice) {
+      return parsed.labels;
+    }
+    // Older multiple-choice keys also used space-separated or unordered labels.
+    final key = legacyAnswer.trim();
+    if (!RegExp(r'^(?:[A-Z]{2,}|[a-zA-Z](?:\s+[a-zA-Z])+)$').hasMatch(key)) {
+      return const [];
+    }
+    return key.toUpperCase().replaceAll(RegExp(r'\s+'), '').split('');
+  }
+
+  bool get canJudgeShortAnswerAsText =>
+      kind == PracticeQuestionKind.shortAnswer &&
+      comparableAnswer != null &&
+      (isTyped
+          ? _completeText(typedStem) != null
+          : legacyStem.trim().isNotEmpty && !_usesLegacyVisual(legacyStem));
+
+  /// Automated text judgement needs a complete textual reference. An image,
+  /// fallback, or table can still be shown in full for user judgement.
+  String? get comparableAnswer {
+    if (isTyped) return _completeText(contentAnswer);
+    if (!isMeaningfulAnswer(legacyAnswer) || _usesLegacyVisual(legacyAnswer)) {
+      return null;
+    }
+    return legacyAnswer;
+  }
+
+  bool _usesLegacyVisual(String source) {
+    if (!source.contains('[')) return false;
+    final tokens =
+        ContentTokenizer.tokenize(ContentNormalizer.normalizeForRender(source));
+    return tokens.any((token) => switch (token) {
+          ImageToken() => true,
+          TextToken(:final text) =>
+            text.contains('[图片]') || text.contains('[表格]'),
+          _ => false,
+        });
+  }
+
+  String? _completeText(RichContent? content) {
+    final nodes = content?.nodes;
+    if (nodes == null || nodes.isEmpty) return null;
+    final pieces = <String>[];
+    for (final node in nodes) {
+      switch (node) {
+        case TextNode(:final text):
+          pieces.add(text);
+        case InlineMathNode(:final latex):
+          pieces.add(latex);
+        case BlockMathNode(:final latex):
+          pieces.add(latex);
+        default:
+          return null;
+      }
+    }
+    final text = pieces.join();
+    return text.trim().isEmpty ? null : text;
+  }
 }

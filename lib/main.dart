@@ -1,3 +1,5 @@
+import 'application/practice/immediate_practice.dart';
+import 'data/repositories/practice_confirmation_repository.dart';
 import 'services/practice/training_session_application_service.dart';
 import 'services/today/today_training_query_adapter.dart';
 import 'data/repositories/training_configuration_repository.dart';
@@ -713,6 +715,8 @@ void runShirohaQuiz({
               data: {'failure': failure.name}),
         );
         final practiceCommands = PracticeCommandDependencies(
+          immediate: ImmediatePracticeCommand(PracticeConfirmationRepository(
+              Future.value(authorizationDatabase))),
           questionMutation:
               QuestionMutationCommand(QuestionRepository.instance),
           practiceSessionMutation:

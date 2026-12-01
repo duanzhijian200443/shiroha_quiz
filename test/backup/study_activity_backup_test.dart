@@ -1,3 +1,8 @@
+import 'package:shiroha_quiz/application/practice/immediate_practice.dart';
+import 'package:shiroha_quiz/data/repositories/practice_confirmation_repository.dart';
+import 'package:shiroha_quiz/data/repositories/exact_question_materializer.dart';
+import 'package:shiroha_quiz/domain/attempt/answer_attempt.dart';
+import 'package:shiroha_quiz/data/models/persisted_question.dart';
 import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
@@ -105,6 +110,162 @@ void main() {
         databasePath: path,
         files: const []);
     return result;
+  }
+
+  test('P1 v36 migration, rollback, archive restore and duplicate confirmation',
+      () async {
+    var db = await helper.database;
+    await db.insert('questions', {
+      'id': 'synthetic-p1',
+      'bank_name': 'P1',
+      'type': 2,
+      'content': '1+1',
+      'options': '[]',
+      'standard_answer': '2',
+      'created_at': 100
+    });
+    await db.insert('review_states', {'question_id': 'synthetic-p1'});
+    await db.execute('DROP TABLE practice_confirmations');
+    await db.execute('DROP TABLE practice_pending');
+    await db.setVersion(36);
+    await helper.close();
+    db = await helper.database;
+    expect(await db.getVersion(), 37);
+    expect(await db.query('practice_pending'), isEmpty);
+    var command = ImmediatePracticeCommand(
+        PracticeConfirmationRepository(helper.database));
+    final question =
+        (await materializeExactQuestions(db, ['synthetic-p1'], maxIds: 1))
+            .single;
+    PendingPracticeAnswer draft(String id) => PendingPracticeAnswer(
+        id: id,
+        bank: 'P1',
+        filterType: 2,
+        questionId: question.storageId,
+        fingerprint: question.practiceFingerprint,
+        revision: 1,
+        modality: AnswerAttemptModality.text,
+        payload: AnswerAttemptPayload.text(text: '2'),
+        strategy: PracticeStrategy.mixed,
+        revealed: true,
+        original: PracticeVerdict.incorrect,
+        feedback: 'Synthetic judgement',
+        finalCorrect: true,
+        answeredAt: 123,
+        durationMs: 50);
+    final first = draft('presentation-one');
+    await command.save(first);
+    // Fault after the Attempt, FSRS state and ReviewLog writes.
+    await db.execute(
+        """CREATE TRIGGER stop_receipt BEFORE INSERT ON practice_confirmations
+        BEGIN SELECT RAISE(ABORT,'synthetic interruption'); END""");
+    await expectLater(
+        command.confirm(first), throwsA(isA<DatabaseException>()));
+    for (final table in [
+      'answer_attempts',
+      'review_logs',
+      'practice_confirmations'
+    ]) {
+      expect(await db.query(table), isEmpty, reason: table);
+    }
+    expect((await db.query('review_states')).single['reps'], 0);
+    expect((await command.pending('P1', 2))?.id, first.id);
+    await db.execute('DROP TRIGGER stop_receipt');
+    final concurrent =
+        await Future.wait([command.confirm(first), command.confirm(first)]);
+    expect(
+        concurrent,
+        unorderedEquals(
+            [(grade: 3, newlySettled: true), (grade: 3, newlySettled: false)]));
+    final second = draft('presentation-two');
+    await command.save(second);
+    await command
+        .setPreferences((strategy: PracticeStrategy.mixed, manualRating: true));
+    final archive = p.join(temp.path, 'immediate.shiroha');
+    await runtime().exportTo(archive);
+    await command.discard(second.id, 1);
+    final restoring = runtime();
+    await restoring.prepareRestore(archive);
+    await restoring.commitPreparedRestore();
+    db = await helper.database;
+    await expectLater(
+        command.discard(second.id, 1), throwsA(isA<DatabaseException>()));
+    command = ImmediatePracticeCommand(
+        PracticeConfirmationRepository(helper.database));
+    final resumed = (await command.pending('P1', 2))!;
+    expect(resumed.payload, second.payload);
+    expect(resumed.finalCorrect, true);
+    expect(resumed.original, PracticeVerdict.incorrect);
+    expect((await command.preferences()).manualRating, true);
+    expect(await command.confirm(first), (grade: 3, newlySettled: false));
+    await expectLater(command.confirm(first, manualGrade: 2), throwsStateError);
+    expect(await command.confirm(resumed, manualGrade: 4),
+        (grade: 4, newlySettled: true));
+    expect((await db.query('review_states')).single['reps'], 2);
+    expect(
+        (await db.query('review_logs', orderBy: 'grade'))
+            .map((r) => r['grade']),
+        [3, 4]);
+    expect(await db.query('answer_attempts'), hasLength(2));
+    expect(await db.query('practice_confirmations'), hasLength(2));
+    expect(await command.pending('P1', 2), isNull);
+  });
+  for (final corruptSettings in [true, false]) {
+    test(
+        'P1 rejects unreadable ${corruptSettings ? 'preferences' : 'draft payload'} before B0 swap',
+        () async {
+      final live = await helper.database;
+      await live.insert('questions', {
+        'id': 'kept',
+        'bank_name': 'P1',
+        'type': 2,
+        'content': '1+1',
+        'options': '[]',
+        'standard_answer': '2',
+        'created_at': 1,
+      });
+      final command = ImmediatePracticeCommand(
+          PracticeConfirmationRepository(helper.database));
+      final question =
+          (await materializeExactQuestions(live, ['kept'], maxIds: 1)).single;
+      await command.setPreferences(
+          (strategy: PracticeStrategy.self, manualRating: false));
+      await command.save(PendingPracticeAnswer(
+          id: 'pending',
+          bank: 'P1',
+          filterType: -1,
+          questionId: question.storageId,
+          fingerprint: question.practiceFingerprint,
+          revision: 1,
+          modality: AnswerAttemptModality.text,
+          payload: AnswerAttemptPayload.text(text: '2'),
+          strategy: PracticeStrategy.self,
+          revealed: false,
+          original: PracticeVerdict.none,
+          feedback: '',
+          finalCorrect: null,
+          answeredAt: 123));
+      final path = p.join(temp.path, 'candidate.db');
+      await snapshots.createSanitizedSnapshot(path);
+      final candidate = await databaseFactory.openDatabase(path);
+      if (corruptSettings) {
+        await candidate.update('app_settings',
+            {'value': '{"strategy":"self","manual_rating":"false"}'},
+            where: 'key=?', whereArgs: ['practice_preferences_v1']);
+      } else {
+        await candidate.update('practice_pending', {
+          'payload': AnswerAttemptPayload.choice(optionIds: ['a'])
+        });
+      }
+      await candidate.close();
+      final archive =
+          await package(path, DatabaseHelper.databaseVersion, 'malformed');
+      await expectLater(runtime().prepareRestore(archive), _invalid);
+      expect((await command.preferences()).strategy, PracticeStrategy.self);
+      expect((await command.pending('P1', null))!.payload,
+          AnswerAttemptPayload.text(text: '2'));
+      expect(await live.query('answer_attempts'), isEmpty);
+    });
   }
 
   test(

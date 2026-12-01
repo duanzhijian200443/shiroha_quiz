@@ -124,6 +124,31 @@
       "before": "  Future<Map<DateTime, int>> getHeatmapData() async {\n    final db = await database;\n",
       "after": "  Future<Map<DateTime, int>> getHeatmapData() async {\n    final db = await database;\n    final localDate = await db\n        .rawQuery(\"SELECT date(0, 'unixepoch', 'localtime') AS local_date\");\n    if (localDate.single['local_date'] == null) {\n      // Some bundled SQLite builds omit localtime. Use the platform's local\n      // calendar for those builds, keeping the same review-log counts.\n      final rows = await db.rawQuery('''\n        SELECT CAST(review_time * 1000 AS INTEGER) AS review_time_ms,\n               COUNT(id) AS count\n        FROM review_logs\n        WHERE date(review_time, 'unixepoch') IS NOT NULL\n        GROUP BY review_time_ms\n      ''');\n      final heatmap = <DateTime, int>{};\n      for (final row in rows) {\n        final time =\n            DateTime.fromMillisecondsSinceEpoch(row['review_time_ms'] as int);\n        final day = DateTime(time.year, time.month, time.day);\n        final count = row['count'] as int;\n        heatmap.update(day, (total) => total + count, ifAbsent: () => count);\n      }\n      return heatmap;\n    }\n",
       "count": 1
+    },
+    {
+      "before": "import 'external_study_statistics_v36_schema.dart';\n",
+      "after": "import 'external_study_statistics_v36_schema.dart';\nimport 'practice_confirmation_v37_schema.dart';\n",
+      "count": 1
+    },
+    {
+      "before": "static const int _dbVersion = externalStudyStatisticsSchemaVersion;",
+      "after": "static const int _dbVersion = practiceConfirmationSchemaVersion;",
+      "count": 1
+    },
+    {
+      "before": "    await createExternalAccessV35Schema(db);\n",
+      "after": "    await createExternalAccessV35Schema(db);\n    await createPracticeConfirmationSchema(db);\n",
+      "count": 1
+    },
+    {
+      "before": "      await migrateExternalStudyStatisticsToV36(db);\n    }\n",
+      "after": "      await migrateExternalStudyStatisticsToV36(db);\n    }\n    if (oldVersion < practiceConfirmationSchemaVersion) {\n      await createPracticeConfirmationSchema(db);\n    }\n",
+      "count": 1
+    },
+    {
+      "before": "    await validateExternalAccessV35Schema(db);\n  }",
+      "after": "    await validatePracticeConfirmationSchema(db);\n    await validateExternalAccessV35Schema(db);\n  }",
+      "count": 2
     }
   ],
   "lib/data/repositories/backup_snapshot_repository.dart": [
@@ -180,6 +205,16 @@
     {
       "before": "      ...externalAuthorizationTables,\n",
       "after": "      ...externalAuthorizationTables,\n      externalAccessPreferencesTable,\n",
+      "count": 1
+    },
+    {
+      "before": "import '../../core/database/study_activity_v30_schema.dart';\n",
+      "after": "import '../../core/database/study_activity_v30_schema.dart';\nimport '../../core/database/practice_confirmation_v37_schema.dart';\n",
+      "count": 1
+    },
+    {
+      "before": "      await validateTrainingContentV29Schema(db);\n",
+      "after": "      await validateTrainingContentV29Schema(db);\n      await validatePracticeConfirmationSchema(db);\n      await validatePracticeConfirmationData(db);\n",
       "count": 1
     }
   ]

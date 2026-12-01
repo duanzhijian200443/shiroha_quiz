@@ -4,6 +4,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
+import '../domain/review/practice_rating.dart';
 import '../application/backup/backup_restore_gate.dart';
 import '../application/observability/destructive_mutation_trace.dart';
 import 'package:shiroha_quiz/data/models/question.dart';
@@ -154,7 +155,7 @@ class ReviewEngineService with WidgetsBindingObserver {
   Future<void>? _activeFlushFuture;
 
   // 双端队列调度器 (O(1) 内存会话)
-  Queue<PersistedQuestion>? _sessionQueue;
+  PracticeQuestionQueue? _sessionQueue;
 
   static const int _batchSize = 5;
   static const Duration _debounceWindow = Duration(milliseconds: 800);
@@ -421,62 +422,6 @@ class ReviewEngineService with WidgetsBindingObserver {
   // ================================================================
 
   // Grade: 1=重来(Again), 2=困难(Hard), 3=顺利(Good), 4=极易(Easy)
-  Map<String, dynamic> _calculateFSRS(
-      Map<String, dynamic> currentState, int grade) {
-    double d = (currentState['difficulty'] as num?)?.toDouble() ?? 5.0;
-    double s = (currentState['stability'] as num?)?.toDouble() ?? 0.0;
-    int reps = (currentState['reps'] as int?) ?? 0;
-    int lapses = (currentState['lapses'] as int?) ?? 0;
-    int lastReview = (currentState['last_review_time'] as int?) ?? 0;
-
-    final int nowUnix = DateTime.now().millisecondsSinceEpoch ~/ 1000;
-    final int actualElapsed =
-        lastReview == 0 ? 0 : (nowUnix - lastReview) ~/ 86400;
-
-    // 1. 难度 D 的动态演进 (界于 1.0 - 10.0)
-    double dNew = d - (grade - 3) * 0.8;
-    dNew = math.max(1.0, math.min(10.0, dNew));
-
-    if (grade == 1) {
-      lapses++;
-    }
-
-    // 2. 稳定性 S 的计算
-    double sNew;
-    if (reps == 0) {
-      sNew = grade == 1 ? 1.0 : (grade == 2 ? 2.0 : (grade == 3 ? 3.0 : 5.0));
-    } else {
-      if (grade == 1) {
-        sNew = math.max(1.0, s * math.exp(-0.3 * dNew));
-      } else {
-        double gradeMultiplier = grade == 2 ? 0.8 : (grade == 3 ? 1.0 : 1.3);
-        double factor = math.exp(0.1 * (10 - dNew)) * gradeMultiplier;
-        double timeRatio = s == 0 ? 1.0 : math.min(actualElapsed / s, 2.0);
-        sNew = s * (1 + (factor - 1) * timeRatio);
-      }
-    }
-
-    // 3. 计算下一次复习时间戳 (Unix 秒)
-    int nextIntervalDays = (sNew * 1.5).round();
-    if (grade == 1) nextIntervalDays = 0;
-    int nextReviewTime = nowUnix + (nextIntervalDays * 86400);
-
-    return {
-      'state': grade == 1 ? 1 : 2,
-      'difficulty': dNew,
-      'stability': sNew,
-      'last_review_time': nowUnix,
-      'next_review_time': nextReviewTime,
-      'reps': reps + 1,
-      'lapses': lapses,
-      'last_lapse_time': grade == 1 ? nowUnix : currentState['last_lapse_time'],
-    };
-  }
-
-  // ================================================================
-  //  评级提交 (事务安全)
-  // ================================================================
-
   Future<void> submitReview(String questionId, int grade) {
     return BackupRestoreMutationGate.instance.runMutation(
       () => _submitReviewUnchecked(questionId, grade),
@@ -489,7 +434,8 @@ class ReviewEngineService with WidgetsBindingObserver {
     if (!states.containsKey(questionId)) return;
 
     final currentState = states[questionId]!;
-    final newState = _calculateFSRS(currentState, grade);
+    final newState = calculatePracticeReviewState(
+        currentState, grade, DateTime.now().millisecondsSinceEpoch ~/ 1000);
     newState['question_id'] = questionId;
 
     final safeLen = math.min(8, questionId.length);
@@ -514,13 +460,18 @@ class ReviewEngineService with WidgetsBindingObserver {
   //  双端队列会话调度器
   // ================================================================
 
-  Future<void> initStudySession(String bankName,
+  Future<PracticeQuestionQueue> createStudyQueue(String bankName,
       {int? type, int limit = 40}) async {
     final nowUnix = DateTime.now().millisecondsSinceEpoch ~/ 1000;
     final questions = await ReviewRepository.instance
         .getPersistedStudySessionQuestions(bankName, nowUnix,
             type: type, limit: limit);
-    _sessionQueue = Queue<PersistedQuestion>.from(questions);
+    return PracticeQuestionQueue(questions);
+  }
+
+  Future<void> initStudySession(String bankName,
+      {int? type, int limit = 40}) async {
+    _sessionQueue = await createStudyQueue(bankName, type: type, limit: limit);
   }
 
   /// Narrow SPL-1-U0 prepared-session seam: replaces the current in-memory
@@ -531,19 +482,13 @@ class ReviewEngineService with WidgetsBindingObserver {
   /// or persists selected IDs. The caller (StudyPlan materialization
   /// adapter) must already have materialized the exact ordered questions.
   void initPreparedStudySession(List<PersistedQuestion> orderedQuestions) {
-    _sessionQueue = Queue<PersistedQuestion>.from(orderedQuestions);
+    _sessionQueue = PracticeQuestionQueue(orderedQuestions);
   }
 
-  // O(1) 极速弹出一道题
-  PersistedQuestion? popNextQuestion() {
-    if (_sessionQueue == null || _sessionQueue!.isEmpty) return null;
-    return _sessionQueue!.removeFirst();
-  }
-
-  // O(1) 错题回炉：grade=1(重来)时塞回队尾，本轮必须消灭它
-  void requeueQuestion(PersistedQuestion question) {
-    _sessionQueue?.addLast(question);
-  }
+  PracticeQuestionQueue? get currentSessionQueue => _sessionQueue;
+  PersistedQuestion? popNextQuestion() => _sessionQueue?.popNextQuestion();
+  void requeueQuestion(PersistedQuestion question) =>
+      _sessionQueue?.requeueQuestion(question);
 
   // ================================================================
   //  内部批量写
@@ -673,5 +618,26 @@ class ReviewEngineService with WidgetsBindingObserver {
         unawaited(_flushNow().catchError((_) {}));
       }
     });
+  }
+}
+
+/// The mutable queue for one practice session. Bank routes retain their own
+/// instance across asynchronous operations and never advance another route.
+final class PracticeQuestionQueue {
+  PracticeQuestionQueue(Iterable<PersistedQuestion> questions)
+      : _questions = Queue.of(questions);
+  final Queue<PersistedQuestion> _questions;
+
+  PersistedQuestion? popNextQuestion() =>
+      _questions.isEmpty ? null : _questions.removeFirst();
+  void requeueQuestion(PersistedQuestion question) =>
+      _questions.addLast(question);
+
+  Future<bool> prioritizePendingQuestion(String id, String fingerprint) async {
+    final question = await ReviewRepository.instance.loadPendingQuestion(id);
+    if (question.practiceFingerprint != fingerprint) return false;
+    _questions.removeWhere((item) => item.storageId == id);
+    _questions.addFirst(question);
+    return true;
   }
 }

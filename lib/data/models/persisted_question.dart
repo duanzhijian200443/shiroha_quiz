@@ -1,3 +1,7 @@
+import 'dart:convert';
+
+import '../../domain/question/question_draft_v2_codec.dart';
+import '../../services/backup/sha256.dart';
 import '../../domain/question/question_draft_v2.dart';
 import 'question.dart';
 
@@ -73,4 +77,18 @@ final class LegacyPersistedQuestion extends PersistedQuestion {
 
   @override
   final PersistedQuestionReviewMetrics? reviewMetrics;
+}
+
+/// Binds a pending answer to the exact typed or legacy content presented.
+extension PracticeContentIdentity on PersistedQuestion {
+  String get practiceFingerprint {
+    final content = switch (this) {
+      TypedPersistedQuestion(:final draft) =>
+        const QuestionDraftV2Codec().encode(draft),
+      LegacyPersistedQuestion(:final question) => question.toMap(),
+    };
+    return (StreamingSha256()
+          ..update(utf8.encode(jsonEncode([bankName, content]))))
+        .digestHex();
+  }
 }

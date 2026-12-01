@@ -14,9 +14,24 @@ closure) are COMPLETE. B0 itself added no migration or dependency changes. At
 that closure point the runtime schema was v23 because the additive
 AnswerAttempt migration followed the original B0-P0 v22 freeze.
 
-### Current-state amendment: statistics authorization schema v36
+### Bank practice confirmation, schema v37
 
-Current runtime/backup schema is v36; package format stays v2. The exact
+The profile database includes one editable `practice_pending` row per bank
+and type filter and an immutable `practice_confirmations` receipt per confirmed
+presentation. The receipt links to the retained Attempt and records original
+judgement, bounded feedback and applied grade. Include both tables and
+`practice_preferences_v1` in the sanitized database. The receipt retains the original verdict and any validated provider feedback. Provider request
+bodies, credentials and live callbacks are excluded. V36 and earlier staged
+databases migrate through DatabaseHelper with empty new tables. Package
+versions are unchanged. The pending question is revalidated after restore.
+Question deletion cascades pending input; receipts follow Attempt retention.
+When validating a portable backup before swap, use the live preference and
+answer decoders to check the saved strategy, manual-rating flag and payload
+for its declared modality. Opening practice rebuilds the remaining queue.
+
+### Statistics authorization at schema v36
+
+Schema v36 introduced the statistics authorization amendment in package format v2. The exact
 four-category authorization CHECK and transactional v35→v36 migration are owned
 by external boundary §16. Valid old packages upgrade in the staged database;
 unknown constraints/data and residual active or revoked authorization still

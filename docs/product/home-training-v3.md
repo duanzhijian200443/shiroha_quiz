@@ -1112,3 +1112,14 @@ Widget / Navigation 测试不再要求学习日历、七日柱状图/热力图�
 ---
 
 后续 Agent 可以决定局部实现细节，但不得重新决定本 V3 已冻结的产品语义、authority、事务边界、生命周期、迁移规则、eligibility、状态矩阵或交付边界。
+
+### Bank detail immediate confirmation (P1)
+
+For bank-scoped all-type and filtered text/choice practice, the Practice P1
+amendment governs the pending presentation, atomic final confirmation and
+optional manual rating. On re-entry only one pending item for the selected
+bank/filter resumes. The rest of the dynamic queue is selected afresh.
+Again still appends a new presentation at the tail after durable success.
+NEW, Today counts and wrong-book queries continue to read shared ReviewState,
+ReviewLog and final AnswerAttempt facts. StudyPlan and Today prepared queues
+keep their existing selection, attribution and grading contract.

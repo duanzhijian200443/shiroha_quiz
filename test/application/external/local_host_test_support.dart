@@ -1,4 +1,5 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shiroha_quiz/core/database/database_helper.dart';
 import 'package:shiroha_quiz/application/backup/backup_restore_gate.dart';
 import 'package:shiroha_quiz/application/capabilities/capability.dart';
 import 'package:shiroha_quiz/application/external/local_host_dispatch.dart';
@@ -53,7 +54,7 @@ final class OfflineHostHarness {
     gateway = ExternalCapabilityGateway(stages: h.s.service, reads: h.read);
     readiness = OfflineReadiness(() async {
       final row = await h.s.h.db.rawQuery('PRAGMA user_version');
-      expect(row.single.values.single, 36);
+      expect(row.single.values.single, DatabaseHelper.databaseVersion);
     });
     host = LocalHostDispatchCore(gateway: gateway, readiness: readiness);
   }

@@ -1,3 +1,4 @@
+import '../application/practice/immediate_practice.dart';
 import '../application/exam/exam_mutation_command.dart';
 import '../data/models/question_draft.dart';
 import '../data/models/question_parse_mode.dart';
@@ -69,6 +70,11 @@ class AiService {
       parseVisionImages: parseImagesWithVision,
     ).resume(taskId);
   }
+
+  Future<PracticeJudgement> judgePracticeText(
+          String question, String standardAnswer, String answer) =>
+      _textGenerationService.judgePracticeText(
+          question, standardAnswer, answer);
 
   Future<String> judgeAnswer(
       String question, String standardAnswer, String userAnswer) async {

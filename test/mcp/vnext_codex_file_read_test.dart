@@ -3,6 +3,7 @@
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shiroha_quiz/core/database/database_helper.dart';
 import 'package:path/path.dart' as p;
 import 'package:shiroha_quiz/application/capabilities/capability.dart';
 import 'package:shiroha_quiz/application/external/external_authorization.dart';
@@ -60,7 +61,7 @@ final class _FileApp {
                   .single
                   .values
                   .single,
-              36);
+              DatabaseHelper.databaseVersion);
         }));
     await host.startOffline();
     composition = VnextMcpAppComposition(

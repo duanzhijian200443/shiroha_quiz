@@ -95,7 +95,7 @@ void main() {
     await h.reopen();
     expect(await contender().loadOrCreateOwner(), owners.first);
     expect(minted, 1);
-    expect(await h.db.getVersion(), 36);
+    expect(await h.db.getVersion(), 37);
   });
 
   test('missing setting with existing proposals stops without claiming them',
