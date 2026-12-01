@@ -61,6 +61,7 @@ class _BankDetailScreenState extends State<BankDetailScreen> {
       context,
       MaterialPageRoute(
         builder: (context) => PracticePage(
+          bankImmediatePractice: true,
           studyActivity: StudyActivityRouteDescriptor(
               scene: StudyActivityScene.ordinaryPractice,
               context: StudyActivityContext(bankName: widget.bankName)),

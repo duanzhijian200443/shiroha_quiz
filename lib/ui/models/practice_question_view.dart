@@ -345,3 +345,37 @@ int _legacyTypeCode(PracticeQuestionKind kind) {
     PracticeQuestionKind.unknown => 0,
   };
 }
+
+extension PracticeAnswerKey on PracticeQuestionView {
+  Set<String> get choiceKey {
+    if (isTyped) return answerOptionIds.toSet();
+    final key = legacyAnswer.trim().toUpperCase();
+    if (!RegExp(r'^[A-Z](?:[、,，\s]*[A-Z])*$').hasMatch(key)) return {};
+    final labels = RegExp('[A-Z]').allMatches(key).map((m) => m[0]!).toSet();
+    if (!displayOptions.map((o) => o.label).toSet().containsAll(labels) ||
+        (kind == PracticeQuestionKind.singleChoice && labels.length != 1)) {
+      return {};
+    }
+    return labels;
+  }
+
+  String? get comparableFill {
+    if (!isTyped) return legacyAnswer;
+    final nodes = contentAnswer?.nodes;
+    if (nodes == null || nodes.isEmpty) return null;
+    final pieces = <String>[];
+    for (final node in nodes) {
+      switch (node) {
+        case TextNode(:final text):
+          pieces.add(text);
+        case InlineMathNode(:final latex):
+          pieces.add(latex);
+        case BlockMathNode(:final latex):
+          pieces.add(latex);
+        default:
+          return null;
+      }
+    }
+    return pieces.join();
+  }
+}

@@ -39,12 +39,11 @@ entry for its real bank. Confirm the stem, typed answer and explanation agree
 with the accepted Review content. A pending or rejected Proposal is not a formal
 practice question. Do not use preview mode as proof of learning persistence.
 
-In normal Practice, answer or explicitly self-review, reveal the existing
-answer/explanation and submit an existing rating. Then leave the learning route
-and check the persisted records. Nonempty subjective self-review saves a text
-AnswerAttempt with unknown
-correctness; a separate rating updates ReviewState/ReviewLog. An empty reveal
-must not fabricate an attempt. StudyActivity follows the existing foreground,
+In bank detail text or choice practice, reveal the reference, confirm the final
+correctness and select Next (or a grade with manual rating enabled). Then leave
+the learning route and check the final AnswerAttempt and corresponding
+ReviewState/ReviewLog. Reopening before confirmation resumes the pending item.
+A blank skip creates no attempt or review log. StudyActivity follows the existing foreground,
 pause and true-exit rules. The current contracts are
 [Practice](../product/practice-ui-refresh-freeze.md) and
 [Home Training V3](../product/home-training-v3.md#6-真实学习时长契约).

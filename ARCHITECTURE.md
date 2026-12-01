@@ -280,7 +280,7 @@ R1–R8 and P5 are closed architecture stages. New features build on them rather
 6. Typed content mutation must not pass through the legacy editor or reconstruct authority from a V1 projection.
 7. Review/FSRS state is separate from typed question content mutation.
 8. `RichContent` is structural: a persisted `TextNode` is not reparsed later as Markdown/math/image syntax.
-9. Current database schema is **v36**: the frozen v15 typed sidecar remains
+9. Current database schema is **v37**. The frozen v15 typed sidecar remains
    authoritative, with the additive v16 File Library, v17 Project, v18 flat
    File Library Folder, v19 Conversation, and v20 parsed-artifact tables, the
    additive RAG-1 derived lexical-retrieval cache and FTS5 objects, the
@@ -297,7 +297,8 @@ R1–R8 and P5 are closed architecture stages. New features build on them rather
    revision-coupled `external_access_preferences` all-content/generation policy;
    legacy rows default to exact scope/manual confirmation. v36 extends only the
    authorization category CHECK for independently consented studyStatistics; it
-   inserts no permission. Origin payload 2 retains readable payload 1 history.
+   inserts no permission. v37 adds the pending bank-practice answer and final
+   confirmation receipt. Origin payload 2 retains readable payload 1 history.
    Portable B0 scrubs
    this policy; raw rollback retains it (external boundary section 14). The authorization
    contract is owned by `external-agent-boundary.md` §6; P1 adds no authentication,
@@ -411,6 +412,13 @@ R1–R8 and P5 are closed architecture stages. New features build on them rather
    history, separate from mutable Review/FSRS scheduling state in
    `review_states`; changing or resetting scheduling state does not rewrite or
    delete answer history.
+
+Bank detail immediate text/choice practice uses the P1 confirmation boundary in
+`docs/product/practice-ui-refresh-freeze.md`. A pending presentation can survive
+exit. Final Attempt, FSRS state, ReviewLog and settlement receipt commit together.
+Automatic Good/Again uses final correctness; a manual grade can override the
+scheduling decision. Runtime schema v37 and B0 inclusion are specified in
+`docs/architecture/b0-shiroha-backup-restore.md`.
 
 ### RichContent Foundation Phase 0
 

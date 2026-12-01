@@ -78,7 +78,7 @@ final class _FailAfterUpgrade implements SqfliteDatabaseFactory {
           onCreate: original.onCreate,
           onUpgrade: (db, oldVersion, newVersion) async {
             expect(oldVersion, 35);
-            expect(newVersion, 36);
+            expect(newVersion, 37);
             await original.onUpgrade!(db, oldVersion, newVersion);
             await verifyUpgraded(db);
             completedUpgrades++;
@@ -195,7 +195,7 @@ void main() {
     for (var attempt = 0; attempt < 2; attempt++) {
       await f.h.reopen();
       f.compose();
-      expect(await f.h.db.getVersion(), 36);
+      expect(await f.h.db.getVersion(), 37);
       expect(await _authorizationRows(f.h.db), before);
       await validateExternalAuthorizationSchema(f.h.db);
       final record = await f.repository.read(ref.profileId);

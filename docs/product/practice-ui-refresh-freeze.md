@@ -43,3 +43,29 @@ user initiated; relocating controls does not introduce a provider call.
 
 This is a presentation pass; unrelated grading/provider defects and broad
 Practice architecture decoupling require separate scope.
+
+## P1 bank practice confirmation
+
+The bank detail all-types and type-filtered entries use immediate confirmation
+for text and choice answers. Each presentation saves its input and reveal in
+the active profile. Reopening the same bank and filter restores that one item
+ahead of a freshly selected queue. Changed content invalidates pending input.
+Duplicate deliveries use the same presentation identity. A real Again revisit
+gets a new identity.
+
+Smart uses local choice/fill keys and explicitly requested single short-answer
+text AI. Mixed uses the local keys and manual short-answer judgement. Full
+self-review reveals the reference for manual judgement. Typed IDs and content
+remain authoritative. An absent or incomparable key, partial verdict or AI
+failure requires an explicit user decision. The user may correct either local
+or AI judgements before confirming. Blank or skipped items produce no attempt,
+review log or scheduling update.
+
+Next confirms final correctness and applies Good (3) for correct or Again (1)
+for incorrect by default. Optional manual rating exposes all four existing
+grades; the chosen grade determines scheduling and requeue. A single transaction
+reads current FSRS state, appends the final AnswerAttempt, records the grade and
+receipt, and removes the pending answer. The receipt retains the original
+judgement. Revealing or editing alone does not affect wrong-book membership
+or statistics in these entries. Other prepared sessions, preview and explicit
+image submission retain their existing contracts.

@@ -626,6 +626,11 @@ class ReviewRepository implements StudyMetricsQueryPort {
     return rows.map(_mapper.decodeJoinedRow).toList(growable: false);
   }
 
+  Future<PersistedQuestion> loadPendingQuestion(String id) async =>
+      (await materializeExactQuestions(await _db, [id],
+              maxIds: 1, requireReviewState: true))
+          .single;
+
   /// Narrow SPL-1-U0 selected-ID materialization.
   ///
   /// Loads the exact selected storage IDs (max 200, no duplicates) with their

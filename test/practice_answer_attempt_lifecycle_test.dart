@@ -1,3 +1,5 @@
+import 'package:shiroha_quiz/application/practice/immediate_practice.dart';
+import 'package:shiroha_quiz/data/repositories/practice_confirmation_repository.dart';
 import 'dart:async';
 
 import 'package:flutter/material.dart';
@@ -35,6 +37,16 @@ import 'package:shiroha_quiz/ui/pages/practice_page.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 class _SpyAiService extends Fake implements AiService {
+  _SpyAiService({this.verdict = PracticeVerdict.correct});
+  final PracticeVerdict verdict;
+  int practiceCalls = 0;
+  @override
+  Future<PracticeJudgement> judgePracticeText(
+      String question, String standardAnswer, String userAnswer) async {
+    practiceCalls++;
+    return (verdict: verdict, feedback: 'Synthetic feedback');
+  }
+
   int judgeAnswerCallCount = 0;
   @override
   Future<String> judgeAnswer(String stem, String standard, String user) async {
@@ -130,6 +142,8 @@ PracticeCommandDependencies _practiceCommands({
   RecordAnswerAttemptCommand? recordAttempt,
 }) {
   return PracticeCommandDependencies(
+    immediate: ImmediatePracticeCommand(
+        PracticeConfirmationRepository(DatabaseHelper.instance.database)),
     questionMutation: QuestionMutationCommand(QuestionRepository.instance),
     practiceSessionMutation:
         PracticeSessionMutationCommand(QuestionRepository.instance),
@@ -144,18 +158,41 @@ Future<void> pumpUntilLoaded(
   WidgetTester tester, {
   String? bankName,
   bool usePrepared = false,
+  bool immediate = false,
+  AiService? ai,
   List<Question>? initialQuestions,
 }) async {
-  await tester.pumpWidget(
-    MaterialApp(
+  final app = MaterialApp(
       home: PracticePage(
-        bankName: bankName,
-        usePreparedStudySession: usePrepared,
-        initialQuestions: initialQuestions,
-        practiceCommands: _practiceCommands(),
-      ),
-    ),
-  );
+          bankName: bankName,
+          bankImmediatePractice: immediate,
+          usePreparedStudySession: usePrepared,
+          initialQuestions: initialQuestions,
+          practiceCommands: _practiceCommands()));
+  await tester.pumpWidget(ai == null
+      ? app
+      : AiDependenciesScope(
+          engineRepository: _FakeEngineRepository(),
+          aiConfigService: const UnavailableAiConfigPresentationService(),
+          aiService: ai,
+          importPipelineService: _FakeImportPipelineService(),
+          importTaskCoordinator: _FakeImportTaskCoordinator(),
+          answerGenerationService: AiAnswerGenerationService(
+            questionPort: _FakeStudyQuestionQueryPort(),
+            providerPort: _FakeAiAnswerProviderPort(),
+            idFactory: () => 'id',
+            clock: () => DateTime.now(),
+          ),
+          answerCommitCommand: AiAnswerCommitCommand(
+            persistencePort: _FakeAiAnswerCommitPersistencePort(),
+          ),
+          answerEntryGuard: AiAnswerEntryGuard(
+            questionPort: _FakeStudyQuestionQueryPort(),
+            clock: () => DateTime.now(),
+          ),
+          examMutationCommand:
+              ExamMutationCommand(_FakeExamMutationPersistence()),
+          child: app));
   for (var frame = 0; frame < 60; frame++) {
     await tester.pump();
     if (find.byType(CircularProgressIndicator).evaluate().isEmpty) {
@@ -198,6 +235,186 @@ void main() {
     await DatabaseHelper.deleteDatabaseFile();
   });
 
+  testWidgets(
+      'P1 fill: resume typed input and reveal, correct the local verdict, then record Good once',
+      (tester) async {
+    await tester.runAsync(() async {
+      final db = await DatabaseHelper.instance.database;
+      await _insertTyped(
+          db,
+          QuestionDraftV2(
+              questionId: 'equivalent',
+              kind: QuestionKind.fillBlank,
+              stem: _text('One half'),
+              options: const [],
+              answer: ContentAnswer(content: _text('1/2'))),
+          storageId: _storageIdA);
+    });
+    Future<void> reopen() async {
+      await tester.pumpWidget(const SizedBox());
+      await pumpUntilLoaded(tester, bankName: _bankName, immediate: true);
+    }
+
+    await reopen();
+    await tester.enterText(find.byType(TextField), '0.5');
+    await settle(tester);
+    await reopen();
+    expect(tester.widget<TextField>(find.byType(TextField)).controller!.text,
+        '0.5');
+    await tester.tap(find.text('核对答案'));
+    await settle(tester);
+    await reopen();
+    expect(find.text('原判：错误'), findsOneWidget);
+    await tester.tap(find.widgetWithText(ChoiceChip, '正确'));
+    await settle(tester);
+    await tester.runAsync(() async {
+      final db = await DatabaseHelper.instance.database;
+      expect(await db.query('answer_attempts'), isEmpty);
+      expect(await db.query('review_logs'), isEmpty);
+    });
+    await tester.tap(find.text('下一题'));
+    await settle(tester);
+    await tester.runAsync(() async {
+      final db = await DatabaseHelper.instance.database;
+      expect((await db.query('answer_attempts')).single['correctness'], 1);
+      expect((await db.query('review_logs')).single['grade'], 3);
+      expect((await db.query('review_states')).single['reps'], 1);
+      expect((await db.query('practice_confirmations')).single['original'],
+          'incorrect');
+      expect(await db.query('practice_pending'), isEmpty);
+      expect(await QuestionRepository.instance.getPersistedWrongQuestions(),
+          isEmpty);
+    });
+  });
+
+  for (final legacy in [false, true]) {
+    testWidgets(
+        'P1 ${legacy ? 'legacy multiple' : 'typed single'} choice and optional manual grade',
+        (tester) async {
+      final spy = _SpyAiService();
+      await tester.runAsync(() async {
+        final db = await DatabaseHelper.instance.database;
+        if (legacy) {
+          await db.insert('questions', {
+            'id': _storageIdA,
+            'bank_name': _bankName,
+            'type': 1,
+            'content': 'Synthetic multi',
+            'options': '["A. One","B. Two","C. Three"]',
+            'standard_answer': 'A、C',
+            'created_at': 100
+          });
+          await db.insert('review_states', {'question_id': _storageIdA});
+        } else {
+          await _insertTyped(db,
+              _choiceDraft(questionId: 'typed-only', correctOptionId: 'opt_b'),
+              storageId: _storageIdA);
+          // The compatibility row deliberately disagrees with authoritative option IDs.
+          await db.update('questions', {'standard_answer': 'A'},
+              where: 'id=?', whereArgs: [_storageIdA]);
+        }
+      });
+      await pumpUntilLoaded(tester,
+          bankName: _bankName, immediate: true, ai: spy);
+      await tester.tap(find.byTooltip('练习设置'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byType(SwitchListTile));
+      await tester.tap(find.text('保存'));
+      await settle(tester);
+      for (final index in legacy ? [0, 2] : [1]) {
+        final option = find.byKey(ValueKey('practice-option-$index'));
+        await tester.ensureVisible(option);
+        await tester.tap(option);
+        await settle(tester);
+      }
+      await tester.tap(find.text('核对答案'));
+      await settle(tester);
+      expect(find.text('原判：正确'), findsOneWidget);
+      expect(find.text('下一题'), findsNothing);
+      await tester.tap(find.text('困难'));
+      await settle(tester);
+      expect(spy.practiceCalls, 0);
+      await tester.runAsync(() async {
+        final db = await DatabaseHelper.instance.database;
+        final attempt = (await db.query('answer_attempts')).single;
+        expect(attempt['correctness'], 1);
+        expect(
+            attempt['answer_payload_json'],
+            legacy
+                ? AnswerAttemptPayload.legacyChoice(labels: ['A', 'C'])
+                : AnswerAttemptPayload.choice(optionIds: ['opt_b']));
+        expect((await db.query('review_logs')).single['grade'], 2);
+      });
+    });
+  }
+  for (final (strategy, verdict) in [
+    for (final strategy in PracticeStrategy.values)
+      (strategy, PracticeVerdict.correct),
+    (PracticeStrategy.smart, PracticeVerdict.partial),
+    (PracticeStrategy.smart, PracticeVerdict.failed),
+  ]) {
+    testWidgets(
+        'P1 short answer ${strategy.name}/${verdict.name}: explicit correction, automatic Again and blank skip',
+        (tester) async {
+      final spy = _SpyAiService(verdict: verdict);
+      await tester.runAsync(() async {
+        final db = await DatabaseHelper.instance.database;
+        await _practiceCommands()
+            .immediate!
+            .setPreferences((strategy: strategy, manualRating: false));
+        await _insertTyped(
+            db,
+            QuestionDraftV2(
+                questionId: 'short',
+                kind: QuestionKind.shortAnswer,
+                stem: _text('Synthetic question'),
+                options: const [],
+                answer: ContentAnswer(content: _text('reference'))),
+            storageId: _storageIdA);
+      });
+      await pumpUntilLoaded(tester,
+          bankName: _bankName, immediate: true, ai: spy);
+      await tester.enterText(find.byType(TextField), 'Synthetic answer');
+      await settle(tester);
+      await tester.tap(
+          find.text(strategy == PracticeStrategy.smart ? '提交给 AI 判题' : '核对答案'));
+      await settle(tester);
+      expect(spy.practiceCalls, strategy == PracticeStrategy.smart ? 1 : 0);
+      expect(spy.judgeAnswerCallCount, 0);
+      if (verdict != PracticeVerdict.correct ||
+          strategy != PracticeStrategy.smart) {
+        expect(
+            tester
+                .widget<FilledButton>(find.widgetWithText(FilledButton, '下一题'))
+                .onPressed,
+            isNull);
+        await tester.runAsync(() async {
+          final db = await DatabaseHelper.instance.database;
+          expect(await db.query('answer_attempts'), isEmpty);
+          expect(await db.query('review_logs'), isEmpty);
+        });
+      }
+      await tester.tap(find.widgetWithText(ChoiceChip, '错误'));
+      await settle(tester);
+      await tester.tap(find.text('下一题'));
+      await settle(tester);
+      expect(tester.widget<TextField>(find.byType(TextField)).controller!.text,
+          isEmpty);
+      await tester.tap(find.text('跳过'));
+      await settle(tester);
+      await tester.runAsync(() async {
+        final db = await DatabaseHelper.instance.database;
+        expect((await db.query('answer_attempts')).single['correctness'], 0);
+        expect((await db.query('review_logs')).single['grade'], 1);
+        expect((await db.query('review_states')).single['lapses'], 1);
+        expect(
+            (await QuestionRepository.instance.getPersistedWrongQuestions())
+                .single
+                .storageId,
+            _storageIdA);
+      });
+    });
+  }
   testWidgets(
       'Scenario A: User answers incorrectly -> reveals answer -> exits without FSRS rating -> AnswerAttempt is durable and question appears in wrong stats',
       (tester) async {

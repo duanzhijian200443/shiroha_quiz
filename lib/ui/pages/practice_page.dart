@@ -1,3 +1,5 @@
+import 'dart:convert';
+import '../../application/practice/immediate_practice.dart';
 import '../widgets/photo_answer_transcription.dart';
 import '../../application/practice/photo_answer_history.dart';
 import 'dart:async';
@@ -34,6 +36,7 @@ typedef PhotoAnswerCaptureLauncher = Future<ConfirmedPhotoAnswer?> Function(
 );
 
 class PracticePage extends StatefulWidget {
+  final bool bankImmediatePractice;
   final String? bankName;
   final int? filterType;
   final bool isPomodoroActive;
@@ -70,6 +73,7 @@ class PracticePage extends StatefulWidget {
 
   const PracticePage({
     super.key,
+    this.bankImmediatePractice = false,
     this.bankName,
     this.filterType,
     this.isPomodoroActive = false,
@@ -164,6 +168,336 @@ class _PracticePageState extends State<PracticePage> {
             elevation: 0));
   }
 
+  ImmediatePracticeCommand get _immediateCommand =>
+      _practiceDependencies.immediate ?? (throw StateError('即时答题服务不可用'));
+  PracticeStrategy _strategy = PracticeStrategy.smart;
+  bool _manualRating = false;
+  String _presentationId = '';
+  int _savedRevision = 0;
+  int _answeredAt = 0;
+  int _elapsedBeforeResumeMs = 0;
+  int? _answerDurationMs;
+  bool _isExiting = false;
+  String _fingerprint = '';
+  final Set<String> _choices = {};
+  PracticeVerdict _original = PracticeVerdict.none;
+  bool? _finalCorrect;
+  Future<void> _writes = Future.value();
+  bool _saveFailed = false;
+
+  bool get _immediate =>
+      widget.bankImmediatePractice && !_attemptRecordedForCurrentPresentation;
+  String? get _payload {
+    if (isSubjective) {
+      final answer = _subjectiveController.text;
+      return answer.trim().isEmpty
+          ? null
+          : AnswerAttemptPayload.text(text: answer);
+    }
+    if (_choices.isEmpty) return null;
+    final selected = _currentQuestion!.displayOptions
+        .map((o) => o.optionId ?? o.label)
+        .where(_choices.contains)
+        .toList();
+    return _currentQuestion!.isTyped
+        ? AnswerAttemptPayload.choice(optionIds: selected)
+        : AnswerAttemptPayload.legacyChoice(labels: selected);
+  }
+
+  PendingPracticeAnswer _snapshot(int revision) => PendingPracticeAnswer(
+      id: _presentationId,
+      bank: widget.bankName!,
+      filterType: widget.filterType ?? -1,
+      revision: revision,
+      questionId: _currentQuestion!.storageId,
+      fingerprint: _fingerprint,
+      modality: isSubjective
+          ? AnswerAttemptModality.text
+          : AnswerAttemptModality.choice,
+      payload: _payload,
+      strategy: _strategy,
+      revealed: _isAnswerRevealed,
+      original: _original,
+      feedback: _aiFeedback ?? '',
+      finalCorrect: _finalCorrect,
+      answeredAt: _answeredAt,
+      durationMs: _answerDurationMs);
+
+  void _saveInput() {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    _answeredAt = now ~/ 1000;
+    _answerDurationMs =
+        (_elapsedBeforeResumeMs + now - _questionPresentedTimestamp)
+            .clamp(0, 86400000);
+    _saveDraft();
+  }
+
+  Future<void> _saveDraft() {
+    // Capture the edit before another input event can change the presentation.
+    final draft = _snapshot(0);
+    final command = _immediateCommand;
+    _writes = _writes.then((_) async {
+      try {
+        await command.save(draft.atRevision(_savedRevision + 1));
+        _savedRevision++;
+        _saveFailed = false;
+      } catch (_) {
+        _saveFailed = true;
+      }
+      if (mounted) setState(() {});
+    });
+    return _writes;
+  }
+
+  Future<void> _flushDraft() async {
+    await _writes;
+    if (_saveFailed) await _saveDraft();
+    if (_saveFailed) throw StateError('保存失败');
+  }
+
+  void _restoreDraft(PendingPracticeAnswer draft) {
+    _presentationId = draft.id;
+    _savedRevision = draft.revision;
+    _answeredAt = draft.answeredAt;
+    _answerDurationMs = draft.durationMs;
+    _elapsedBeforeResumeMs = draft.durationMs ?? 0;
+    _strategy = draft.strategy;
+    _isAnswerRevealed = draft.revealed;
+    _original = draft.original;
+    _finalCorrect = draft.finalCorrect;
+    _aiFeedback = draft.feedback.isEmpty ? null : draft.feedback;
+    if (draft.payload != null) {
+      AnswerAttemptPayload.validateForModality(draft.modality, draft.payload!);
+      final data = jsonDecode(draft.payload!) as Map;
+      if (draft.modality == AnswerAttemptModality.text) {
+        _subjectiveController.text = data['text'] as String;
+      } else {
+        _choices
+            .addAll(List<String>.from(data['option_ids'] ?? data['labels']));
+      }
+    }
+  }
+
+  Future<void> _exitPractice() async {
+    if (_isExiting ||
+        (_immediate && (_isSubmittingGrade || _isRecordingAttempt))) {
+      return;
+    }
+    _isExiting = true;
+    try {
+      if (_immediate) await _flushDraft();
+      if (mounted) Navigator.of(context).pop();
+    } catch (_) {
+      if (!mounted) return;
+      final leave = await showDialog<bool>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+                  title: const Text('本次修改尚未保存'),
+                  content: const Text('可以返回重试。退出将保留上次成功保存的进度。'),
+                  actions: [
+                    TextButton(
+                        onPressed: () => Navigator.pop(ctx, false),
+                        child: const Text('返回重试')),
+                    TextButton(
+                        onPressed: () => Navigator.pop(ctx, true),
+                        child: const Text('放弃未保存的修改并退出'))
+                  ]));
+      if (mounted && leave == true) Navigator.of(context).pop();
+      _isExiting = false;
+    }
+  }
+
+  void _message(String text) {
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
+    }
+  }
+
+  Future<void> _revealImmediate() async {
+    if (_isExiting ||
+        _isAnswerRevealed ||
+        _isAiJudging ||
+        _isSubmittingGrade ||
+        _payload == null) {
+      return;
+    }
+    final view = _currentQuestion!;
+    final command = _immediateCommand;
+    setState(() => _isAiJudging = true);
+    var verdict = PracticeVerdict.none;
+    String? feedback;
+    try {
+      if (_strategy != PracticeStrategy.self) {
+        if (!isSubjective) {
+          verdict = judgePracticeChoice(_choices, view.choiceKey);
+        } else if (view.kind == PracticeQuestionKind.fillBlank) {
+          verdict = judgePracticeFill(
+              _subjectiveController.text, view.comparableFill);
+        } else if (view.kind == PracticeQuestionKind.shortAnswer &&
+            _strategy == PracticeStrategy.smart) {
+          final result = await AiDependenciesScope.of(context)
+              .aiService
+              .judgePracticeText(
+                  view.stemText, view.answerText, _subjectiveController.text);
+          verdict = result.verdict;
+          feedback = result.feedback;
+        }
+      }
+    } catch (_) {
+      verdict = PracticeVerdict.failed;
+      feedback = '判题未完成，请自评';
+    }
+    if (!mounted ||
+        !identical(view, _currentQuestion) ||
+        !identical(command, _immediateCommand)) {
+      return;
+    }
+    setState(() {
+      _original = verdict;
+      _finalCorrect = switch (verdict) {
+        PracticeVerdict.correct => true,
+        PracticeVerdict.incorrect => false,
+        _ => null
+      };
+      _aiFeedback = feedback;
+      _isAnswerRevealed = true;
+      _isAiJudging = false;
+    });
+    await _saveDraft();
+  }
+
+  Future<void> _advanceImmediate({int? manualGrade, bool skip = false}) async {
+    if (_queueFinished || _isExiting || _isSubmittingGrade || _isAiJudging) {
+      return;
+    }
+    final view = _currentQuestion!;
+    setState(() => _isSubmittingGrade = true);
+    try {
+      await _flushDraft();
+      if (skip) {
+        if (_savedRevision > 0) {
+          await _immediateCommand.discard(_presentationId, _savedRevision);
+        }
+      } else {
+        final grade = await _immediateCommand.confirm(_snapshot(_savedRevision),
+            manualGrade: manualGrade);
+        if (mounted && grade == 1) {
+          ReviewEngineService().requeueQuestion(view.source!);
+        }
+      }
+      if (mounted) _loadNextQuestion();
+    } catch (_) {
+      _message('本题未能完成，请重试或退出后恢复');
+    } finally {
+      if (mounted) setState(() => _isSubmittingGrade = false);
+    }
+  }
+
+  Future<void> _practiceSettings() async {
+    var strategy = _strategy;
+    var manual = _manualRating;
+    final saved = await _temporaryCover(() => showDialog<bool>(
+        context: context,
+        builder: (ctx) => StatefulBuilder(
+            builder: (ctx, update) => AlertDialog(
+                    title: const Text('练习设置'),
+                    content: Column(mainAxisSize: MainAxisSize.min, children: [
+                      DropdownButton<PracticeStrategy>(
+                          value: strategy,
+                          items: const [
+                            DropdownMenuItem(
+                                value: PracticeStrategy.smart,
+                                child: Text('智能判题')),
+                            DropdownMenuItem(
+                                value: PracticeStrategy.mixed,
+                                child: Text('混合自评')),
+                            DropdownMenuItem(
+                                value: PracticeStrategy.self,
+                                child: Text('完全自评')),
+                          ],
+                          onChanged: _isAnswerRevealed
+                              ? null
+                              : (v) => update(() => strategy = v!)),
+                      SwitchListTile(
+                          title: const Text('手动选择记忆评级'),
+                          value: manual,
+                          onChanged: (v) => update(() => manual = v)),
+                    ]),
+                    actions: [
+                      TextButton(
+                          onPressed: () => Navigator.pop(ctx),
+                          child: const Text('取消')),
+                      FilledButton(
+                          onPressed: () => Navigator.pop(ctx, true),
+                          child: const Text('保存'))
+                    ]))));
+    if (saved != true || !mounted) return;
+    try {
+      await _immediateCommand
+          .setPreferences((strategy: strategy, manualRating: manual));
+      if (!mounted) return;
+      setState(() {
+        _strategy = strategy;
+        _manualRating = manual;
+      });
+      if (_payload != null || _isAnswerRevealed) await _saveDraft();
+    } catch (_) {
+      _message('练习设置保存失败');
+    }
+  }
+
+  Widget _immediateFooter() {
+    final busy = _isSubmittingGrade || _isAiJudging || _isRecordingAttempt;
+    return _bottomPanel(
+        Wrap(alignment: WrapAlignment.center, spacing: 8, children: [
+      if (_saveFailed)
+        TextButton(
+            onPressed: busy ? null : _saveDraft,
+            child: const Text('作答未保存 · 重试')),
+      if (!_isAnswerRevealed) ...[
+        TextButton(
+            onPressed: busy ? null : () => _advanceImmediate(skip: true),
+            child: const Text('跳过')),
+        FilledButton(
+            onPressed: busy || _payload == null ? null : _revealImmediate,
+            child: Text(_isAiJudging
+                ? '判题中…'
+                : _strategy == PracticeStrategy.smart &&
+                        _currentQuestion!.kind ==
+                            PracticeQuestionKind.shortAnswer
+                    ? '提交给 AI 判题'
+                    : '核对答案')),
+      ] else ...[
+        if (_finalCorrect == null)
+          TextButton(
+              onPressed: busy ? null : () => _advanceImmediate(skip: true),
+              child: const Text('跳过')),
+        for (final value in [true, false])
+          ChoiceChip(
+              label: Text(value ? '正确' : '错误'),
+              selected: _finalCorrect == value,
+              onSelected: busy
+                  ? null
+                  : (_) {
+                      setState(() => _finalCorrect = value);
+                      _saveDraft();
+                    }),
+        if (_manualRating)
+          for (final item in [('重来', 1), ('困难', 2), ('顺利', 3), ('极易', 4)])
+            TextButton(
+                onPressed: busy || _finalCorrect == null
+                    ? null
+                    : () => _advanceImmediate(manualGrade: item.$2),
+                child: Text(item.$1))
+        else
+          FilledButton(
+              onPressed:
+                  busy || _finalCorrect == null ? null : _advanceImmediate,
+              child: const Text('下一题')),
+      ],
+    ]));
+  }
+
   Timer? _pomodoroTimer;
   int _pomodoroSeconds = 1500; // 25分钟
   int _pomodoroStartTime = 0;
@@ -215,6 +549,13 @@ class _PracticePageState extends State<PracticePage> {
     final dependencies = AiDependenciesScope.of(context);
     setState(() => _isRecordingAttempt = true);
     try {
+      if (_immediate) {
+        await _flushDraft();
+        if (_savedRevision > 0) {
+          await _immediateCommand.discard(_presentationId, _savedRevision);
+          _savedRevision = 0;
+        }
+      }
       final photo = _pendingPhoto ??
           await _temporaryCover(() => (widget.photoAnswerCaptureLauncher ??
                   _openSubjectiveAnswerCapture)(
@@ -312,7 +653,10 @@ class _PracticePageState extends State<PracticePage> {
   }
 
   Future<void> _initSession() async {
-    setState(() => _isLoading = true);
+    setState(() {
+      _isLoading = true;
+      _error = null;
+    });
     try {
       if (widget.initialQuestions != null &&
           widget.initialQuestions!.isNotEmpty) {
@@ -332,8 +676,25 @@ class _PracticePageState extends State<PracticePage> {
           limit: 40,
         );
       }
+      PendingPracticeAnswer? pending;
+      if (widget.bankImmediatePractice) {
+        final prefs = await _immediateCommand.preferences();
+        _strategy = prefs.strategy;
+        _manualRating = prefs.manualRating;
+        pending = await _immediateCommand.pending(
+            widget.bankName!, widget.filterType);
+        if (!mounted) return;
+        if (pending != null &&
+            !await ReviewEngineService().prioritizePendingQuestion(
+                pending.questionId, pending.fingerprint)) {
+          await _immediateCommand.discard(pending.id, pending.revision);
+          pending = null;
+          _message('题目已修改，请按新题面重新作答');
+        }
+      }
       if (!mounted) return;
       _loadNextQuestion();
+      if (pending != null) _restoreDraft(pending);
       if (!_queueFinished) unawaited(_activity?.begin());
     } catch (e) {
       debugPrint('会话初始化失败: $e');
@@ -368,6 +729,18 @@ class _PracticePageState extends State<PracticePage> {
 
     setState(() {
       _currentQuestion = nextQ;
+      if (widget.bankImmediatePractice) {
+        _elapsedBeforeResumeMs = 0;
+        _answerDurationMs = null;
+        _presentationId = const Uuid().v4();
+        _savedRevision = 0;
+        _saveFailed = false;
+        _original = PracticeVerdict.none;
+        _finalCorrect = null;
+        _choices.clear();
+        _fingerprint = nextQ!.source!.practiceFingerprint;
+        _answeredAt = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+      }
       _isAnswerRevealed = false;
       _isAiJudging = false;
       _aiFeedback = null;
@@ -675,16 +1048,18 @@ class _PracticePageState extends State<PracticePage> {
           return;
         }
 
-        if (context.mounted) {
-          Navigator.of(context).pop();
-        }
+        await _exitPractice();
       },
       child: Scaffold(
         key: const ValueKey<String>('practice-page-scaffold'),
         backgroundColor: _practiceTheme.scaffoldBackgroundColor,
         appBar: _buildAppBar(),
-        body: _buildQuestionContent(),
-        bottomNavigationBar: _buildBottomAction(),
+        body: AbsorbPointer(
+            absorbing:
+                _isSubmittingGrade || _isAiJudging || _isRecordingAttempt,
+            child: _buildQuestionContent()),
+        bottomNavigationBar:
+            _immediate ? _immediateFooter() : _buildBottomAction(),
       ),
     );
   }
@@ -700,7 +1075,9 @@ class _PracticePageState extends State<PracticePage> {
         leading: IconButton(
             icon: const Icon(Icons.close_rounded),
             tooltip: '退出练习',
-            onPressed: () => Navigator.of(context).pop()),
+            onPressed: _currentQuestion == null
+                ? () => Navigator.of(context).pop()
+                : _exitPractice),
         title: Tooltip(
             message: bank,
             child:
@@ -716,6 +1093,14 @@ class _PracticePageState extends State<PracticePage> {
             ])),
         centerTitle: false,
         actions: [
+          if (_immediate && _currentQuestion != null)
+            IconButton(
+                tooltip: '练习设置',
+                onPressed:
+                    _isAiJudging || _isSubmittingGrade || _isRecordingAttempt
+                        ? null
+                        : _practiceSettings,
+                icon: const Icon(Icons.tune)),
           if (widget.isPomodoroActive)
             Center(
                 child: Padding(
@@ -757,7 +1142,10 @@ class _PracticePageState extends State<PracticePage> {
                         ])),
                     PopupMenuItem(
                         value: 'delete',
-                        enabled: _currentQuestion != null &&
+                        enabled: !_isSubmittingGrade &&
+                            !_isRecordingAttempt &&
+                            !_isAiJudging &&
+                            _currentQuestion != null &&
                             !_currentQuestion!.isPreview,
                         child: const Row(children: [
                           Icon(Icons.delete_outline, size: 20),
@@ -782,6 +1170,14 @@ class _PracticePageState extends State<PracticePage> {
                 children: [
                   _buildQuestionCard(view),
                   const SizedBox(height: 14),
+                  if (_immediate && _isAnswerRevealed)
+                    Text(switch (_original) {
+                      PracticeVerdict.correct => '原判：正确',
+                      PracticeVerdict.incorrect => '原判：错误',
+                      PracticeVerdict.partial => '原判：部分正确，请确认最终结果',
+                      PracticeVerdict.failed => '判题失败，请自评',
+                      PracticeVerdict.none => '请对照标准答案自评',
+                    }),
                   if (isSubjective)
                     _buildSubjectiveSection(view)
                   else
@@ -852,9 +1248,11 @@ class _PracticePageState extends State<PracticePage> {
         final isTypedOption = option.optionId != null;
         final letter =
             isTypedOption ? option.label : String.fromCharCode(65 + i);
-        final sel = isTypedOption
-            ? _selectedOptionId == option.optionId
-            : _selectedOptionIndex == i;
+        final sel = _immediate
+            ? _choices.contains(option.optionId ?? option.label)
+            : isTypedOption
+                ? _selectedOptionId == option.optionId
+                : _selectedOptionIndex == i;
         Color bg = colors.surface, border = colors.outlineVariant;
         Color lBg = colors.surfaceContainerLow, lFg = colors.onSurfaceVariant;
         String? resultLabel;
@@ -871,9 +1269,11 @@ class _PracticePageState extends State<PracticePage> {
 
         if (_isAnswerRevealed && _currentQuestion != null) {
           final view = _currentQuestion!;
-          final bool isCorrect = isTypedOption
-              ? view.answerOptionIds.contains(option.optionId)
-              : view.legacyAnswer.trim().toUpperCase() == letter;
+          final bool isCorrect = _immediate
+              ? view.choiceKey.contains(option.optionId ?? option.label)
+              : isTypedOption
+                  ? view.answerOptionIds.contains(option.optionId)
+                  : view.legacyAnswer.trim().toUpperCase() == letter;
           if (isCorrect) {
             bg = colors.brightness == Brightness.dark
                 ? const Color(0xFF22362E)
@@ -885,7 +1285,9 @@ class _PracticePageState extends State<PracticePage> {
             lFg = colors.surface;
             resultLabel = '正确答案';
             resultIcon = Icons.check_circle_outline;
-          } else if (sel && !isCorrect) {
+          } else if (sel &&
+              !isCorrect &&
+              (!_immediate || view.choiceKey.isNotEmpty)) {
             bg = colors.errorContainer;
             border = colors.error;
             lBg = colors.error;
@@ -904,7 +1306,15 @@ class _PracticePageState extends State<PracticePage> {
             onTap: _isAnswerRevealed
                 ? null
                 : () => setState(() {
-                      if (isTypedOption) {
+                      if (_immediate) {
+                        final key = option.optionId ?? option.label;
+                        if (_currentQuestion!.kind !=
+                            PracticeQuestionKind.multipleChoice) {
+                          _choices.clear();
+                        }
+                        if (!_choices.add(key)) _choices.remove(key);
+                        _saveInput();
+                      } else if (isTypedOption) {
                         _selectedOptionId = option.optionId;
                       } else {
                         _selectedOptionIndex = i;
@@ -1074,6 +1484,8 @@ class _PracticePageState extends State<PracticePage> {
     final colors = _practiceTheme.colorScheme;
     if (_isAnswerRevealed || _showStandardAnswerDirectly) {
       return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        if (_immediate && _subjectiveController.text.isNotEmpty)
+          _section(title: '我的作答', child: Text(_subjectiveController.text)),
         if (_aiFeedback != null) ...[
           _section(
               title: 'AI 助教判卷结果',
@@ -1094,6 +1506,12 @@ class _PracticePageState extends State<PracticePage> {
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
           TextField(
               controller: _subjectiveController,
+              onChanged: _immediate
+                  ? (_) {
+                      setState(() {});
+                      _saveInput();
+                    }
+                  : null,
               minLines: isFillInBlank ? 1 : 5,
               maxLines: isFillInBlank ? 1 : 5,
               style: const TextStyle(fontSize: 16, height: 1.6),
@@ -1111,8 +1529,10 @@ class _PracticePageState extends State<PracticePage> {
                   filled: true,
                   fillColor: colors.surfaceContainerLow,
                   contentPadding: const EdgeInsets.all(14))),
-          if (view.kind == PracticeQuestionKind.fillBlank ||
-              view.kind == PracticeQuestionKind.shortAnswer) ...[
+          if ((!_immediate ||
+                  (_strategy == PracticeStrategy.smart && _payload == null)) &&
+              (view.kind == PracticeQuestionKind.fillBlank ||
+                  view.kind == PracticeQuestionKind.shortAnswer)) ...[
             const SizedBox(height: 8),
             OutlinedButton.icon(
                 key: const ValueKey('subjective-answer-photo-action'),
@@ -1121,11 +1541,11 @@ class _PracticePageState extends State<PracticePage> {
                     : _captureSubjectiveAnswer,
                 icon: const Icon(Icons.camera_alt_outlined, size: 18),
                 label: Text(_pendingPhoto == null ? '拍照作答' : '重试提交作答')),
+            const SizedBox(height: 4),
+            Text('可以输入答案，也可以在纸上作答后拍照。',
+                style: TextStyle(
+                    fontSize: 12, height: 1.5, color: colors.onSurfaceVariant)),
           ],
-          const SizedBox(height: 4),
-          Text('可以输入答案，也可以在纸上作答后拍照。',
-              style: TextStyle(
-                  fontSize: 12, height: 1.5, color: colors.onSurfaceVariant)),
         ]));
   }
 
@@ -1492,6 +1912,7 @@ class _PracticePageState extends State<PracticePage> {
     if (confirm != true) return;
 
     try {
+      if (_immediate) await _flushDraft();
       await _questionMutation.deleteQuestion(qId);
       if (!mounted) return;
 

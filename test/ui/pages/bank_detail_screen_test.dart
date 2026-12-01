@@ -195,6 +195,7 @@ void main() {
               as PracticePage;
       expect(practice.bankName, '离线示例题库');
       expect(practice.filterType, entry.value);
+      expect(practice.bankImmediatePractice, isTrue);
       expect(practice.practiceCommands, same(commands));
       expect(
           practice.studyActivity!.scene, StudyActivityScene.ordinaryPractice);
