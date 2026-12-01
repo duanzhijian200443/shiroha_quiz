@@ -13,6 +13,9 @@ import 'package:shiroha_quiz/domain/question/question_draft_v2.dart';
 import 'package:shiroha_quiz/data/repositories/batch_practice_repository.dart';
 import 'package:shiroha_quiz/data/repositories/exact_question_materializer.dart';
 import 'package:shiroha_quiz/domain/attempt/answer_attempt.dart';
+// The FFI driver's underlying sqflite_common exposes structured SQL events.
+// ignore: depend_on_referenced_packages
+import 'package:sqflite_common/sqflite_logger.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 void main() {
@@ -368,5 +371,66 @@ void main() {
         r['attempt_id']: r['original']
     };
     expect(receipts, {ids[0]: 'none', ids[1]: 'partial', ids[3]: 'failed'});
+  });
+
+  test('draft save reads the fixed list once and retains sibling invalidation',
+      () async {
+    var materializations = 0;
+    final loggerOptions = SqfliteLoggerOptions(log: (event) {
+      if (event is SqfliteLoggerSqlEvent &&
+          event.sql.contains('JOIN question_v2_payloads')) {
+        materializations++;
+      }
+    });
+    // This test-only observer leaves the production database factory untouched.
+    // ignore: experimental_member_use
+    final loggedFactory = SqfliteDatabaseFactoryLogger(
+        databaseFactoryFfiNoIsolate,
+        options: loggerOptions);
+    final observed = await loggedFactory.openDatabase(db.path,
+        options: OpenDatabaseOptions(
+            singleInstance: false,
+            onConfigure: (db) => db.execute('PRAGMA foreign_keys = ON')));
+    addTearDown(observed.close);
+    final editor = BatchPracticeRepository(Future.value(observed));
+    final questions = [for (var i = 0; i < 40; i++) await seed('draft-$i')];
+    var caller = await start(questions);
+    final editedId = caller.items.first.id;
+    final sibling = caller.items.last;
+    caller = await editor.edit(
+        caller, sibling.id, textAnswer('saved before change'));
+    // Change the source through a separate connection after the caller read it.
+    await db.update('questions', {'content': 'Changed stem'},
+        where: 'id=?', whereArgs: [sibling.questionId]);
+    materializations = 0;
+    final saved = await editor.edit(caller, editedId, textAnswer('latest'));
+    expect(materializations, 1);
+    expect(saved.revision, caller.revision + 2);
+    expect(saved.items.first.payload, textAnswer('latest'));
+    expect(saved.items.last.invalid, isTrue);
+    expect(saved.items.last.view, isNull);
+    expect(saved.items.last.payload, textAnswer('saved before change'));
+    expect(saved.items.map((i) => i.id), caller.items.map((i) => i.id));
+    final durable = (await repo.load('Bank', -1))!;
+    expect(durable.revision, saved.revision);
+    List<Object?> drafts(BatchPracticeSession state) => [
+          for (final item in state.items)
+            (item.id, item.payload, item.invalid, item.view?.stemText)
+        ];
+    expect(drafts(saved), drafts(durable));
+    await expectLater(editor.edit(caller, editedId, null), throwsStateError);
+    final cleared = await editor.edit(saved, editedId, null);
+    expect(cleared.revision, saved.revision + 1);
+    expect(cleared.items.first.payload, isNull);
+    expect((await repo.load('Bank', -1))!.items.first.payload, isNull);
+
+    await db.delete('questions',
+        where: 'id=?', whereArgs: [questions.first.storageId]);
+    final invalid =
+        await editor.edit(cleared, editedId, textAnswer('too late'));
+    expect(invalid.revision, cleared.revision + 1);
+    expect(invalid.items.first.invalid, isTrue);
+    expect(invalid.items.first.payload, isNull);
+    await expectNoWrites();
   });
 }
