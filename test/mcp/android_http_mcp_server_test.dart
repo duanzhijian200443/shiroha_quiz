@@ -4,6 +4,8 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:mcp_dart/mcp_dart.dart'
+    show JsonSchema, JsonSchemaValidation, JsonSchemaValidationException;
 import 'package:shiroha_quiz/application/capabilities/capability.dart';
 import 'package:shiroha_quiz/application/external/android_foreground_access.dart';
 import 'package:shiroha_quiz/application/external/external_authorization.dart';
@@ -712,6 +714,187 @@ void main() {
     });
     return bank['data']['contextRef'] as String;
   }
+
+  test('Profile 3 tools/list describes the same contract over both HTTP modes',
+      () async {
+    final client = await h.credentials.issueClient(displayName: 'Catalog');
+    await h.enableAccess();
+
+    Future<Map<String, Map<String, dynamic>>> catalog(
+        String version, String? session) async {
+      final reply = await h.send(
+        token: client.token,
+        protocolVersion: version,
+        sessionId: session,
+        jsonBody: {
+          'jsonrpc': '2.0',
+          'id': 3,
+          'method': 'tools/list',
+          'params': {
+            if (session == null)
+              '_meta': {
+                'io.modelcontextprotocol/protocolVersion': version,
+                'io.modelcontextprotocol/clientCapabilities': {},
+              },
+          },
+        },
+      );
+      expect(reply.statusCode, HttpStatus.ok, reason: reply.body);
+      final tools = (reply.jsonBody['result']['tools'] as List)
+          .cast<Map<String, dynamic>>();
+      return {for (final t in tools) t['name'] as String: t};
+    }
+
+    final tools = await catalog('2026-07-28', null);
+    final legacy =
+        await catalog('2025-06-18', await h.initializeLegacy(client.token));
+    expect(tools.keys, unorderedEquals(VnextMcpServer.schemasFor(3).keys));
+    expect(tools, hasLength(11));
+    expect(legacy.keys, unorderedEquals(tools.keys));
+    final descriptions = {
+      for (final e in tools.entries) e.key: e.value['description'] as String,
+    };
+    expect(descriptions.values.toSet(), hasLength(11));
+    for (final entry in tools.entries) {
+      expect(descriptions[entry.key], isNotEmpty);
+      expect(legacy[entry.key]!['description'], descriptions[entry.key]);
+      expect(legacy[entry.key]!['inputSchema'], entry.value['inputSchema']);
+    }
+    expect(descriptions['open_context'],
+        allOf(contains('list_question_banks'), contains('Do not mix')));
+    expect(
+        descriptions['search_questions'],
+        allOf(contains('single-bank'), contains('nextCursor'),
+            contains('get_question_detail')));
+    expect(
+        descriptions['propose_generated_questions'],
+        allOf(contains('review or direct'), contains('get_question_proposal'),
+            contains('Do not replay')));
+
+    JsonSchema input(String name) => JsonSchema.fromJson(
+        tools[name]!['inputSchema'] as Map<String, dynamic>);
+    final ref = 'x' * 43;
+    final open = input('open_context');
+    for (final args in [
+      {},
+      {'scope': 'authorized'},
+      {'targetRef': ref},
+      {'scope': 'bank', 'targetRef': ref},
+      {'contextRef': ref, 'pageSize': 20, 'cursor': null},
+      {
+        'contextRef': ref,
+        'fileRefs': [ref]
+      },
+    ]) {
+      open.validate(args);
+    }
+    for (final args in [
+      {'scope': 'bank'},
+      {'targetRef': ref, 'contextRef': ref},
+      {
+        'contextRef': ref,
+        'fileRefs': [ref],
+        'pageSize': 20
+      },
+    ]) {
+      expect(() => open.validate(args),
+          throwsA(isA<JsonSchemaValidationException>()));
+    }
+    final schema = input('propose_generated_questions');
+    Map<String, Object?> args(Map<String, Object?> item,
+            {int requested = 1, String key = 'catalog-batch'}) =>
+        {
+          'contextRef': ref,
+          'submission': jsonDecode(
+              submission(key: key, requested: requested, items: [item])),
+        };
+    for (final kind in ['singleChoice', 'fillBlank', 'shortAnswer']) {
+      final item = candidate(kind: kind)
+        ..['stem'] = [
+          {'type': 'text', 'text': 'Evaluate this expression'},
+          {'type': 'inline_math', 'latex': '2+3'},
+        ]
+        ..['explanation'] = [
+          {'type': 'block_math', 'latex': '2+3=5'},
+        ];
+      schema.validate(args(item, requested: 50));
+      item['explanation'] = null;
+      schema.validate(args(item));
+    }
+    for (final invalid in [
+      args(candidate(), requested: 51),
+      args(candidate(), key: '-not-a-valid-key'),
+      args(candidate(), key: 'x' * 65),
+      args(candidate()..remove('evidenceKeys')),
+      args(candidate()..['evidenceKeys'] = ['source', 'source']),
+      args(candidate()
+        ..['answer'] = {
+          'type': 'choice',
+          'optionKeys': ['a']
+        }),
+      args(candidate(kind: 'singleChoice')..['options'] = []),
+      args(candidate()
+        ..['stem'] = [
+          {'type': 'inline_math', 'text': '2+3'}
+        ]),
+    ]) {
+      expect(() => schema.validate(invalid),
+          throwsA(isA<JsonSchemaValidationException>()));
+    }
+  });
+
+  test('Profile 3 discovery preserves Application call admission', () async {
+    final client = await h.credentials.issueClient(
+        displayName: 'Review catalog',
+        initialPolicy: stagePolicy(ExternalGenerationMode.review));
+    await h.enableAccess(allowBackgroundRead: false);
+    final token = client.token;
+    final aggregate =
+        (await tool(token, 'open_context'))['data']['contextRef'] as String;
+    final bank = await bankContext(token);
+    expect(
+        (await tool(token, 'open_context',
+            {'scope': 'authorized', 'contextRef': bank}))['error'],
+        'invalidRequest');
+    expect(
+        (await tool(token, 'search_questions',
+            {'contextRef': aggregate, 'query': 'needle'}))['data'],
+        isNull);
+    expect(
+        (await tool(token, 'search_questions',
+            {'contextRef': bank, 'query': '  '}))['error'],
+        'invalidRequest');
+    final blank = await h.callTool(
+        token: token,
+        name: 'search_questions',
+        arguments: {'contextRef': bank, 'query': ''});
+    expect(blank.jsonBody['result']['isError'], isTrue);
+
+    final payload = candidate()
+      ..['stem'] = [
+        {'type': 'inline_math', 'text': '2+3'}
+      ];
+    const key = 'catalog-authorized-batch';
+    Future<Map<String, dynamic>> submit(List<Map<String, Object?>> items) =>
+        tool(token, 'propose_generated_questions', {
+          'contextRef': bank,
+          'submission': jsonDecode(submission(key: key, items: items)),
+        });
+    expect((await submit([payload]))['error'],
+        'capability.generatedInvalidSubmission');
+    expect(await h.localSession.pending(), isEmpty);
+    final valid = await submit([
+      candidate(key: 'one', kind: 'singleChoice', stem: 'Choose the first'),
+      candidate(key: 'two', kind: 'fillBlank', stem: 'Fill in the blank'),
+      candidate(key: 'three', kind: 'shortAnswer', stem: 'Explain the result'),
+    ]);
+    expect(valid['data']['publication'], 'STAGED');
+    final saved =
+        await tool(token, 'get_question_proposal', {'submissionKey': key});
+    expect(saved['data']['lifecycleStatus'], 'pending_review');
+    expect(saved['data']['actualCount'], 3);
+    expect(await h.localSession.pending(), hasLength(1));
+  });
 
   test(
       'HTTP saved review publishes a scoped draft and local approval writes it',

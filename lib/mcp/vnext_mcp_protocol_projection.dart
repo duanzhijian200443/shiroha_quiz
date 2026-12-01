@@ -1,4 +1,4 @@
-/// Shared seven-tool mapping. This describes requests, never App authority.
+/// Shared Profile 2 and Profile 3 mapping. This describes requests, never App authority.
 library;
 
 import 'dart:convert';
@@ -43,12 +43,12 @@ final class VnextMcpCommand {
 
   /// Frozen GeneratedQuestion admission bounds, applied before `jsonEncode`
   /// so an oversized or too deep submission allocates no encoded payload.
-  static const _maxItems = 50, _maxDepth = 16;
+  static const _maxDepth = 16;
 
   static Map<String, Object?> _boundedStageInput(
       Map<String, Object?> submission) {
     final items = submission['items'];
-    if (items is List && items.length > _maxItems) {
+    if (items is List && items.length > GeneratedLimits.itemCount) {
       throw const FormatException('invalidRequest');
     }
     _encodedBudget(submission, 1, <int>[GeneratedLimits.submissionBytes]);

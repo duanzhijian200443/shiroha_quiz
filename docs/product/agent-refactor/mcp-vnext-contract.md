@@ -2381,12 +2381,35 @@ static directory contains exactly these tools, with no prefixed duplicates:
 | `get_study_overview` | `contextRef`, optional `timezone` | Exactly `questionCount, masteredCount, dueCount, todayPracticeCount, wrongQuestionCount`; READ + studyStatistics. |
 | `get_due_review_summary` | `contextRef, from, to`, optional `timezone` | Exactly `dueNow, scheduledCount, buckets`; each bucket exactly `date, count`; READ + studyStatistics. |
 | `get_weak_questions` | `contextRef`, optional `pageSize` (20, 1–50), nullable `cursor` | `{items, nextCursor}`; items exactly `questionRef, bankName, stemPreview, lapseCount, difficulty, lastLapseAt`. READ + studyStatistics + questionContent; absent content consent refuses the preview-bearing operation. |
-| `search_questions` | `contextRef, query`, optional `pageSize/cursor` | Original §7/P5 projection; a single-bank Context and questionContent remain required. |
+| `search_questions` | Single-bank `contextRef`, non-blank `query` (up to 200 characters), optional `pageSize/cursor`. Reuse the same Context and query with the returned `nextCursor`. | Original §7/P5 projection, including `questionRef` for `get_question_detail` under that Context. Requires READ and questionContent. Empty and whitespace-only queries reject. |
 | `get_question_detail` | `contextRef, questionRef` | Original §7/P5 projection; also accepts a weak-question reference under its exact aggregate parent; current questionContent required. |
 | `retrieve_file_content` | `contextRef, query`, optional `limit` | Original explicit File Context/P6 verified lexical projection and independent fileContent. |
 | `get_file_passage` | `contextRef, passageRef`, optional `cursor` | Original P6 passage/coverage projection; no OCR or original-file download. |
 | `propose_generated_questions` | `contextRef, submission` | Original Submission 1 and STAGED/NOT_REPORTED acknowledgement. Aggregate Contexts reject; single-bank selection still requires original first-party STAGE approval/current saved policy. |
 | `get_question_proposal` | `submissionKey` | Original six lifecycle/count fields, current READ/proposalMetadata and original/current target scopes; no old Context required. |
+
+Profile 3 publishes a separate description for every tool in SDK-generated
+`tools/list`. The `open_context` description and schema document the four
+exclusive argument shapes above. Start with an empty object, call
+`list_question_banks` with the returned aggregate `contextRef`, and open the
+selected bank with its `targetRef`. File listing uses that bank Context and
+optional pagination. File Context creation uses that same parent with
+`fileRefs` from its file listing.
+
+The advertised `propose_generated_questions` input projects the existing
+[Submission v1 contract](generated-question-proposals.md#candidate-submission).
+It describes the batch limits, local key format, the three question kinds and
+their answer and option objects, nullable explanations, and text and LaTeX
+nodes. Use an empty `evidenceKeys` array for uncited items. File, question and
+passage references cannot substitute for evidence keys supplied by the trusted
+App context. The App's current generation policy selects review or direct
+saving. After an uncertain response, query `get_question_proposal` with the
+original `submissionKey` before taking further action. Do not replay the write.
+
+The discovery schema is delivered by the pinned SDK for stdio and Android
+Streamable HTTP. The SDK call envelope and existing Application validation
+continue to own request admission, authorization, evidence checks and rejection
+codes. Profile 2 retains its existing seven-tool directory and input schemas.
 
 The collection is resolved before any statistics query and overlapping grants
 are deduplicated by bank identity. Empty granted collections return valid empty
