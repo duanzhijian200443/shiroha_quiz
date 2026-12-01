@@ -5,16 +5,14 @@ import 'package:flutter/material.dart';
 
 import '../../application/practice/batch_practice.dart';
 import '../../application/practice/immediate_practice.dart';
-import '../../application/practice/practice_question_view.dart';
 import '../../application/study_activity/study_activity_contracts.dart';
 import '../../domain/attempt/answer_attempt.dart';
-import '../../domain/content/rich_content.dart';
 import '../../domain/study_activity/study_activity_values.dart';
 import '../dependencies/study_activity_dependencies_scope.dart';
 import '../study_activity/study_activity_route_binding.dart';
 import '../theme/design_tokens.dart';
-import '../widgets/markdown_extensions.dart';
-import '../widgets/structured_content_renderer.dart';
+import '../widgets/batch_practice_content.dart';
+import 'batch_practice_recap_page.dart';
 
 enum _SubmitAction { firstBlank, freeze }
 
@@ -34,10 +32,12 @@ class BatchPracticePage extends StatefulWidget {
 
 typedef _EditorIdentity = ({String sessionId, String itemId, int generation});
 
-class _BatchPracticePageState extends State<BatchPracticePage> {
+class _BatchPracticePageState extends State<BatchPracticePage>
+    with WidgetsBindingObserver {
   BatchPracticeSession? _session;
   StudyActivityRouteBinding? _activity;
   bool _busy = false;
+  bool _completedUnavailable = false;
   bool _judging = false;
   bool _closing = false;
   bool _dirty = false;
@@ -53,13 +53,27 @@ class _BatchPracticePageState extends State<BatchPracticePage> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _open();
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _activity?.dispose();
     super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final session = _session;
+    if (state == AppLifecycleState.resumed &&
+        !_busy &&
+        !_closing &&
+        session != null &&
+        session.phase == BatchPracticePhase.completed) {
+      unawaited(_refreshResult(session));
+    }
   }
 
   Future<void> _open() async {
@@ -90,6 +104,7 @@ class _BatchPracticePageState extends State<BatchPracticePage> {
         _editorGeneration++;
       }
       _session = session;
+      _completedUnavailable = false;
       _error = null;
     });
     if (session.phase == BatchPracticePhase.completed) {
@@ -241,8 +256,15 @@ class _BatchPracticePageState extends State<BatchPracticePage> {
       if (mounted && !_closing) _showSession(result);
     } on BatchPracticeEmpty {
       if (mounted) setState(() => _error = '当前没有可练习的题目');
-    } catch (_) {
-      if (mounted && !_closing) {
+    } catch (error) {
+      final session = _session;
+      if (mounted &&
+          !_closing &&
+          error is BatchPracticeConflict &&
+          session != null &&
+          session.phase == BatchPracticePhase.completed) {
+        await _refreshResult(session);
+      } else if (mounted && !_closing) {
         setState(() => _error = '操作未完成，请重新载入已保存的进度');
       }
     } finally {
@@ -386,6 +408,35 @@ class _BatchPracticePageState extends State<BatchPracticePage> {
     }
   }
 
+  Future<void> _recap(BatchPracticeSession session) async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    await Navigator.of(context).push<void>(MaterialPageRoute(
+        builder: (_) => BatchPracticeRecapPage(
+            sessionId: session.id, readRecap: widget.command.readRecap)));
+    if (mounted) await _refreshResult(session);
+  }
+
+  Future<void> _refreshResult(BatchPracticeSession session) async {
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      final saved = await widget.command.readRecap(session.id);
+      if (!mounted) return;
+      if (saved == null) {
+        setState(() => _completedUnavailable = true);
+      } else {
+        _showSession(saved.session);
+      }
+    } catch (_) {
+      if (mounted) setState(() => _error = '无法核对本轮结果，请重试');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
   String _status(
       BatchPracticeItem item, BatchPracticeSession session, String? payload) {
     if (item.invalid) return '已失效';
@@ -491,23 +542,38 @@ class _BatchPracticePageState extends State<BatchPracticePage> {
                                     trailing: TextButton(
                                         onPressed: _busy
                                             ? null
-                                            : (_dirty ? _save : _open),
+                                            : (s?.phase ==
+                                                    BatchPracticePhase.completed
+                                                ? () => _refreshResult(s!)
+                                                : (_dirty ? _save : _open)),
                                         child: Text(_dirty ? '重试保存' : '重新载入'))),
                               if (s == null && _busy)
                                 const Center(
                                     child: CircularProgressIndicator()),
                               if (s != null && comparison != null)
                                 ..._compareDraft(s, comparison)
-                              else if (s != null &&
+                              else if (_completedUnavailable) ...[
+                                const Text(batchPracticeRoundUnavailable),
+                                TextButton(
+                                    onPressed: _exit,
+                                    child: const Text('返回题库')),
+                              ] else if (s != null &&
                                   s.phase == BatchPracticePhase.completed) ...[
                                 Text('本次练习已结算',
                                     style: Theme.of(context)
                                         .textTheme
                                         .headlineSmall),
-                                Text(
-                                    '${s.items.where((i) => !i.invalid && i.payload != null).length} 道已作答题目'),
+                                Wrap(spacing: 16, runSpacing: 4, children: [
+                                  for (final outcome
+                                      in BatchPracticeOutcome.values)
+                                    Text(
+                                        '${outcome.label} ${s.items.where((item) => s.settledOutcome(item) == outcome).length} 题'),
+                                ]),
                                 Wrap(spacing: 8, children: [
                                   FilledButton(
+                                      onPressed: _busy ? null : () => _recap(s),
+                                      child: const Text('查看本轮复盘')),
+                                  OutlinedButton(
                                       onPressed: _busy
                                           ? null
                                           : () => _act(widget.command.restart),
@@ -526,26 +592,6 @@ class _BatchPracticePageState extends State<BatchPracticePage> {
                             ]))))));
   }
 
-  Widget _field(RichContent? typed, String legacy, bool isTyped) {
-    if (isTyped) {
-      return typed == null
-          ? const Text('无')
-          : RichContentRenderer(content: typed);
-    }
-    return buildLatexWidget(context, legacy.isEmpty ? '无' : legacy);
-  }
-
-  String _draftText(String payload, BatchPracticeItem original) {
-    final data = jsonDecode(payload) as Map<String, dynamic>;
-    if (data['text'] case final String text) return text;
-    final labels = {
-      for (final option in original.view!.displayOptions)
-        option.optionId ?? option.label: option.label
-    };
-    final choices = (data['option_ids'] ?? data['labels']) as List;
-    return choices.map((id) => labels[id] ?? id).join('、');
-  }
-
   List<Widget> _compareDraft(BatchPracticeSession source,
       ({bool loaded, BatchPracticeSession? latest}) comparison) {
     final original = source.items[source.currentIndex];
@@ -556,7 +602,9 @@ class _BatchPracticePageState extends State<BatchPracticePage> {
       Text('第 ${source.currentIndex + 1} 题的修改尚未保存',
           style: Theme.of(context).textTheme.titleMedium),
       const Text('本地作答（可长按或选中复制）'),
-      SelectableText(_draft == null ? '已清空' : _draftText(_draft!, original)),
+      SelectableText(_draft == null
+          ? '已清空'
+          : batchPracticeAnswerText(_draft!, original.view)),
       if (_error != null) Text(_error!),
       if (!comparison.loaded) ...[
         const Text('已保存的进度发生变化，请先核对。'),
@@ -567,7 +615,7 @@ class _BatchPracticePageState extends State<BatchPracticePage> {
           const Text('此题已保存的作答'),
           SelectableText(saved.payload == null
               ? '未作答'
-              : _draftText(saved.payload!, original)),
+              : batchPracticeAnswerText(saved.payload!, original.view)),
         ],
         if (latest == null)
           const Text('此轮练习已清除。可以复制本地作答后退出。')
@@ -594,19 +642,13 @@ class _BatchPracticePageState extends State<BatchPracticePage> {
     final index = session.currentIndex;
     final item = session.items[index];
     final view = item.view;
-    final rawExplanation = view?.legacyRawExplanation;
-    final explanation = rawExplanation != null && rawExplanation.isNotEmpty
-        ? rawExplanation
-        : view?.legacyExplanation ?? '';
     final answering = session.phase == BatchPracticePhase.answering;
     final payload = _dirty ? _draft : item.payload;
     final data = payload == null
         ? const <String, dynamic>{}
         : jsonDecode(payload) as Map<String, dynamic>;
     final text = data['text'] as String? ?? '';
-    final choices = List<String>.from(
-        (data['kind'] == 'choice' ? data['option_ids'] : data['labels']) ??
-            const []);
+    final choices = batchPracticeChoiceKeys(data);
     final canEdit = answering && !_busy && !_closing && !item.invalid;
     final editor = (
       sessionId: session.id,
@@ -625,11 +667,13 @@ class _BatchPracticePageState extends State<BatchPracticePage> {
         if (payload != null)
           SelectableText('已保存的作答：${text.isEmpty ? choices.join('、') : text}'),
       ] else ...[
-        _field(view.typedStem, view.legacyStem, view.isTyped),
+        batchPracticeField(
+            context, view.typedStem, view.legacyStem, view.isTyped),
         const SizedBox(height: 12),
         if (item.modality == AnswerAttemptModality.choice)
           for (final option in view.displayOptions)
-            _option(view, option, choices, canEdit ? edit : null)
+            batchPracticeOption(
+                context, view, option, choices, canEdit ? edit : null)
         else if (answering)
           TextFormField(
               key: ValueKey(editor),
@@ -645,13 +689,7 @@ class _BatchPracticePageState extends State<BatchPracticePage> {
         else
           Text('我的作答：${text.isEmpty ? '未作答' : text}'),
         if (!answering) ...[
-          const Divider(),
-          const Text('标准答案'),
-          _field(view.typedAnswer, view.legacyAnswer, view.isTyped),
-          if (view.typedExplanation != null || explanation.isNotEmpty) ...[
-            const Text('解析'),
-            _field(view.typedExplanation, explanation, view.isTyped),
-          ],
+          ...batchPracticeReference(context, view),
           if (payload != null) ..._decision(session, item),
         ],
       ],
@@ -689,47 +727,6 @@ class _BatchPracticePageState extends State<BatchPracticePage> {
             child: const Text('确认全部结果并结算')),
       ],
     ];
-  }
-
-  Widget _option(PracticeQuestionContent view, PracticeOptionView option,
-      List<String> choices, ValueChanged<String?>? edit) {
-    final key = option.optionId ?? option.label;
-    final selected = choices.contains(key);
-    final raw = (option.legacyRaw ?? '').trim();
-    // An old option may already include its letter. Only treat the actual
-    // option label with a boundary as a label ("Apple" remains intact).
-    final label = RegExp.escape(option.label);
-    final hasLabel = !view.isTyped &&
-        RegExp('^(?:$label(?:[.．、:：)]|\\s|\$)|[（(]$label[）)])',
-                caseSensitive: false)
-            .hasMatch(raw);
-    return CheckboxListTile(
-        value: selected,
-        controlAffinity: ListTileControlAffinity.leading,
-        title: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          if (!hasLabel) Text('${option.label}. '),
-          Expanded(child: _field(option.typedContent, raw, view.isTyped)),
-        ]),
-        onChanged: edit == null
-            ? null
-            : (checked) {
-                final keys =
-                    view.allowsMultipleChoices ? {...choices} : <String>{};
-                if (checked == true) {
-                  keys.add(key);
-                } else {
-                  keys.remove(key);
-                }
-                final ordered = view.displayOptions
-                    .map((o) => o.optionId ?? o.label)
-                    .where(keys.contains)
-                    .toList();
-                edit(ordered.isEmpty
-                    ? null
-                    : view.isTyped
-                        ? AnswerAttemptPayload.choice(optionIds: ordered)
-                        : AnswerAttemptPayload.legacyChoice(labels: ordered));
-              });
   }
 
   List<Widget> _decision(BatchPracticeSession session, BatchPracticeItem item) {

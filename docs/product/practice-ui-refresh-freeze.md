@@ -142,3 +142,24 @@ recognize success after interruption. Again changes future scheduling. The
 submitted list stays fixed. Time on the route follows normal StudyActivity
 accounting. Navigation, editing, submission and judging create no formal
 attempts and confer no focused-training or StudyPlan credit.
+
+### Results and read-only recap
+
+The completion page counts correct, incorrect, unanswered and invalid positions
+from the saved round. A position invalidated before settlement counts as invalid
+even if it contains an answer. The final binary decision classifies settled
+answers, including human corrections to local or AI feedback.
+
+The answer card preserves the round's numbering. Filtering for incorrect answers
+and moving between positions change only the recap screen. Each item shows its
+saved response, final outcome, original verdict and feedback when present. The
+current source supplies the stem, options, reference and explanation only when
+its typed/legacy content fingerprint matches the saved item. A modified, deleted
+or unreadable source gets an explicit notice. Typed choice IDs can be shown as
+saved identifiers when their original labels cannot be verified.
+
+Recap reads are bound to the completed session ID. Replacing or clearing the
+saved round makes that recap unavailable. Opening, filtering, navigating,
+returning and reopening use local reads and create no model requests, learning
+records, scheduling changes or settlement receipts. Starting the next round
+remains an explicit action on the completion page.
