@@ -42,6 +42,9 @@ class _BatchPracticePageState extends State<BatchPracticePage> {
   String? _draft;
   Future<void>? _saving;
   String? _error;
+  // _session keeps the original item and _draft keeps even an intentional clear.
+  // A completed comparison can legitimately find no saved round after a purge.
+  ({bool loaded, BatchPracticeSession? latest})? _comparison;
 
   @override
   void initState() {
@@ -105,7 +108,7 @@ class _BatchPracticePageState extends State<BatchPracticePage> {
   // Save serially against the latest revision. Input remains responsive while a
   // write is pending, and each subsequent action waits for the latest edit.
   void _edit(String? payload) {
-    if (_busy || _closing) return;
+    if (_busy || _closing || _comparison != null) return;
     setState(() {
       _draft = payload;
       _dirty = true;
@@ -117,30 +120,104 @@ class _BatchPracticePageState extends State<BatchPracticePage> {
   Future<void> _save() =>
       _saving ??= _drainEdits().whenComplete(() => _saving = null);
 
+  BatchPracticeItem? _matchingItem(
+      BatchPracticeSession? latest, BatchPracticeItem original) {
+    if (latest == null || latest.id != _session!.id) return null;
+    return latest.items
+        .where((item) =>
+            item.id == original.id &&
+            item.questionId == original.questionId &&
+            item.fingerprint == original.fingerprint)
+        .singleOrNull;
+  }
+
+  Future<BatchPracticeSession?> _write(BatchPracticeSession base,
+      BatchPracticeItem original, String? payload) async {
+    try {
+      final saved = await widget.command.edit(base, original.id, payload);
+      if (!mounted) return null;
+      final item = _matchingItem(saved, original);
+      if (item != null && !item.invalid && item.payload == payload) {
+        return saved;
+      }
+      // Detect the repository's successful no-op when it discovers invalidation.
+      setState(() {
+        _comparison = (loaded: true, latest: saved);
+        _error = null;
+      });
+    } on BatchPracticeConflict {
+      if (mounted) {
+        setState(() {
+          _comparison = (loaded: false, latest: null);
+          _error = null;
+        });
+      }
+    } catch (_) {
+      if (mounted) setState(() => _error = '作答未保存，请重试');
+    }
+    return null;
+  }
+
   Future<void> _drainEdits() async {
-    while (mounted && _dirty) {
+    while (mounted && _dirty && _comparison == null) {
       final session = _session!;
       final item = session.items[session.currentIndex];
       final payload = _draft;
-      try {
-        final updated = await widget.command.edit(session, item.id, payload);
-        if (!mounted) return;
-        setState(() {
-          _session = updated;
-          if (payload == _draft) _dirty = false;
-          _error = null;
-        });
-      } catch (_) {
-        if (mounted) setState(() => _error = '作答未保存，请重试');
+      final saved = await _write(session, item, payload);
+      if (saved == null || !mounted) return;
+      setState(() {
+        _session = saved;
+        if (payload == _draft) _dirty = false;
+        _error = null;
+      });
+    }
+  }
+
+  Future<void> _compare({bool discard = false}) async {
+    if (_busy || _closing) return;
+    setState(() => _busy = true);
+    try {
+      final latest = await widget.command.loadExisting(_session!);
+      if (!mounted) return;
+      if (discard && latest != null) {
+        _acceptProgress(latest);
         return;
       }
+      setState(() {
+        _comparison = (loaded: true, latest: latest);
+        _error = null;
+      });
+    } catch (_) {
+      if (mounted) setState(() => _error = '无法读取已保存的进度，请重试');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  void _acceptProgress(BatchPracticeSession latest) {
+    _dirty = false;
+    _draft = null;
+    _comparison = null;
+    _editorGeneration++;
+    _showSession(latest);
+  }
+
+  Future<void> _reapply(
+      BatchPracticeSession compared, BatchPracticeItem original) async {
+    if (_busy || _closing) return;
+    setState(() => _busy = true);
+    try {
+      final saved = await _write(compared, original, _draft);
+      if (mounted && saved != null) _acceptProgress(saved);
+    } finally {
+      if (mounted) setState(() => _busy = false);
     }
   }
 
   Future<void> _act(
       Future<BatchPracticeSession> Function(BatchPracticeSession) action,
       {bool judging = false}) async {
-    if (_busy || _closing) return;
+    if (_busy || _closing || _comparison != null) return;
     setState(() {
       _busy = true;
       _judging = judging;
@@ -310,7 +387,9 @@ class _BatchPracticePageState extends State<BatchPracticePage> {
   @override
   Widget build(BuildContext context) {
     final s = _session;
+    final comparison = _comparison;
     final active = s != null &&
+        comparison == null &&
         s.phase != BatchPracticePhase.completed &&
         s.items.isNotEmpty;
     return PopScope(
@@ -343,7 +422,7 @@ class _BatchPracticePageState extends State<BatchPracticePage> {
                             key: ValueKey((s?.id, s?.currentIndex, s?.phase)),
                             padding: const EdgeInsets.all(16),
                             children: [
-                              if (_error != null)
+                              if (_error != null && comparison == null)
                                 ListTile(
                                     title: Text(_error!),
                                     trailing: TextButton(
@@ -354,7 +433,9 @@ class _BatchPracticePageState extends State<BatchPracticePage> {
                               if (s == null && _busy)
                                 const Center(
                                     child: CircularProgressIndicator()),
-                              if (s != null &&
+                              if (s != null && comparison != null)
+                                ..._compareDraft(s, comparison)
+                              else if (s != null &&
                                   s.phase == BatchPracticePhase.completed) ...[
                                 Text('本次练习已结算',
                                     style: Theme.of(context)
@@ -389,6 +470,61 @@ class _BatchPracticePageState extends State<BatchPracticePage> {
           : RichContentRenderer(content: typed);
     }
     return buildLatexWidget(context, legacy.isEmpty ? '无' : legacy);
+  }
+
+  String _draftText(String payload, BatchPracticeItem original) {
+    final data = jsonDecode(payload) as Map<String, dynamic>;
+    if (data['text'] case final String text) return text;
+    final labels = {
+      for (final option in original.view!.displayOptions)
+        option.optionId ?? option.label: option.label
+    };
+    final choices = (data['option_ids'] ?? data['labels']) as List;
+    return choices.map((id) => labels[id] ?? id).join('、');
+  }
+
+  List<Widget> _compareDraft(BatchPracticeSession source,
+      ({bool loaded, BatchPracticeSession? latest}) comparison) {
+    final original = source.items[source.currentIndex];
+    final latest = comparison.latest;
+    final saved = _matchingItem(latest, original);
+    final blocked = _busy || _closing;
+    return [
+      Text('第 ${source.currentIndex + 1} 题的修改尚未保存',
+          style: Theme.of(context).textTheme.titleMedium),
+      const Text('本地作答（可长按或选中复制）'),
+      SelectableText(_draft == null ? '已清空' : _draftText(_draft!, original)),
+      if (_error != null) Text(_error!),
+      if (!comparison.loaded) ...[
+        const Text('已保存的进度发生变化，请先核对。'),
+        OutlinedButton(
+            onPressed: blocked ? null : _compare, child: const Text('核对已保存进度')),
+      ] else ...[
+        if (saved != null) ...[
+          const Text('此题已保存的作答'),
+          SelectableText(saved.payload == null
+              ? '未作答'
+              : _draftText(saved.payload!, original)),
+        ],
+        if (latest == null)
+          const Text('此轮练习已清除。可以复制本地作答后退出。')
+        else ...[
+          if (source.id != latest.id)
+            const Text('已开始另一轮练习。')
+          else if (saved == null || saved.invalid)
+            const Text('原题已变更或删除。')
+          else if (latest.phase != BatchPracticePhase.answering)
+            const Text('此轮练习已提交，答案已锁定。')
+          else
+            FilledButton(
+                onPressed: blocked ? null : () => _reapply(latest, original),
+                child: const Text('将本地作答重新应用到此题')),
+          OutlinedButton(
+              onPressed: blocked ? null : () => _compare(discard: true),
+              child: const Text('放弃本地修改，载入已保存进度')),
+        ],
+      ],
+    ];
   }
 
   List<Widget> _question(BatchPracticeSession session) {

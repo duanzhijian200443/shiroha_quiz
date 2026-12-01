@@ -118,6 +118,162 @@ void main() {
             find.text('本次练习已结算').evaluate().isNotEmpty);
   }
 
+  final compare = find.text('核对已保存进度');
+  final reapply = find.text('将本地作答重新应用到此题');
+  final discard = find.text('放弃本地修改，载入已保存进度');
+  String answer(String text) => AnswerAttemptPayload.text(text: text);
+
+  testWidgets(
+      'invalidation preserves the latest input and the old saved answer',
+      (tester) async {
+    await tester.runAsync(() async {
+      final initial = await command.open(_bank, null);
+      await command.edit(initial, initial.items.first.id, answer('上次保存'));
+    });
+    await renderPage(tester);
+    await tester.runAsync(() => db.update('questions', {'content': '修改后的题干'},
+        where: 'id=?', whereArgs: ['q1']));
+    await tester.showKeyboard(find.byType(TextFormField));
+    // Send another editing update before the invalidation from the first save
+    // can be rendered. The comparison must show what the user last typed.
+    tester.testTextInput.enterText('中间内容');
+    tester.testTextInput.enterText('最后编辑的内容');
+    await _wait(tester, () => find.text('原题已变更或删除。').evaluate().isNotEmpty);
+    expect(find.widgetWithText(SelectableText, '最后编辑的内容'), findsOneWidget);
+    expect(find.widgetWithText(SelectableText, '上次保存'), findsOneWidget);
+    expect(reapply, findsNothing);
+    expect(find.text('统一提交'), findsNothing);
+    await tester.runAsync(() async {
+      final saved = await command.open(_bank, null);
+      expect(saved.items.first.invalid, isTrue);
+      expect(saved.items.first.payload, answer('上次保存'));
+      expect(await db.query('answer_attempts'), isEmpty);
+      expect(await db.query('review_logs'), isEmpty);
+    });
+    await _tap(tester, discard);
+    await _wait(
+        tester, () => find.text('第 1 / 2 题 · 已失效').evaluate().isNotEmpty);
+    expect(find.text('已保存的作答：上次保存'), findsOneWidget);
+    expect(sends, isEmpty);
+  });
+
+  testWidgets(
+      'reapplying a clear requires each revision and targets the original item',
+      (tester) async {
+    late BatchPracticeSession remote;
+    await tester.runAsync(() async {
+      final initial = await command.open(_bank, null);
+      remote =
+          await command.edit(initial, initial.items.first.id, answer('初稿'));
+    });
+    await renderPage(tester);
+    await tester.runAsync(() async {
+      remote =
+          await command.edit(remote, remote.items.first.id, answer('另一窗口'));
+      remote = await command.move(remote, 1);
+    });
+    await tester.enterText(find.byType(TextFormField), '');
+    await _wait(tester, () => compare.evaluate().isNotEmpty);
+    expect(find.text('已清空'), findsOneWidget);
+    await _tap(tester, compare);
+    await _wait(tester, () => reapply.evaluate().isNotEmpty);
+    expect(find.text('另一窗口'), findsOneWidget);
+    await tester.runAsync(() async {
+      remote =
+          await command.edit(remote, remote.items.first.id, answer('更新的答案'));
+      remote =
+          await command.edit(remote, remote.items.last.id, answer('第二题作答'));
+    });
+    await _tap(tester, reapply);
+    await _wait(tester, () => compare.evaluate().isNotEmpty);
+    expect(find.text('已清空'), findsOneWidget);
+    await _tap(tester, compare);
+    await _wait(tester, () => find.text('更新的答案').evaluate().isNotEmpty);
+    await _tap(tester, reapply);
+    await _wait(
+        tester, () => find.text('第 2 / 2 题 · 已答').evaluate().isNotEmpty);
+    expect(
+        tester.widget<EditableText>(find.byType(EditableText)).controller.text,
+        '第二题作答');
+    await tester.runAsync(() async {
+      final saved = (await command.loadExisting(remote))!;
+      expect(saved.currentIndex, 1);
+      expect(saved.items.first.payload, isNull);
+      expect(saved.items.last.payload, answer('第二题作答'));
+      expect(await db.query('answer_attempts'), isEmpty);
+      expect(await db.query('review_logs'), isEmpty);
+    });
+    expect(sends, isEmpty);
+  });
+
+  for (final change in ['freeze', 'restart', 'purge']) {
+    testWidgets('a draft cannot be reapplied after $change', (tester) async {
+      await renderPage(tester);
+      late BatchPracticeSession remote;
+      await tester.runAsync(() async {
+        remote = await command.move(await command.open(_bank, null), 1);
+      });
+      await tester.enterText(find.byType(TextFormField), '未保存答案');
+      await _wait(tester, () => compare.evaluate().isNotEmpty);
+      await _tap(tester, compare);
+      await _wait(tester, () => reapply.evaluate().isNotEmpty);
+      await tester.runAsync(() async {
+        if (change == 'purge') {
+          await db.delete('batch_practice_sessions');
+        } else {
+          remote = await command.freeze(remote);
+          if (change == 'restart') {
+            remote = await command.restart(await command.confirm(remote));
+          }
+        }
+      });
+      await _tap(tester, reapply);
+      await _wait(tester, () => compare.evaluate().isNotEmpty);
+      await _tap(tester, compare);
+      final reason = switch (change) {
+        'freeze' => '此轮练习已提交，答案已锁定。',
+        'restart' => '已开始另一轮练习。',
+        _ => '此轮练习已清除。可以复制本地作答后退出。',
+      };
+      await _wait(tester, () => find.text(reason).evaluate().isNotEmpty);
+      expect(find.text('未保存答案'), findsOneWidget);
+      expect(reapply, findsNothing);
+      await tester.runAsync(() async {
+        final saved = await command.loadExisting(remote);
+        if (change == 'purge') {
+          expect(saved, isNull);
+        } else {
+          expect(saved!.items.every((i) => i.payload == null), isTrue);
+        }
+        expect(await db.query('answer_attempts'), isEmpty);
+        expect(await db.query('review_logs'), isEmpty);
+      });
+      expect(filters, change == 'restart' ? [null, null] : [null]);
+      expect(sends, isEmpty);
+    });
+  }
+
+  testWidgets(
+      'temporary save failure retries the edit without conflict recovery',
+      (tester) async {
+    await renderPage(tester);
+    await tester.runAsync(() => db.execute('''
+      CREATE TEMP TRIGGER reject_draft BEFORE UPDATE OF payload ON batch_practice_items
+      BEGIN SELECT RAISE(ABORT, 'temporary failure'); END
+    '''));
+    await tester.enterText(find.byType(TextFormField), '重试保留输入');
+    final retry = find.text('重试保存');
+    await _wait(tester, () => retry.evaluate().isNotEmpty);
+    expect(compare, findsNothing);
+    await tester.runAsync(() => db.execute('DROP TRIGGER reject_draft'));
+    await _tap(tester, retry);
+    await _wait(tester, () => retry.evaluate().isEmpty);
+    await tester.runAsync(() async {
+      final saved = await command.open(_bank, null);
+      expect(saved.items.first.payload, answer('重试保留输入'));
+    });
+  });
+
   testWidgets(
       'bank type entry, persisted card navigation and explicit self settlement',
       (tester) async {
@@ -217,7 +373,18 @@ void main() {
     expect(find.text('C. '), findsOneWidget);
     expect(find.text('Cherry', findRichText: true), findsOneWidget);
     expect(find.text('标准答案'), findsNothing);
+    await tester.runAsync(() async {
+      final current = await command.open(_bank, 0);
+      await command.move(current, 0);
+    });
     await _tap(tester, tiles.first);
+    await _wait(tester, () => compare.evaluate().isNotEmpty);
+    expect(find.text('A'), findsOneWidget);
+    await _tap(tester, compare);
+    await _wait(tester, () => reapply.evaluate().isNotEmpty);
+    expect(find.text('未作答'), findsOneWidget);
+    await _tap(tester, reapply);
+    await _wait(tester, () => tiles.evaluate().length == 3);
     expect(tester.widget<CheckboxListTile>(tiles.first).value, isTrue);
     await _tap(tester, tiles.first);
     expect(tester.widget<CheckboxListTile>(tiles.first).value, isFalse);
