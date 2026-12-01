@@ -40,7 +40,8 @@ final class PhotoAnswerSubmissionCommand {
           required String questionId,
           required AnswerAttemptSessionKind sessionKind,
           required int answeredAt,
-          int? durationMs}) =>
+          int? durationMs,
+          Future<void> Function(AnswerAttempt)? replaceTextDraft}) =>
       BackupRestoreMutationGate.instance.runMutation(() async {
         if (!photo.result.isSuccess ||
             questionId.isEmpty ||
@@ -72,7 +73,8 @@ final class PhotoAnswerSubmissionCommand {
               PhotoAnswerSubmissionFailure.imageSaveFailed);
         }
         try {
-          await _attempts.recordAttempt(AnswerAttempt(
+          final record = replaceTextDraft ?? _attempts.recordAttempt;
+          await record(AnswerAttempt(
               attemptId: attemptId,
               questionId: questionId,
               sessionKind: sessionKind,

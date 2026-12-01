@@ -627,9 +627,7 @@ class ReviewRepository implements StudyMetricsQueryPort {
   }
 
   Future<PersistedQuestion> loadPendingQuestion(String id) async =>
-      (await materializeExactQuestions(await _db, [id],
-              maxIds: 1, requireReviewState: true))
-          .single;
+      (await materializeExactQuestions(await _db, [id], maxIds: 1)).single;
 
   /// Narrow SPL-1-U0 selected-ID materialization.
   ///

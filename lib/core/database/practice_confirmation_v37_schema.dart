@@ -1,3 +1,4 @@
+import '../../data/persistence/practice_confirmation_codec.dart';
 import 'sqflite_runtime.dart';
 
 const practiceConfirmationSchemaVersion = 37;
@@ -52,5 +53,24 @@ Future<void> validatePracticeConfirmationSchema(DatabaseExecutor db) async {
     if (rows.length != 1 || rows.single['sql'] != entry.value) {
       throw const FormatException('Invalid practice confirmation schema.');
     }
+  }
+}
+
+/// Portable snapshots must be readable by the same decoders as live practice.
+Future<void> validatePracticeConfirmationData(DatabaseExecutor db) async {
+  final settings = await db.query('app_settings',
+      columns: ['value'], where: 'key=?', whereArgs: [practicePreferencesKey]);
+  if (settings.isNotEmpty) decodePracticePreferences(settings.single['value']);
+  String? lastId;
+  while (true) {
+    final rows = await db.query('practice_pending',
+        orderBy: 'id',
+        limit: 64,
+        where: lastId == null ? null : 'id > ?',
+        whereArgs: lastId == null ? null : [lastId]);
+    for (final row in rows) {
+      lastId = decodePendingPracticeAnswer(row).id;
+    }
+    if (rows.length < 64) return;
   }
 }

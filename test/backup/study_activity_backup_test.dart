@@ -171,8 +171,12 @@ void main() {
     expect((await db.query('review_states')).single['reps'], 0);
     expect((await command.pending('P1', 2))?.id, first.id);
     await db.execute('DROP TRIGGER stop_receipt');
-    expect(await Future.wait([command.confirm(first), command.confirm(first)]),
-        [3, 3]);
+    final concurrent =
+        await Future.wait([command.confirm(first), command.confirm(first)]);
+    expect(
+        concurrent,
+        unorderedEquals(
+            [(grade: 3, newlySettled: true), (grade: 3, newlySettled: false)]));
     final second = draft('presentation-two');
     await command.save(second);
     await command
@@ -193,9 +197,10 @@ void main() {
     expect(resumed.finalCorrect, true);
     expect(resumed.original, PracticeVerdict.incorrect);
     expect((await command.preferences()).manualRating, true);
-    expect(await command.confirm(first), 3);
+    expect(await command.confirm(first), (grade: 3, newlySettled: false));
     await expectLater(command.confirm(first, manualGrade: 2), throwsStateError);
-    expect(await command.confirm(resumed, manualGrade: 4), 4);
+    expect(await command.confirm(resumed, manualGrade: 4),
+        (grade: 4, newlySettled: true));
     expect((await db.query('review_states')).single['reps'], 2);
     expect(
         (await db.query('review_logs', orderBy: 'grade'))
@@ -205,6 +210,64 @@ void main() {
     expect(await db.query('practice_confirmations'), hasLength(2));
     expect(await command.pending('P1', 2), isNull);
   });
+  for (final corruptSettings in [true, false]) {
+    test(
+        'P1 rejects unreadable ${corruptSettings ? 'preferences' : 'draft payload'} before B0 swap',
+        () async {
+      final live = await helper.database;
+      await live.insert('questions', {
+        'id': 'kept',
+        'bank_name': 'P1',
+        'type': 2,
+        'content': '1+1',
+        'options': '[]',
+        'standard_answer': '2',
+        'created_at': 1,
+      });
+      final command = ImmediatePracticeCommand(
+          PracticeConfirmationRepository(helper.database));
+      final question =
+          (await materializeExactQuestions(live, ['kept'], maxIds: 1)).single;
+      await command.setPreferences(
+          (strategy: PracticeStrategy.self, manualRating: false));
+      await command.save(PendingPracticeAnswer(
+          id: 'pending',
+          bank: 'P1',
+          filterType: -1,
+          questionId: question.storageId,
+          fingerprint: question.practiceFingerprint,
+          revision: 1,
+          modality: AnswerAttemptModality.text,
+          payload: AnswerAttemptPayload.text(text: '2'),
+          strategy: PracticeStrategy.self,
+          revealed: false,
+          original: PracticeVerdict.none,
+          feedback: '',
+          finalCorrect: null,
+          answeredAt: 123));
+      final path = p.join(temp.path, 'candidate.db');
+      await snapshots.createSanitizedSnapshot(path);
+      final candidate = await databaseFactory.openDatabase(path);
+      if (corruptSettings) {
+        await candidate.update('app_settings',
+            {'value': '{"strategy":"self","manual_rating":"false"}'},
+            where: 'key=?', whereArgs: ['practice_preferences_v1']);
+      } else {
+        await candidate.update('practice_pending', {
+          'payload': AnswerAttemptPayload.choice(optionIds: ['a'])
+        });
+      }
+      await candidate.close();
+      final archive =
+          await package(path, DatabaseHelper.databaseVersion, 'malformed');
+      await expectLater(runtime().prepareRestore(archive), _invalid);
+      expect((await command.preferences()).strategy, PracticeStrategy.self);
+      expect((await command.pending('P1', null))!.payload,
+          AnswerAttemptPayload.text(text: '2'));
+      expect(await live.query('answer_attempts'), isEmpty);
+    });
+  }
+
   test(
       'snapshot closes active/paused only in copy, keeping segments and live facts',
       () async {

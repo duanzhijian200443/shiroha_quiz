@@ -26,6 +26,11 @@ Strict bounded JSON parsing fails closed; only one outer presentation code fence
 is tolerated. There is no answer-specific OCR path. Document and question-import
 OCR remain independent and unchanged.
 
+In bank-detail immediate practice, explicit photo capture is available for a
+subjective question in each text grading strategy. Cancellation or failed
+submission preserves any saved text. When an existing draft is replaced,
+the image Attempt and revision-checked draft removal share a transaction.
+
 The confirmation screen renders transcription with the existing math renderer.
 Empty transcription is valid for non-textual answers. Retaking discards the
 result. Only explicit submission invokes PhotoAnswerSubmissionCommand, which

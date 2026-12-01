@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shiroha_quiz/core/database/database_helper.dart';
 import 'package:shiroha_quiz/application/backup/backup_restore_gate.dart';
 import 'package:shiroha_quiz/application/capabilities/capability.dart';
 import 'package:shiroha_quiz/application/external/external_authorization.dart';
@@ -615,7 +616,7 @@ void main() {
     final readiness = OfflineReadiness(() async {
       expect(
           (await h.s.h.db.rawQuery('PRAGMA user_version')).single.values.single,
-          36);
+          DatabaseHelper.databaseVersion);
     });
     final host = LocalHostDispatchCore(gateway: gateway, readiness: readiness);
     try {

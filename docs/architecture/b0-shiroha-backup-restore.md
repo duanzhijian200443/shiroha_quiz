@@ -25,7 +25,9 @@ bodies, credentials and live callbacks are excluded. V36 and earlier staged
 databases migrate through DatabaseHelper with empty new tables. Package
 versions are unchanged. The pending question is revalidated after restore.
 Question deletion cascades pending input; receipts follow Attempt retention.
-A restored queue is rebuilt when the user opens practice.
+When validating a portable backup before swap, use the live preference and
+answer decoders to check the saved strategy, manual-rating flag and payload
+for its declared modality. Opening practice rebuilds the remaining queue.
 
 ### Statistics authorization at schema v36
 

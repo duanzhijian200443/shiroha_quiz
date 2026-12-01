@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import '../../data/models/import_question_validation.dart';
 import '../../data/models/persisted_question.dart';
 import '../../data/models/question.dart';
 import '../../domain/content/content_node.dart';
@@ -347,21 +348,51 @@ int _legacyTypeCode(PracticeQuestionKind kind) {
 }
 
 extension PracticeAnswerKey on PracticeQuestionView {
+  bool get allowsMultipleChoices =>
+      kind == PracticeQuestionKind.multipleChoice ||
+      (isTyped && answerOptionIds.length > 1);
+
   Set<String> get choiceKey {
-    if (isTyped) return answerOptionIds.toSet();
-    final key = legacyAnswer.trim().toUpperCase();
-    if (!RegExp(r'^[A-Z](?:[、,，\s]*[A-Z])*$').hasMatch(key)) return {};
-    final labels = RegExp('[A-Z]').allMatches(key).map((m) => m[0]!).toSet();
-    if (!displayOptions.map((o) => o.label).toSet().containsAll(labels) ||
-        (kind == PracticeQuestionKind.singleChoice && labels.length != 1)) {
+    final keys = isTyped ? answerOptionIds : _legacyChoiceKeys();
+    final expected = keys.toSet();
+    final available = displayOptions.map((o) => o.optionId ?? o.label).toSet();
+    if (expected.length != keys.length ||
+        available.length != displayOptions.length ||
+        !available.containsAll(expected) ||
+        (!allowsMultipleChoices && expected.length != 1)) {
       return {};
     }
-    return labels;
+    return expected;
   }
 
-  String? get comparableFill {
-    if (!isTyped) return legacyAnswer;
-    final nodes = contentAnswer?.nodes;
+  List<String> _legacyChoiceKeys() {
+    final parsed = parseChoiceAnswerLabels(legacyAnswer);
+    if (parsed.parsed || kind != PracticeQuestionKind.multipleChoice) {
+      return parsed.labels;
+    }
+    // Older multiple-choice keys also used space-separated or unordered labels.
+    final key = legacyAnswer.trim();
+    if (!RegExp(r'^(?:[A-Z]{2,}|[a-zA-Z](?:\s+[a-zA-Z])+)$').hasMatch(key)) {
+      return const [];
+    }
+    return key.toUpperCase().replaceAll(RegExp(r'\s+'), '').split('');
+  }
+
+  bool get canJudgeShortAnswerAsText =>
+      kind == PracticeQuestionKind.shortAnswer &&
+      comparableAnswer != null &&
+      (isTyped ? _completeText(typedStem) != null : stemText.trim().isNotEmpty);
+
+  /// Automated text judgement needs a complete textual reference. An image,
+  /// fallback, or table can still be shown in full for user judgement.
+  String? get comparableAnswer => isTyped
+      ? _completeText(contentAnswer)
+      : isMeaningfulAnswer(legacyAnswer)
+          ? legacyAnswer
+          : null;
+
+  String? _completeText(RichContent? content) {
+    final nodes = content?.nodes;
     if (nodes == null || nodes.isEmpty) return null;
     final pieces = <String>[];
     for (final node in nodes) {
@@ -376,6 +407,7 @@ extension PracticeAnswerKey on PracticeQuestionView {
           return null;
       }
     }
-    return pieces.join();
+    final text = pieces.join();
+    return text.trim().isEmpty ? null : text;
   }
 }

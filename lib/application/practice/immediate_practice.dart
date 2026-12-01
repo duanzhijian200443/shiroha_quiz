@@ -61,7 +61,8 @@ abstract interface class PracticeConfirmationStore {
   Future<PendingPracticeAnswer?> pending(String bank, int filterType);
   Future<void> save(PendingPracticeAnswer answer);
   Future<void> discard(String id, int revision);
-  Future<void> settle(String id, int revision, int grade, bool correct);
+  Future<void> replaceDraftWithPhoto(AnswerAttempt photo, int revision);
+  Future<bool> settle(String id, int revision, int grade, bool correct);
 }
 
 final class ImmediatePracticeCommand {
@@ -87,16 +88,28 @@ final class ImmediatePracticeCommand {
       BackupRestoreMutationGate.instance
           .runMutation(() => _store.discard(id, revision));
 
-  Future<int> confirm(PendingPracticeAnswer answer, {int? manualGrade}) async {
+  Future<void> replaceDraftWithPhoto(AnswerAttempt photo, int revision) {
+    if (photo.modality != AnswerAttemptModality.image ||
+        photo.sessionKind != AnswerAttemptSessionKind.normal) {
+      throw StateError('需要当前练习的图片作答');
+    }
+    AnswerAttemptPayload.validateForModality(
+        photo.modality, photo.answerPayloadJson);
+    return BackupRestoreMutationGate.instance
+        .runMutation(() => _store.replaceDraftWithPhoto(photo, revision));
+  }
+
+  Future<({int grade, bool newlySettled})> confirm(PendingPracticeAnswer answer,
+      {int? manualGrade}) async {
     final correct = answer.finalCorrect;
     if (!answer.revealed || correct == null || answer.payload == null) {
       throw StateError('请先完成作答和判定');
     }
     final grade = manualGrade ?? (correct ? 3 : 1);
     if (grade < 1 || grade > 4) throw RangeError.range(grade, 1, 4);
-    await BackupRestoreMutationGate.instance.runMutation(
+    final newlySettled = await BackupRestoreMutationGate.instance.runMutation(
         () => _store.settle(answer.id, answer.revision, grade, correct));
-    return grade;
+    return (grade: grade, newlySettled: newlySettled);
   }
 }
 

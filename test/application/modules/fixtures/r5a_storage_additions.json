@@ -214,7 +214,7 @@
     },
     {
       "before": "      await validateTrainingContentV29Schema(db);\n",
-      "after": "      await validateTrainingContentV29Schema(db);\n      await validatePracticeConfirmationSchema(db);\n",
+      "after": "      await validateTrainingContentV29Schema(db);\n      await validatePracticeConfirmationSchema(db);\n      await validatePracticeConfirmationData(db);\n",
       "count": 1
     }
   ]

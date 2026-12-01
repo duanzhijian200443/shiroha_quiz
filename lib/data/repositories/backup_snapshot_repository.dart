@@ -244,6 +244,7 @@ final class BackupSnapshotRepository {
       await validateExternalAccessV35Schema(db);
       await validateTrainingContentV29Schema(db);
       await validatePracticeConfirmationSchema(db);
+      await validatePracticeConfirmationData(db);
       await validateTrainingContentV29Data(db);
       await validateImportTaskV31Schema(db);
       await validateStudyActivityV30Schema(db);

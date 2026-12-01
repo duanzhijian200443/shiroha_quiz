@@ -170,7 +170,11 @@ class _PracticePageState extends State<PracticePage> {
 
   ImmediatePracticeCommand get _immediateCommand =>
       _practiceDependencies.immediate ?? (throw StateError('即时答题服务不可用'));
+  PracticeStrategy _preferredStrategy = PracticeStrategy.smart;
   PracticeStrategy _strategy = PracticeStrategy.smart;
+  PracticeQuestionQueue? _bankQueue;
+  PracticeQuestionQueue? get _queue =>
+      _bankQueue ?? ReviewEngineService().currentSessionQueue;
   bool _manualRating = false;
   String _presentationId = '';
   int _savedRevision = 0;
@@ -186,7 +190,9 @@ class _PracticePageState extends State<PracticePage> {
   bool _saveFailed = false;
 
   bool get _immediate =>
-      widget.bankImmediatePractice && !_attemptRecordedForCurrentPresentation;
+      widget.bankImmediatePractice &&
+      _currentQuestion?.isPreview == false &&
+      !_attemptRecordedForCurrentPresentation;
   String? get _payload {
     if (isSubjective) {
       final answer = _subjectiveController.text;
@@ -194,11 +200,11 @@ class _PracticePageState extends State<PracticePage> {
           ? null
           : AnswerAttemptPayload.text(text: answer);
     }
-    if (_choices.isEmpty) return null;
     final selected = _currentQuestion!.displayOptions
         .map((o) => o.optionId ?? o.label)
         .where(_choices.contains)
         .toList();
+    if (selected.isEmpty) return null;
     return _currentQuestion!.isTyped
         ? AnswerAttemptPayload.choice(optionIds: selected)
         : AnswerAttemptPayload.legacyChoice(labels: selected);
@@ -272,8 +278,8 @@ class _PracticePageState extends State<PracticePage> {
       if (draft.modality == AnswerAttemptModality.text) {
         _subjectiveController.text = data['text'] as String;
       } else {
-        _choices
-            .addAll(List<String>.from(data['option_ids'] ?? data['labels']));
+        final key = data['kind'] == 'choice' ? 'option_ids' : 'labels';
+        _choices.addAll(List<String>.from(data[key]));
       }
     }
   }
@@ -323,6 +329,8 @@ class _PracticePageState extends State<PracticePage> {
     }
     final view = _currentQuestion!;
     final command = _immediateCommand;
+    final submittedPayload = _payload;
+    final submittedText = _subjectiveController.text;
     setState(() => _isAiJudging = true);
     var verdict = PracticeVerdict.none;
     String? feedback;
@@ -331,14 +339,12 @@ class _PracticePageState extends State<PracticePage> {
         if (!isSubjective) {
           verdict = judgePracticeChoice(_choices, view.choiceKey);
         } else if (view.kind == PracticeQuestionKind.fillBlank) {
-          verdict = judgePracticeFill(
-              _subjectiveController.text, view.comparableFill);
-        } else if (view.kind == PracticeQuestionKind.shortAnswer &&
+          verdict = judgePracticeFill(submittedText, view.comparableAnswer);
+        } else if (view.canJudgeShortAnswerAsText &&
             _strategy == PracticeStrategy.smart) {
           final result = await AiDependenciesScope.of(context)
               .aiService
-              .judgePracticeText(
-                  view.stemText, view.answerText, _subjectiveController.text);
+              .judgePracticeText(view.stemText, view.answerText, submittedText);
           verdict = result.verdict;
           feedback = result.feedback;
         }
@@ -350,6 +356,11 @@ class _PracticePageState extends State<PracticePage> {
     if (!mounted ||
         !identical(view, _currentQuestion) ||
         !identical(command, _immediateCommand)) {
+      return;
+    }
+    if (_isExiting || _payload != submittedPayload) {
+      setState(() => _isAiJudging = false);
+      if (!_isExiting) _message('答案已修改，请重新核对');
       return;
     }
     setState(() {
@@ -373,19 +384,26 @@ class _PracticePageState extends State<PracticePage> {
     final view = _currentQuestion!;
     setState(() => _isSubmittingGrade = true);
     try {
+      final preferences = await _immediateCommand.preferences();
       await _flushDraft();
       if (skip) {
         if (_savedRevision > 0) {
           await _immediateCommand.discard(_presentationId, _savedRevision);
         }
       } else {
-        final grade = await _immediateCommand.confirm(_snapshot(_savedRevision),
-            manualGrade: manualGrade);
-        if (mounted && grade == 1) {
-          ReviewEngineService().requeueQuestion(view.source!);
+        final result = await _immediateCommand
+            .confirm(_snapshot(_savedRevision), manualGrade: manualGrade);
+        if (!mounted) return;
+        if (!result.newlySettled) {
+          setState(() => _error = '本题已在其他练习中确认，请重新打开练习');
+          return;
         }
+        if (result.grade == 1) _queue?.requeueQuestion(view.source!);
       }
-      if (mounted) _loadNextQuestion();
+      if (!mounted) return;
+      _preferredStrategy = preferences.strategy;
+      _manualRating = preferences.manualRating;
+      _loadNextQuestion();
     } catch (_) {
       _message('本题未能完成，请重试或退出后恢复');
     } finally {
@@ -394,7 +412,7 @@ class _PracticePageState extends State<PracticePage> {
   }
 
   Future<void> _practiceSettings() async {
-    var strategy = _strategy;
+    var strategy = _preferredStrategy;
     var manual = _manualRating;
     final saved = await _temporaryCover(() => showDialog<bool>(
         context: context,
@@ -437,7 +455,8 @@ class _PracticePageState extends State<PracticePage> {
           .setPreferences((strategy: strategy, manualRating: manual));
       if (!mounted) return;
       setState(() {
-        _strategy = strategy;
+        _preferredStrategy = strategy;
+        if (!_isAnswerRevealed) _strategy = strategy;
         _manualRating = manual;
       });
       if (_payload != null || _isAnswerRevealed) await _saveDraft();
@@ -463,8 +482,7 @@ class _PracticePageState extends State<PracticePage> {
             child: Text(_isAiJudging
                 ? '判题中…'
                 : _strategy == PracticeStrategy.smart &&
-                        _currentQuestion!.kind ==
-                            PracticeQuestionKind.shortAnswer
+                        _currentQuestion!.canJudgeShortAnswerAsText
                     ? '提交给 AI 判题'
                     : '核对答案')),
       ] else ...[
@@ -549,13 +567,8 @@ class _PracticePageState extends State<PracticePage> {
     final dependencies = AiDependenciesScope.of(context);
     setState(() => _isRecordingAttempt = true);
     try {
-      if (_immediate) {
-        await _flushDraft();
-        if (_savedRevision > 0) {
-          await _immediateCommand.discard(_presentationId, _savedRevision);
-          _savedRevision = 0;
-        }
-      }
+      if (_immediate) await _flushDraft();
+      if (!mounted) return;
       final photo = _pendingPhoto ??
           await _temporaryCover(() => (widget.photoAnswerCaptureLauncher ??
                   _openSubjectiveAnswerCapture)(
@@ -565,15 +578,23 @@ class _PracticePageState extends State<PracticePage> {
       }
       if (!photo.result.isSuccess) return;
       _pendingPhoto = photo;
-      _pendingPhotoAttemptId ??= const Uuid().v4();
+      _pendingPhotoAttemptId ??=
+          _immediate ? _presentationId : const Uuid().v4();
       if (!view.isPreview) {
         final submission = dependencies.photoAnswerSubmission;
         if (submission == null) {
           throw const PhotoAnswerSubmissionException(
               PhotoAnswerSubmissionFailure.imageSaveFailed);
         }
+        final revision = _savedRevision;
+        final draftOwner =
+            _immediate && revision > 0 ? _immediateCommand : null;
         final now = DateTime.now().millisecondsSinceEpoch;
         await submission.submit(
+            replaceTextDraft: draftOwner == null
+                ? null
+                : (attempt) =>
+                    draftOwner.replaceDraftWithPhoto(attempt, revision),
             photo: photo,
             attemptId: _pendingPhotoAttemptId!,
             questionId: view.storageId,
@@ -667,6 +688,9 @@ class _PracticePageState extends State<PracticePage> {
         // ReviewEngineService.initPreparedStudySession; skip the repository
         // session read. _previewQuestions stays null, so the queue (and the
         // normal grade/FSRS/requeue paths) are used.
+      } else if (widget.bankImmediatePractice) {
+        _bankQueue = await ReviewEngineService()
+            .createStudyQueue(widget.bankName!, type: widget.filterType);
       } else {
         final bankName = widget.bankName ?? '默认题库';
         // 核心修复：把被遗忘的 filterType 过滤条件传给调度器，实现题型物理隔离
@@ -679,13 +703,13 @@ class _PracticePageState extends State<PracticePage> {
       PendingPracticeAnswer? pending;
       if (widget.bankImmediatePractice) {
         final prefs = await _immediateCommand.preferences();
-        _strategy = prefs.strategy;
+        _preferredStrategy = prefs.strategy;
         _manualRating = prefs.manualRating;
         pending = await _immediateCommand.pending(
             widget.bankName!, widget.filterType);
         if (!mounted) return;
         if (pending != null &&
-            !await ReviewEngineService().prioritizePendingQuestion(
+            !await _queue!.prioritizePendingQuestion(
                 pending.questionId, pending.fingerprint)) {
           await _immediateCommand.discard(pending.id, pending.revision);
           pending = null;
@@ -715,7 +739,7 @@ class _PracticePageState extends State<PracticePage> {
         _previewIndex++;
       }
     } else {
-      final persisted = ReviewEngineService().popNextQuestion();
+      final persisted = _queue?.popNextQuestion();
       if (persisted != null) {
         nextQ = PracticeQuestionViewAdapter.fromPersisted(persisted);
       }
@@ -729,7 +753,8 @@ class _PracticePageState extends State<PracticePage> {
 
     setState(() {
       _currentQuestion = nextQ;
-      if (widget.bankImmediatePractice) {
+      if (widget.bankImmediatePractice && !nextQ!.isPreview) {
+        _strategy = _preferredStrategy;
         _elapsedBeforeResumeMs = 0;
         _answerDurationMs = null;
         _presentationId = const Uuid().v4();
@@ -738,7 +763,7 @@ class _PracticePageState extends State<PracticePage> {
         _original = PracticeVerdict.none;
         _finalCorrect = null;
         _choices.clear();
-        _fingerprint = nextQ!.source!.practiceFingerprint;
+        _fingerprint = nextQ.source!.practiceFingerprint;
         _answeredAt = DateTime.now().millisecondsSinceEpoch ~/ 1000;
       }
       _isAnswerRevealed = false;
@@ -846,7 +871,7 @@ class _PracticePageState extends State<PracticePage> {
         await submitFn(view.storageId, grade);
         if (!mounted) return;
         if (grade == 1) {
-          ReviewEngineService().requeueQuestion(view.source!);
+          _queue?.requeueQuestion(view.source!);
         }
       } catch (e) {
         debugPrint('Submit review failed: $e');
@@ -1226,6 +1251,9 @@ class _PracticePageState extends State<PracticePage> {
   Widget _buildQuestionCard(PracticeQuestionView view) => _section(
       key: const ValueKey('practice-question-card'),
       title: switch (view.kind) {
+        PracticeQuestionKind.singleChoice
+            when _immediate && view.allowsMultipleChoices =>
+          '多选题',
         PracticeQuestionKind.singleChoice => '单选题',
         PracticeQuestionKind.multipleChoice => '选择题',
         PracticeQuestionKind.fillBlank => '填空题',
@@ -1308,8 +1336,7 @@ class _PracticePageState extends State<PracticePage> {
                 : () => setState(() {
                       if (_immediate) {
                         final key = option.optionId ?? option.label;
-                        if (_currentQuestion!.kind !=
-                            PracticeQuestionKind.multipleChoice) {
+                        if (!_currentQuestion!.allowsMultipleChoices) {
                           _choices.clear();
                         }
                         if (!_choices.add(key)) _choices.remove(key);
@@ -1506,6 +1533,11 @@ class _PracticePageState extends State<PracticePage> {
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
           TextField(
               controller: _subjectiveController,
+              readOnly: _immediate &&
+                  (_isAiJudging ||
+                      _isSubmittingGrade ||
+                      _isRecordingAttempt ||
+                      _isExiting),
               onChanged: _immediate
                   ? (_) {
                       setState(() {});
@@ -1529,10 +1561,8 @@ class _PracticePageState extends State<PracticePage> {
                   filled: true,
                   fillColor: colors.surfaceContainerLow,
                   contentPadding: const EdgeInsets.all(14))),
-          if ((!_immediate ||
-                  (_strategy == PracticeStrategy.smart && _payload == null)) &&
-              (view.kind == PracticeQuestionKind.fillBlank ||
-                  view.kind == PracticeQuestionKind.shortAnswer)) ...[
+          if (view.kind == PracticeQuestionKind.fillBlank ||
+              view.kind == PracticeQuestionKind.shortAnswer) ...[
             const SizedBox(height: 8),
             OutlinedButton.icon(
                 key: const ValueKey('subjective-answer-photo-action'),
@@ -1852,7 +1882,7 @@ class _PracticePageState extends State<PracticePage> {
 
       if (newQuestion != null) {
         // Enqueue the new variant to be shown immediately next!
-        ReviewEngineService().requeueQuestion(
+        _queue?.requeueQuestion(
           LegacyPersistedQuestion(question: newQuestion),
         );
 

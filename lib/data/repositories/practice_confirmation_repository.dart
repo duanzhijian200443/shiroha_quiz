@@ -5,6 +5,7 @@ import '../../core/database/sqflite_runtime.dart';
 import '../../domain/attempt/answer_attempt.dart';
 import '../../domain/review/practice_rating.dart';
 import '../models/persisted_question.dart';
+import '../persistence/practice_confirmation_codec.dart';
 import 'exact_question_materializer.dart';
 
 final class PracticeConfirmationRepository
@@ -12,22 +13,17 @@ final class PracticeConfirmationRepository
   PracticeConfirmationRepository(this._database);
   // Bound to this composition. A pre-restore callback cannot acquire the replacement DB.
   final Future<Database> _database;
-  static const _settingsKey = 'practice_preferences_v1';
   static final _conflict = StateError('作答已变化，请重新进入练习');
 
   @override
   Future<PracticePreferences> preferences() async {
     final db = await _database;
-    final rows = await db
-        .query('app_settings', where: 'key=?', whereArgs: [_settingsKey]);
+    final rows = await db.query('app_settings',
+        where: 'key=?', whereArgs: [practicePreferencesKey]);
     if (rows.isEmpty) {
       return (strategy: PracticeStrategy.smart, manualRating: false);
     }
-    final value = jsonDecode(rows.single['value'] as String) as Map;
-    return (
-      strategy: PracticeStrategy.values.byName(value['strategy'] as String),
-      manualRating: value['manual_rating'] as bool
-    );
+    return decodePracticePreferences(rows.single['value']);
   }
 
   @override
@@ -36,7 +32,7 @@ final class PracticeConfirmationRepository
     await db.insert(
         'app_settings',
         {
-          'key': _settingsKey,
+          'key': practicePreferencesKey,
           'value': jsonEncode({
             'strategy': value.strategy.name,
             'manual_rating': value.manualRating
@@ -50,31 +46,8 @@ final class PracticeConfirmationRepository
     final db = await _database;
     final rows = await db.query('practice_pending',
         where: 'bank=? AND filter_type=?', whereArgs: [bank, filterType]);
-    return rows.isEmpty ? null : _decode(rows.single);
+    return rows.isEmpty ? null : decodePendingPracticeAnswer(rows.single);
   }
-
-  PendingPracticeAnswer _decode(Map<String, Object?> row) =>
-      PendingPracticeAnswer(
-          id: row['id'] as String,
-          bank: row['bank'] as String,
-          filterType: row['filter_type'] as int,
-          questionId: row['question_id'] as String,
-          fingerprint: row['fingerprint'] as String,
-          revision: row['revision'] as int,
-          modality:
-              AnswerAttemptModality.fromDbValue(row['modality'] as String),
-          payload: row['payload'] as String?,
-          strategy: PracticeStrategy.values.byName(row['strategy'] as String),
-          revealed: row['revealed'] == 1,
-          original: PracticeVerdict.values.byName(row['original'] as String),
-          feedback: row['feedback'] as String,
-          finalCorrect: switch (row['final_correct']) {
-            1 => true,
-            0 => false,
-            _ => null
-          },
-          answeredAt: row['answered_at'] as int,
-          durationMs: row['duration_ms'] as int?);
 
   @override
   Future<void> save(PendingPracticeAnswer answer) async {
@@ -94,7 +67,7 @@ final class PracticeConfirmationRepository
     };
     if (answer.revision == 1) {
       await db.transaction((txn) async {
-        if ((await txn.query('practice_confirmations',
+        if ((await txn.query('answer_attempts',
                 where: 'attempt_id=?', whereArgs: [answer.id]))
             .isNotEmpty) {
           throw _conflict;
@@ -126,10 +99,39 @@ final class PracticeConfirmationRepository
     }
   }
 
+  Future<PendingPracticeAnswer> _currentAnswer(
+      Transaction txn, String id, int revision) async {
+    final rows = await txn.query('practice_pending',
+        where: 'id=? AND revision=?', whereArgs: [id, revision]);
+    if (rows.isEmpty) throw _conflict;
+    final answer = decodePendingPracticeAnswer(rows.single);
+    final question =
+        (await materializeExactQuestions(txn, [answer.questionId], maxIds: 1))
+            .single;
+    if (question.practiceFingerprint != answer.fingerprint) throw _conflict;
+    return answer;
+  }
+
   @override
-  Future<void> settle(String id, int revision, int grade, bool correct) async {
+  Future<void> replaceDraftWithPhoto(AnswerAttempt photo, int revision) async {
     final db = await _database;
     await db.transaction((txn) async {
+      final draft = await _currentAnswer(txn, photo.attemptId, revision);
+      if (draft.revealed ||
+          draft.modality != AnswerAttemptModality.text ||
+          draft.questionId != photo.questionId) {
+        throw _conflict;
+      }
+      await txn.insert('answer_attempts', photo.toMap());
+      await txn
+          .delete('practice_pending', where: 'id=?', whereArgs: [draft.id]);
+    });
+  }
+
+  @override
+  Future<bool> settle(String id, int revision, int grade, bool correct) async {
+    final db = await _database;
+    return db.transaction((txn) async {
       final receipts =
           await txn.rawQuery('''SELECT c.revision,c.grade,a.correctness
         FROM practice_confirmations c JOIN answer_attempts a ON a.attempt_id=c.attempt_id
@@ -141,26 +143,16 @@ final class PracticeConfirmationRepository
             prior['correctness'] != (correct ? 1 : 0)) {
           throw _conflict;
         }
-        return;
+        return false;
       }
-      final rows = await txn.query('practice_pending',
-          where: 'id=? AND revision=?', whereArgs: [id, revision]);
-      if (rows.isEmpty) throw _conflict;
-      final answer = _decode(rows.single);
+      final answer = await _currentAnswer(txn, id, revision);
       if (!answer.revealed ||
           answer.finalCorrect != correct ||
           answer.payload == null) {
         throw _conflict;
       }
-      final question =
-          (await materializeExactQuestions(txn, [answer.questionId], maxIds: 1))
-              .single;
-      if (question.practiceFingerprint != answer.fingerprint) throw _conflict;
-      AnswerAttemptPayload.validateForModality(
-          answer.modality, answer.payload!);
       final state = await txn.query('review_states',
           where: 'question_id=?', whereArgs: [answer.questionId]);
-      if (state.length != 1) throw _conflict;
       final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
       final attempt = AnswerAttempt(
           attemptId: id,
@@ -172,9 +164,16 @@ final class PracticeConfirmationRepository
           answeredAt: answer.answeredAt,
           durationMs: answer.durationMs);
       await txn.insert('answer_attempts', attempt.toMap());
-      await txn.update('review_states',
-          calculatePracticeReviewState(state.single, grade, now),
-          where: 'question_id=?', whereArgs: [answer.questionId]);
+      final next =
+          calculatePracticeReviewState(state.singleOrNull ?? {}, grade, now);
+      if (state.isEmpty) {
+        // Legacy wrong-book entries may have only an incorrect attempt.
+        await txn.insert(
+            'review_states', {'question_id': answer.questionId, ...next});
+      } else {
+        await txn.update('review_states', next,
+            where: 'question_id=?', whereArgs: [answer.questionId]);
+      }
       await txn.insert('review_logs', {
         'id': id,
         'question_id': answer.questionId,
@@ -192,6 +191,7 @@ final class PracticeConfirmationRepository
         'feedback': answer.feedback
       });
       await txn.delete('practice_pending', where: 'id=?', whereArgs: [id]);
+      return true;
     });
   }
 }
