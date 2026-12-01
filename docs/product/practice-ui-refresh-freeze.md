@@ -92,10 +92,23 @@ up to 40 items once using the existing bank/filter selection. One saved session
 per bank and filter holds the fixed order, current position, strategy, rating
 preference and each answer. The answer card shows entered/blank and current
 position and permits free navigation. Reference answers, explanations and
-correctness become visible only after explicit submission. Submission freezes
+correctness become visible only after explicit submission. The submission dialog
+counts answered, blank and invalid positions after pending input is saved. Users
+can return to the first valid blank or submit with blanks. Submission freezes
 the answers. Reopening a session restores its phase and position. Starting a
 new round explicitly replaces a completed session. Profile’s explicit global
 question-data purge clears sessions and answers in its guarded transaction.
+
+When saving an edit encounters a newer session revision or an unavailable
+source question, the screen keeps its latest local input, including a cleared
+answer or changed selections. The user can select and copy this input and
+compare it with the saved answer for the original item. Reapplying a draft
+requires an explicit action against the displayed revision of the same
+answering round, item and source fingerprint. A further conflict requires a
+new comparison. Submitted, replaced, removed and invalid items cannot receive
+the draft. Comparing progress never starts a round, sends answers or settles
+learning records. Other save failures allow a normal retry. A draft displayed
+as unsaved is held on screen until discarded, saved or the process ends.
 
 Content and local keys use the same typed/legacy authority as immediate
 practice. When a source question changes or disappears, its position retains the entered
@@ -105,7 +118,9 @@ Blank positions also receive no grade. Smart and Mixed judge eligible choice
 and fill locally. In Mixed, the user judges short answers. In Full self-review,
 the user judges all answers. A missing key, partial judgement or model
 failure needs a human decision. The review card distinguishes partial feedback
-from the binary final decision. The user can correct any judgement until
+from the binary final decision. With manual rating enabled, the card marks answered
+items still missing a grade and links to the first outstanding decision or grade.
+The user can correct any judgement until
 confirmation. Full self-review and Mixed work without a configured model.
 
 Smart text judgement is explicit. Only eligible frozen short answers enter a
@@ -113,7 +128,9 @@ request. Each request is bounded by input and output budgets and matches results
 by stable item identity. Completed items, including partial feedback, survive
 interruption. An explicit retry may submit unresolved items with a new request
 identity. Late results cannot overwrite a human decision or a newer request.
-An uncertain or failed item is available for self-review. Opening or resuming
+A frozen answer exceeding the current single-request budget goes directly to
+self-review. Opening an older session applies the same budget to pending and
+failed items before offering a retry. An uncertain or failed item is available for self-review. Opening or resuming
 the page does not send any answers.
 
 One confirmation settles all valid, answered items in a SQLite transaction.

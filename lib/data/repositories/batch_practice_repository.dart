@@ -33,7 +33,7 @@ final class BatchPracticeRepository implements BatchPracticeStore {
 
   // A callback bound to the old composition cannot acquire the restored DB.
   final Future<Database> _database;
-  StateError get _conflict => StateError('集中练习已变化，请重新打开');
+  BatchPracticeConflict get _conflict => BatchPracticeConflict();
 
   @override
   Future<BatchPracticeSession?> load(String bank, int filter) async {
@@ -339,7 +339,8 @@ final class BatchPracticeRepository implements BatchPracticeStore {
             verdict = judgePracticeFill(
                 data['text'] as String, view.comparableAnswer);
           } else if (current.strategy == PracticeStrategy.smart &&
-              view.canJudgeShortAnswerAsText) {
+              view.canJudgeShortAnswerAsText &&
+              !item.exceedsAiBudget) {
             ai = BatchAiState.pending;
           }
           await _updateItem(txn, item.id, {
@@ -400,7 +401,8 @@ final class BatchPracticeRepository implements BatchPracticeStore {
           if (!wanted.contains(item.id) ||
               item.invalid ||
               item.finalCorrect != null ||
-              !allowed.contains(item.aiState)) {
+              !allowed.contains(item.aiState) ||
+              item.exceedsAiBudget) {
             continue;
           }
           await _updateItem(txn, item.id,
