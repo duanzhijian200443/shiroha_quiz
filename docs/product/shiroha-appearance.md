@@ -213,6 +213,10 @@ colors to the existing ThemeExtension; avatar, library entry and heatmap share
 it. Neutral features reuse the existing textSecondary/subtleFill. No independent
 per-page palette or unused study/date feature role is introduced.
 
+Profile reloads its review-log snapshot when its primary navigation tab becomes
+active. SQLite builds without local-time conversion use the system local
+calendar to group the same persisted review logs.
+
 The heatmap retains the exact date calculation, 12×7 cells, record source,
 statistics and count thresholds (zero, 1–9, 10–29, 30–59, 60+). Zero uses the
 existing divider color (72% opacity in dark). Nonzero shades interpolate the

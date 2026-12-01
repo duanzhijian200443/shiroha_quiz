@@ -220,6 +220,7 @@ class _MainScreenState extends State<MainScreen> {
         ),
       ), // Tab 1 — 助手
       ProfileScreen(
+        isActive: _currentIndex == 2,
         appearanceSettings: widget.appearanceSettings,
         aiConfigService: dependencies.aiConfigService,
         agentSettingsService: widget.agentSettingsService,

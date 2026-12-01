@@ -200,6 +200,51 @@ void main() {
     expect(find.text('累计完成 5 题 · 学习 2 天'), findsOneWidget);
   });
 
+  testWidgets('an older stats request cannot overwrite a newer activation',
+      (tester) async {
+    final active = ValueNotifier<bool>(true);
+    addTearDown(active.dispose);
+    final older = Completer<Map<DateTime, int>>();
+    final newer = Completer<Map<DateTime, int>>();
+    final settings = AgentSettingsService(
+      configStore: _ProfileAgentConfigStore(),
+      profileCatalog: _ProfileAgentCatalog(),
+    );
+    final appearance = AppearanceSettingsService(_AppearanceSettings());
+    final aiConfig = _ProfileAiConfigService();
+    var requests = 0;
+    await tester.pumpWidget(MaterialApp(
+      theme: AppTheme.lightTheme,
+      home: ValueListenableBuilder<bool>(
+        valueListenable: active,
+        builder: (_, isActive, __) => ProfileScreen(
+          aiConfigService: aiConfig,
+          agentSettingsService: settings,
+          appearanceSettings: appearance,
+          isActive: isActive,
+          heatmapLoader: () => requests++ == 0 ? older.future : newer.future,
+        ),
+      ),
+    ));
+    expect(requests, 1);
+
+    active.value = false;
+    await tester.pump();
+    expect(requests, 1);
+    active.value = true;
+    await tester.pump();
+    expect(requests, 2);
+
+    newer.complete({DateTime(2026, 8, 31): 7});
+    await tester.pumpAndSettle();
+    expect(find.text('累计完成 7 题 · 学习 1 天'), findsOneWidget);
+
+    older.complete({});
+    await tester.pumpAndSettle();
+    expect(find.text('累计完成 7 题 · 学习 1 天'), findsOneWidget);
+    expect(find.text('累计完成 0 题 · 学习 0 天'), findsNothing);
+  });
+
   testWidgets('load failure shows a safe retry state instead of false zeros', (
     tester,
   ) async {
