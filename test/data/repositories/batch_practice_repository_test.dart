@@ -1,0 +1,372 @@
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:path/path.dart' as p;
+import 'package:shiroha_quiz/application/practice/batch_practice.dart';
+import 'package:shiroha_quiz/application/practice/immediate_practice.dart';
+import 'package:shiroha_quiz/core/database/database_helper.dart';
+import 'package:shiroha_quiz/data/models/persisted_question.dart';
+import 'package:shiroha_quiz/data/persistence/question_v2_persistence_mapper.dart';
+import 'package:shiroha_quiz/domain/content/content_node.dart';
+import 'package:shiroha_quiz/domain/content/rich_content.dart';
+import 'package:shiroha_quiz/domain/question/question_draft_v2.dart';
+import 'package:shiroha_quiz/data/repositories/batch_practice_repository.dart';
+import 'package:shiroha_quiz/data/repositories/exact_question_materializer.dart';
+import 'package:shiroha_quiz/domain/attempt/answer_attempt.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  late Database db;
+  late Directory temp;
+  late BatchPracticeRepository repo;
+  final helper = DatabaseHelper.instance;
+  setUpAll(() {
+    sqfliteFfiInit();
+    databaseFactory = databaseFactoryFfiNoIsolate;
+  });
+  setUp(() async {
+    await DatabaseHelper.resetRuntimeProfileForTesting();
+    temp = await Directory.systemTemp.createTemp('batch-practice-repository-');
+    db = await helper.openPathForTesting(p.join(temp.path, 'batch.db'));
+    repo = BatchPracticeRepository(Future.value(db));
+  });
+  tearDown(() async {
+    if (db.isOpen) await db.close();
+    await DatabaseHelper.resetRuntimeProfileForTesting();
+    await temp.delete(recursive: true);
+  });
+
+  Future<PersistedQuestion> seed(String id,
+      {int type = 2,
+      String answer = '2',
+      String content = 'Synthetic question',
+      bool withState = true}) async {
+    await db.insert('questions', {
+      'id': id,
+      'bank_name': 'Bank',
+      'type': type,
+      'standard_answer': answer,
+      'content': content,
+      'created_at': 100,
+      'options': '["A. first","B. second","C. third"]'
+    });
+    if (withState) await db.insert('review_states', {'question_id': id});
+    return (await materializeExactQuestions(db, [id], maxIds: 1)).single;
+  }
+
+  Future<BatchPracticeSession> start(List<PersistedQuestion> questions,
+          {PracticeStrategy strategy = PracticeStrategy.smart,
+          bool manual = false}) =>
+      repo.start('Bank', -1, batchPracticeCandidates(questions),
+          (strategy: strategy, manualRating: manual));
+  String textAnswer(String value) => AnswerAttemptPayload.text(text: value);
+
+  Future<void> expectNoWrites() async {
+    for (final table in [
+      'answer_attempts',
+      'review_logs',
+      'practice_confirmations'
+    ]) {
+      expect(await db.query(table), isEmpty, reason: table);
+    }
+    for (final state in await db.query('review_states')) {
+      expect(state['reps'], 0);
+    }
+  }
+
+  for (final interruptAtTerminal in [false, true]) {
+    test(
+        'all formal writes roll back on ${interruptAtTerminal ? 'terminal transition' : 'second item receipt'} failure and replay exactly once',
+        () async {
+      final first = await seed('first', withState: false);
+      final second = await seed('second');
+      final blank = await seed('blank');
+      var session = await start([first, second, blank]);
+      session = await repo.edit(session, session.items[0].id, textAnswer('2'));
+      session =
+          await repo.edit(session, session.items[1].id, textAnswer('wrong'));
+      session = await repo.move(session, 2);
+      session = await repo.freeze(session);
+      expect(session.items.map((i) => i.original), [
+        PracticeVerdict.correct,
+        PracticeVerdict.incorrect,
+        PracticeVerdict.none
+      ]);
+      expect(session.readyToConfirm, isTrue);
+      await expectNoWrites();
+      final guard = interruptAtTerminal
+          ? "BEFORE UPDATE OF phase ON batch_practice_sessions WHEN NEW.phase='completed'"
+          : "BEFORE INSERT ON practice_confirmations WHEN (SELECT COUNT(*) FROM practice_confirmations)=1";
+      await db.execute(
+          "CREATE TRIGGER abort_batch $guard BEGIN SELECT RAISE(ABORT,'synthetic batch failure'); END");
+      await expectLater(
+          repo.confirm(session), throwsA(isA<DatabaseException>()));
+      final reopened = (await repo.load('Bank', -1))!;
+      expect(reopened.phase, BatchPracticePhase.review);
+      expect(reopened.revision, session.revision);
+      expect(reopened.currentIndex, 2);
+      await expectNoWrites();
+      expect(
+          await db.query('review_states',
+              where: 'question_id=?', whereArgs: ['first']),
+          isEmpty);
+      await db.execute('DROP TRIGGER abort_batch');
+      final concurrent =
+          await Future.wait([repo.confirm(session), repo.confirm(session)]);
+      expect(concurrent.map((s) => s.phase),
+          everyElement(BatchPracticePhase.completed));
+      expect(concurrent.map((s) => s.revision).toSet(), {session.revision + 1});
+      expect(
+          (await db.query('answer_attempts', orderBy: 'question_id')).map(
+              (r) => [r['question_id'], r['correctness'], r['session_kind']]),
+          [
+            ['first', 1, 'normal'],
+            ['second', 0, 'normal']
+          ]);
+      expect(
+          (await db.query('review_logs', orderBy: 'question_id'))
+              .map((r) => r['grade']),
+          [3, 1]);
+      expect(
+          (await db.query('practice_confirmations'))
+              .map((r) => r['attempt_id'])
+              .toSet(),
+          {session.items[0].id, session.items[1].id});
+      final state = await db.query('review_states', orderBy: 'question_id');
+      expect(state.map((r) => r['reps']), [0, 1, 1]);
+      expect(state.map((r) => r['lapses']), [0, 0, 1]);
+      final restored = await start([first]);
+      expect(restored.id, session.id);
+      expect(restored.phase, BatchPracticePhase.completed);
+      final next = await repo.start(
+          'Bank',
+          -1,
+          batchPracticeCandidates([first]),
+          (strategy: PracticeStrategy.self, manualRating: false),
+          replacing: restored.id);
+      expect(next.id, isNot(restored.id));
+      await expectLater(repo.confirm(session), throwsStateError);
+      expect(
+          (await repo.load('Bank', -1))!.phase, BatchPracticePhase.answering);
+    });
+  }
+
+  test(
+      'changed and deleted questions keep positions, inputs and permanent invalidation',
+      () async {
+    final changed = await seed('changed');
+    final deleted = await seed('deleted');
+    final survivor = await seed('survivor');
+    var session = await start([changed, deleted, survivor]);
+    for (final item in session.items) {
+      session = await repo.edit(session, item.id, textAnswer('2'));
+    }
+    session = await repo.freeze(session);
+    await db.update('questions', {'standard_answer': 'different'},
+        where: 'id=?', whereArgs: ['changed']);
+    session = (await repo.load('Bank', -1))!;
+    expect(session.items[0].invalid, isTrue);
+    await db.update('questions', {'standard_answer': '2'},
+        where: 'id=?', whereArgs: ['changed']);
+    // No intermediate reload for the second invalidation. Confirmation itself
+    // must detect the missing identity inside the formal write transaction.
+    await db.delete('questions', where: 'id=?', whereArgs: ['deleted']);
+    final result = await repo.confirm(session);
+    expect(result.phase, BatchPracticePhase.completed);
+    expect(result.items.map((i) => i.questionId),
+        ['changed', 'deleted', 'survivor']);
+    expect(result.items.map((i) => i.invalid), [true, true, false]);
+    expect(result.items.map((i) => i.payload), everyElement(textAnswer('2')));
+    expect(result.items.take(2).map((i) => i.view), everyElement(isNull));
+    expect(
+        (await db.query('answer_attempts')).single['question_id'], 'survivor');
+    expect((await db.query('review_logs')).single['question_id'], 'survivor');
+    expect(await db.query('practice_confirmations'), hasLength(1));
+  });
+
+  test(
+      'manual decisions, stale edits and malformed choices are bounded by stored state',
+      () async {
+    final question = await seed('choice', type: 0, answer: 'A');
+    var session =
+        await start([question], strategy: PracticeStrategy.self, manual: true);
+    final id = session.items.single.id;
+    for (final payload in [
+      AnswerAttemptPayload.choice(optionIds: ['A']),
+      AnswerAttemptPayload.legacyChoice(labels: ['C', 'A']),
+      AnswerAttemptPayload.legacyChoice(labels: ['A', 'A']),
+      AnswerAttemptPayload.legacyChoice(labels: ['X']),
+      textAnswer('A'),
+    ]) {
+      await expectLater(
+          repo.edit(session, id, payload), throwsA(isA<FormatException>()));
+    }
+    final old = session;
+    session = await repo.edit(
+        session, id, AnswerAttemptPayload.legacyChoice(labels: ['A']));
+    await expectLater(repo.edit(old, id, null), throwsStateError);
+    await expectLater(
+        repo.start('Bank', -1, batchPracticeCandidates([question]),
+            (strategy: PracticeStrategy.self, manualRating: true),
+            replacing: session.id),
+        throwsStateError);
+    session = await repo.freeze(session);
+    expect(session.items.single.original, PracticeVerdict.none);
+    session = await repo.decide(session, id, false);
+    expect(session.readyToConfirm, isFalse);
+    await expectLater(repo.confirm(session), throwsStateError);
+    await expectLater(
+        repo.decide(session, id, true, manualGrade: 5), throwsArgumentError);
+    await expectNoWrites();
+    session = await repo.decide(session, id, true, manualGrade: 2);
+    await repo.confirm(session);
+    expect((await db.query('review_logs')).single['grade'], 2);
+    expect((await db.query('answer_attempts')).single['correctness'], 1);
+    expect(
+        (await db.query('practice_confirmations')).single['original'], 'none');
+  });
+
+  test(
+      'completed card keeps its settled counts and revision after original sources change',
+      () async {
+    final one = await seed('settled-one');
+    final two = await seed('settled-two');
+    var current = await start([one, two]);
+    for (final item in current.items) {
+      current = await repo.edit(current, item.id, textAnswer('2'));
+    }
+    final submitted = await repo.freeze(current);
+    final completed = await repo.confirm(submitted);
+    await db.update('questions', {'content': 'updated after settlement'},
+        where: 'id=?', whereArgs: ['settled-one']);
+    await db.delete('questions', where: 'id=?', whereArgs: ['settled-two']);
+    final reopened = (await repo.load('Bank', -1))!;
+    final replayed = await repo.confirm(submitted);
+    for (final result in [reopened, replayed]) {
+      expect(result.phase, BatchPracticePhase.completed);
+      expect(result.revision, completed.revision);
+      expect(result.items.map((item) => item.invalid), [false, false]);
+      expect(result.items.map((item) => item.finalCorrect), [true, true]);
+      expect(result.items.map((item) => item.payload),
+          everyElement(textAnswer('2')));
+    }
+    expect(await db.query('practice_confirmations'), hasLength(2));
+  });
+
+  test(
+      'forged review projections cannot conclude unsettled database work or switch target',
+      () async {
+    final q = await seed('short', type: 3);
+    var current = await start([q], strategy: PracticeStrategy.self);
+    current =
+        await repo.edit(current, current.items.single.id, textAnswer('answer'));
+    current = await repo.freeze(current);
+    BatchPracticeSession forged({required String bank}) => BatchPracticeSession(
+        id: current.id,
+        bank: bank,
+        filterType: current.filterType,
+        revision: current.revision,
+        phase: BatchPracticePhase.review,
+        currentIndex: 0,
+        strategy: PracticeStrategy.mixed,
+        manualRating: false,
+        items: const []);
+    expect(forged(bank: 'Bank').readyToConfirm, isTrue);
+    await expectLater(repo.confirm(forged(bank: 'Bank')), throwsStateError);
+    await expectLater(
+        repo.confirm(forged(bank: 'Wrong bank')), throwsStateError);
+    await expectNoWrites();
+    expect((await repo.load('Bank', -1))!.revision, current.revision);
+  });
+
+  test(
+      'typed choice requires the persisted option ID and follows sidecar authority',
+      () async {
+    const storageId = 'f0521bec-6330-49ca-9a69-33d480321aa5';
+    RichContent text(String value) => RichContent(nodes: [TextNode(value)]);
+    final frozen = const QuestionV2PersistenceMapper().freezeForWrite(
+        storageId: storageId,
+        bankName: 'Bank',
+        createdAt: 100,
+        draft: QuestionDraftV2(
+            questionId: 'typed-choice',
+            kind: QuestionKind.singleChoice,
+            stem: text('Choose'),
+            options: [
+              QuestionOption(
+                  optionId: 'one-id', label: 'A', content: text('One')),
+              QuestionOption(
+                  optionId: 'two-id', label: 'B', content: text('Two')),
+            ],
+            answer: ChoiceAnswer(optionIds: ['two-id'])));
+    await db
+        .insert('questions', {...frozen.questionRow, 'standard_answer': 'A'});
+    await db.insert('question_v2_payloads', frozen.payloadRow);
+    final questions =
+        await materializeExactQuestions(db, [storageId], maxIds: 1);
+    var session = await start(questions);
+    final id = session.items.single.id;
+    await expectLater(
+        repo.edit(
+            session, id, AnswerAttemptPayload.legacyChoice(labels: ['B'])),
+        throwsA(isA<FormatException>()));
+    await expectLater(
+        repo.edit(session, id, AnswerAttemptPayload.choice(optionIds: ['B'])),
+        throwsA(isA<FormatException>()));
+    session = await repo.edit(
+        session, id, AnswerAttemptPayload.choice(optionIds: ['two-id']));
+    session = await repo.freeze(session);
+    expect(session.items.single.original, PracticeVerdict.correct);
+    await repo.confirm(session);
+    expect((await db.query('answer_attempts')).single['correctness'], 1);
+  });
+
+  test(
+      'ticket ownership survives reopen, manual override, invalidation and partial retry',
+      () async {
+    final questions = [
+      for (final id in ['one', 'two', 'three', 'four']) await seed(id, type: 3)
+    ];
+    var session = await start(questions);
+    for (final item in session.items) {
+      session = await repo.edit(session, item.id, textAnswer('answer'));
+    }
+    session = await repo.freeze(session);
+    final ids = session.items.map((i) => i.id).toList();
+    expect(session.items.map((i) => i.aiState),
+        everyElement(BatchAiState.pending));
+    const originalTicket = 'ec263f24-ddff-4e7b-b208-b8d0c182eb65';
+    const retryTicket = 'cb27f995-75b8-47a3-8658-85f348082ca1';
+    session = await repo.claim(session, ids, originalTicket, retry: false);
+    session =
+        (await BatchPracticeRepository(Future.value(db)).load('Bank', -1))!;
+    expect(session.items.map((i) => i.ticket), everyElement(originalTicket));
+    session = await repo.decide(session, ids[0], false);
+    session = await repo.claim(session, [ids[1]], retryTicket, retry: true);
+    await db.delete('questions', where: 'id=?', whereArgs: ['three']);
+    session = await repo.finish(session.id, originalTicket, {
+      for (final id in ids.take(3))
+        id: (verdict: PracticeVerdict.correct, feedback: 'old')
+    });
+    expect(session.items[0].finalCorrect, isFalse);
+    expect(session.items[0].original, PracticeVerdict.none);
+    expect(session.items[1].ticket, retryTicket);
+    expect(session.items[2].invalid, isTrue);
+    expect(session.items[2].ticket, isNull);
+    expect(session.items[3].aiState, BatchAiState.failed);
+    session = await repo.finish(session.id, retryTicket,
+        {ids[1]: (verdict: PracticeVerdict.partial, feedback: '部分')});
+    expect(session.items[1].finalCorrect, isNull);
+    expect(session.items[1].feedback, '部分');
+    session = await repo.decide(session, ids[1], true);
+    session = await repo.decide(session, ids[3], true);
+    expect(session.items[3].original, PracticeVerdict.failed);
+    await repo.confirm(session);
+    final receipts = {
+      for (final r in await db.query('practice_confirmations'))
+        r['attempt_id']: r['original']
+    };
+    expect(receipts, {ids[0]: 'none', ids[1]: 'partial', ids[3]: 'failed'});
+  });
+}

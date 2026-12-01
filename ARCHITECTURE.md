@@ -280,7 +280,7 @@ R1–R8 and P5 are closed architecture stages. New features build on them rather
 6. Typed content mutation must not pass through the legacy editor or reconstruct authority from a V1 projection.
 7. Review/FSRS state is separate from typed question content mutation.
 8. `RichContent` is structural: a persisted `TextNode` is not reparsed later as Markdown/math/image syntax.
-9. Current database schema is **v37**. The frozen v15 typed sidecar remains
+9. Current database schema is **v38**. The frozen v15 typed sidecar remains
    authoritative, with the additive v16 File Library, v17 Project, v18 flat
    File Library Folder, v19 Conversation, and v20 parsed-artifact tables, the
    additive RAG-1 derived lexical-retrieval cache and FTS5 objects, the
@@ -298,7 +298,8 @@ R1–R8 and P5 are closed architecture stages. New features build on them rather
    legacy rows default to exact scope/manual confirmation. v36 extends only the
    authorization category CHECK for independently consented studyStatistics; it
    inserts no permission. v37 adds the pending bank-practice answer and final
-   confirmation receipt. Origin payload 2 retains readable payload 1 history.
+   confirmation receipt. v38 adds fixed-list bank-practice sessions and items.
+   Origin payload 2 retains readable payload 1 history.
    Portable B0 scrubs
    this policy; raw rollback retains it (external boundary section 14). The authorization
    contract is owned by `external-agent-boundary.md` §6; P1 adds no authentication,
@@ -417,7 +418,10 @@ Bank detail immediate text/choice practice uses the P1 confirmation boundary in
 `docs/product/practice-ui-refresh-freeze.md`. A pending presentation can survive
 exit. Final Attempt, FSRS state, ReviewLog and settlement receipt commit together.
 Automatic Good/Again uses final correctness; a manual grade can override the
-scheduling decision. Runtime schema v37 and B0 inclusion are specified in
+scheduling decision. Concentrated bank practice persists a fixed list and its frozen
+answers in v38. Its review command uses the same per-item settlement inside one
+transaction for the whole list, including the completion marker. B0 inclusion and
+restore validation of both practice flows are specified in
 `docs/architecture/b0-shiroha-backup-restore.md`.
 
 ### RichContent Foundation Phase 0

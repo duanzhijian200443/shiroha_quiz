@@ -340,6 +340,11 @@
         'test/ui/external/first_party_external_exit_test.dart',
         'test/composition/android_http_app_test.dart',
         'test/services/practice/practice_text_judgement_test.dart',
-        'test/application/external/practice_confirmation_study_counts_test.dart'
+        'test/application/external/practice_confirmation_study_counts_test.dart',
+        'test/data/repositories/batch_practice_repository_test.dart',
+        'test/ui/pages/batch_practice_page_test.dart',
+        'test/services/practice/practice_batch_judgement_test.dart',
+        'test/application/practice/batch_practice_ai_recovery_test.dart',
+        'test/application/review/question_data_clear_all_exam_guard_test.dart'
     )
 }

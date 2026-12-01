@@ -83,3 +83,45 @@ switch to a photo keeps the text draft through cancellation or failure.
 Successful photo submission replaces that draft and appends its image Attempt
 in one database transaction. Its file ingestion and rating follow the existing
 photo contract. Prepared sessions retain their existing grading paths.
+
+## Fixed-list bank practice
+
+Bank detail opens immediate practice by default. For all types or a selected
+type, the user can instead start concentrated practice (集中答题). It selects
+up to 40 items once using the existing bank/filter selection. One saved session
+per bank and filter holds the fixed order, current position, strategy, rating
+preference and each answer. The answer card shows entered/blank and current
+position and permits free navigation. Reference answers, explanations and
+correctness become visible only after explicit submission. Submission freezes
+the answers. Reopening a session restores its phase and position. Starting a
+new round explicitly replaces a completed session. Profile’s explicit global
+question-data purge clears sessions and answers in its guarded transaction.
+
+Content and local keys use the same typed/legacy authority as immediate
+practice. When a source question changes or disappears, its position retains the entered
+answer and shows the item as unavailable. Settlement skips that item.
+Changes to the source after confirmation preserve the completion count.
+Blank positions also receive no grade. Smart and Mixed judge eligible choice
+and fill locally. In Mixed, the user judges short answers. In Full self-review,
+the user judges all answers. A missing key, partial judgement or model
+failure needs a human decision. The review card distinguishes partial feedback
+from the binary final decision. The user can correct any judgement until
+confirmation. Full self-review and Mixed work without a configured model.
+
+Smart text judgement is explicit. Only eligible frozen short answers enter a
+request. Each request is bounded by input and output budgets and matches results
+by stable item identity. Completed items, including partial feedback, survive
+interruption. An explicit retry may submit unresolved items with a new request
+identity. Late results cannot overwrite a human decision or a newer request.
+An uncertain or failed item is available for self-review. Opening or resuming
+the page does not send any answers.
+
+One confirmation settles all valid, answered items in a SQLite transaction.
+The shared per-item settlement writes the final Attempt, FSRS state, ReviewLog
+and original-verdict receipt. Default grades are Good for correct and Again for
+incorrect. With manual rating enabled, each eligible item needs an explicit
+four-level grade. The completion flag commits with the records so a retry can
+recognize success after interruption. Again changes future scheduling. The
+submitted list stays fixed. Time on the route follows normal StudyActivity
+accounting. Navigation, editing, submission and judging create no formal
+attempts and confer no focused-training or StudyPlan credit.

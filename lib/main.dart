@@ -1,3 +1,5 @@
+import 'application/practice/batch_practice.dart';
+import 'data/repositories/batch_practice_repository.dart';
 import 'application/practice/immediate_practice.dart';
 import 'data/repositories/practice_confirmation_repository.dart';
 import 'services/practice/training_session_application_service.dart';
@@ -714,9 +716,23 @@ void runShirohaQuiz({
               module: 'Practice',
               data: {'failure': failure.name}),
         );
+        final immediatePractice = ImmediatePracticeCommand(
+          PracticeConfirmationRepository(Future.value(authorizationDatabase)),
+        );
+        final practiceReview = ReviewRepository(databaseHelper: databaseHelper);
         final practiceCommands = PracticeCommandDependencies(
-          immediate: ImmediatePracticeCommand(PracticeConfirmationRepository(
-              Future.value(authorizationDatabase))),
+          immediate: immediatePractice,
+          batch: BatchPracticeCommand(
+            store: BatchPracticeRepository(Future.value(authorizationDatabase)),
+            ticketFactory: uuid.v4,
+            selectQuestions: (bank, filter) => practiceReview
+                .getPersistedStudySessionQuestions(
+                    bank, DateTime.now().millisecondsSinceEpoch ~/ 1000,
+                    type: filter)
+                .then(batchPracticeCandidates),
+            preferences: immediatePractice.preferences,
+            judgeBatch: aiService.judgePracticeBatch,
+          ),
           questionMutation:
               QuestionMutationCommand(QuestionRepository.instance),
           practiceSessionMutation:

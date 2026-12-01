@@ -49,7 +49,11 @@ String retainedR4StorageSource(String path, String source) {
             (before ==
                     'static const int _dbVersion = externalStudyStatisticsSchemaVersion;' &&
                 after ==
-                    'static const int _dbVersion = practiceConfirmationSchemaVersion;'));
+                    'static const int _dbVersion = practiceConfirmationSchemaVersion;') ||
+            (before ==
+                    'static const int _dbVersion = practiceConfirmationSchemaVersion;' &&
+                after ==
+                    'static const int _dbVersion = batchPracticeSchemaVersion;'));
     if (!version) {
       expect(after.length, greaterThan(before.length));
       expect(after.split(before).length - 1, 1,

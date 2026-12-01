@@ -209,7 +209,7 @@ class ProfilePage extends StatelessWidget {
         title: const Text('确认重置'),
         content: const Text(
           '这是批量永久清除：Questions、ReviewState、ReviewLog 和 '
-          'AnswerAttempt 都会删除。此操作不可撤销。\n\n建议先在数据中心导出备份。',
+          'AnswerAttempt 都会删除，集中答题草稿与已提交的答案快照也会清除。此操作不可撤销。\n\n建议先在数据中心导出备份。',
         ),
         actions: [
           TextButton(

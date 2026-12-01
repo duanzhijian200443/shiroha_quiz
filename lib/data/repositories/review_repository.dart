@@ -224,6 +224,8 @@ class ReviewRepository implements StudyMetricsQueryPort {
         }
 
         examReferenceGuardPassed = true;
+        // Fixed lists retain deleted question IDs until an explicit global purge.
+        await txn.delete('batch_practice_sessions');
         await txn.delete('answer_attempts');
         await txn.delete('review_states');
         await txn.delete('review_logs');

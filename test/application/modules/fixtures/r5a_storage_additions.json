@@ -149,6 +149,31 @@
       "before": "    await validateExternalAccessV35Schema(db);\n  }",
       "after": "    await validatePracticeConfirmationSchema(db);\n    await validateExternalAccessV35Schema(db);\n  }",
       "count": 2
+    },
+    {
+      "before": "import 'practice_confirmation_v37_schema.dart';\n",
+      "after": "import 'batch_practice_v38_schema.dart';\nimport 'practice_confirmation_v37_schema.dart';\n",
+      "count": 1
+    },
+    {
+      "before": "static const int _dbVersion = practiceConfirmationSchemaVersion;",
+      "after": "static const int _dbVersion = batchPracticeSchemaVersion;",
+      "count": 1
+    },
+    {
+      "before": "    await validatePracticeConfirmationSchema(db);\n",
+      "after": "    await validatePracticeConfirmationSchema(db);\n    await validateBatchPracticeSchema(db);\n",
+      "count": 2
+    },
+    {
+      "before": "    await createExternalAccessV35Schema(db);\n    await createPracticeConfirmationSchema(db);\n",
+      "after": "    await createExternalAccessV35Schema(db);\n    await createPracticeConfirmationSchema(db);\n    await createBatchPracticeSchema(db);\n",
+      "count": 1
+    },
+    {
+      "before": "    if (oldVersion < practiceConfirmationSchemaVersion) {\n      await createPracticeConfirmationSchema(db);\n    }\n",
+      "after": "    if (oldVersion < practiceConfirmationSchemaVersion) {\n      await createPracticeConfirmationSchema(db);\n    }\n    if (oldVersion < batchPracticeSchemaVersion) {\n      await createBatchPracticeSchema(db);\n    }\n",
+      "count": 1
     }
   ],
   "lib/data/repositories/backup_snapshot_repository.dart": [
@@ -215,6 +240,16 @@
     {
       "before": "      await validateTrainingContentV29Schema(db);\n",
       "after": "      await validateTrainingContentV29Schema(db);\n      await validatePracticeConfirmationSchema(db);\n      await validatePracticeConfirmationData(db);\n",
+      "count": 1
+    },
+    {
+      "before": "import '../../core/database/practice_confirmation_v37_schema.dart';\n",
+      "after": "import '../../core/database/batch_practice_v38_schema.dart';\nimport 'batch_practice_backup_validator.dart';\nimport '../../core/database/practice_confirmation_v37_schema.dart';\n",
+      "count": 1
+    },
+    {
+      "before": "      await validatePracticeConfirmationData(db);\n",
+      "after": "      await validatePracticeConfirmationData(db);\n      await validateBatchPracticeSchema(db);\n      await validateBatchPracticeData(db);\n",
       "count": 1
     }
   ]

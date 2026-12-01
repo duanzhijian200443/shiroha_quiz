@@ -3,6 +3,7 @@ import 'package:flutter_test/flutter_test.dart';
 // ignore: depend_on_referenced_packages, implementation_imports
 import 'package:sqflite_common/src/factory.dart' show SqfliteDatabaseFactory;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+import 'package:shiroha_quiz/core/database/batch_practice_v38_schema.dart';
 import 'package:shiroha_quiz/application/capabilities/capability.dart';
 import 'package:shiroha_quiz/application/external/external_authorization.dart';
 import 'package:shiroha_quiz/core/database/external_access_v35_schema.dart';
@@ -78,7 +79,7 @@ final class _FailAfterUpgrade implements SqfliteDatabaseFactory {
           onCreate: original.onCreate,
           onUpgrade: (db, oldVersion, newVersion) async {
             expect(oldVersion, 35);
-            expect(newVersion, 37);
+            expect(newVersion, batchPracticeSchemaVersion);
             await original.onUpgrade!(db, oldVersion, newVersion);
             await verifyUpgraded(db);
             completedUpgrades++;
@@ -195,7 +196,7 @@ void main() {
     for (var attempt = 0; attempt < 2; attempt++) {
       await f.h.reopen();
       f.compose();
-      expect(await f.h.db.getVersion(), 37);
+      expect(await f.h.db.getVersion(), batchPracticeSchemaVersion);
       expect(await _authorizationRows(f.h.db), before);
       await validateExternalAuthorizationSchema(f.h.db);
       final record = await f.repository.read(ref.profileId);

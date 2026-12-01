@@ -1,5 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+import 'package:shiroha_quiz/core/database/batch_practice_v38_schema.dart';
 import 'package:shiroha_quiz/application/generated_question/generated_question_service.dart';
 import 'package:shiroha_quiz/application/external/external_authorization.dart';
 import 'package:shiroha_quiz/core/database/database_helper.dart';
@@ -119,7 +120,7 @@ void main() {
       final oldSchema = await h.db.rawQuery(
           "SELECT name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY name");
       await h.reopen();
-      expect(await h.db.getVersion(), 37);
+      expect(await h.db.getVersion(), batchPracticeSchemaVersion);
       final after = await rows();
       for (final row in after['generated_question_proposals']!) {
         expect(row['external_origin_json'], isNull);
@@ -190,7 +191,7 @@ void main() {
     expect(await h.db.rawQuery('PRAGMA foreign_key_check'), isEmpty);
     await validateGeneratedProposalV32Schema(h.db);
     await h.reopen();
-    expect(await h.db.getVersion(), 37);
+    expect(await h.db.getVersion(), batchPracticeSchemaVersion);
   });
   for (final defect in [
     'missing-trigger',
