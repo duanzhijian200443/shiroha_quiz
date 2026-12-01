@@ -6,6 +6,11 @@ import 'dart:convert';
 import 'dart:io' show Stdin;
 import 'package:mcp_dart/mcp_dart.dart';
 
+import '../domain/generated_question/generated_question_contract.dart';
+import '../domain/question/question_draft_v2.dart';
+
+part 'vnext_mcp_profile3_catalog.dart';
+
 const vnextGeneratedSubmissionInstructions =
     'Submission v1 has schemaVersion:1, submissionKey, requestedCount and items. '
     'Each item has exactly itemKey, kind, stem, options, answer, explanation, '
@@ -98,14 +103,22 @@ final class VnextMcpServer {
     unawaited(
         _settled.future.then((_) {}, onError: (Object _, StackTrace __) {}));
     for (final entry in schemas.entries) {
+      final admissionSchema = JsonObject.fromJson(entry.value);
       _server.registerTool(entry.key,
-          description: entry.key == 'propose_generated_questions'
-              ? 'Submit content-only Submission v1; the App policy chooses review or direct saving.'
-              : entry.key == 'get_question_proposal'
-                  ? 'Query currently authorized pending_review, committed or rejected '
-                      'status and safe counts by original submissionKey.'
-                  : 'Read currently authorized generation context or content.',
-          inputSchema: JsonObject.fromJson(entry.value),
+          description: profileVersion == 3
+              ? _profile3Descriptions[entry.key]!
+              : switch (entry.key) {
+                  'propose_generated_questions' =>
+                    'Submit content-only Submission v1; the App policy chooses review or direct saving.',
+                  'get_question_proposal' =>
+                    'Query currently authorized pending_review, committed or rejected '
+                        'status and safe counts by original submissionKey.',
+                  _ =>
+                    'Read currently authorized generation context or content.',
+                },
+          inputSchema: profileVersion == 3
+              ? _profile3InputSchema(entry.key, admissionSchema)
+              : admissionSchema,
           outputSchema: JsonObject(properties: {
             'profileVersion':
                 JsonInteger(minimum: profileVersion, maximum: profileVersion),

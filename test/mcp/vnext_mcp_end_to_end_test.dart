@@ -46,6 +46,16 @@ void main() {
               .map((t) => t.name),
           ['propose_generated_questions']);
       final byName = {for (final tool in tools.tools) tool.name: tool};
+      final stageInput =
+          byName['propose_generated_questions']!.inputSchema.toJson();
+      final submission =
+          stageInput['properties']['submission']['properties'] as Map;
+      expect(submission['requestedCount'], {'type': 'integer', 'minimum': 1});
+      expect(submission['items'], {
+        'type': 'array',
+        'items': {'type': 'object'},
+        'minItems': 1
+      });
       expect(byName['open_generation_context']!.annotations?.idempotentHint,
           isFalse);
       expect(byName['propose_generated_questions']!.annotations?.idempotentHint,

@@ -562,6 +562,13 @@ void main() {
       final tools = await sdk.client.listTools();
       expect(tools.tools.map((t) => t.name).toSet(),
           VnextMcpServer.schemasFor(3).keys.toSet());
+      final stage = tools.tools
+          .singleWhere((t) => t.name == 'propose_generated_questions');
+      expect(stage.description, contains('get_question_proposal'));
+      final stageFields =
+          stage.inputSchema.toJson()['properties']['submission']['properties'];
+      expect(stageFields['items']['items']['required'],
+          containsAll(['kind', 'stem', 'options', 'answer', 'evidenceKeys']));
       final opened = await call('open_context', {});
       expect(opened['error'], isNull);
       final ref = (opened['data'] as Map)['contextRef'];

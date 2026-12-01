@@ -197,7 +197,7 @@ final class GeneratedQuestionAdmission {
       if (root['schemaVersion'] != 1 || root['schemaVersion'] is! int) {
         generatedFail(GeneratedFailure.invalidSubmission);
       }
-      final raw = generatedList(root['items']);
+      final raw = generatedList(root['items'], max: GeneratedLimits.itemCount);
       if (raw.isEmpty) generatedFail(GeneratedFailure.invalidSubmission);
       final localKeys = <String>{};
       final items = <GeneratedItem>[];
@@ -219,7 +219,8 @@ final class GeneratedQuestionAdmission {
         final kind = QuestionKind.values.byName(m['kind'] as String);
         final options = <QuestionOption>[];
         final optionKeys = <String, String>{};
-        for (final ov in generatedList(m['options'], max: 26)) {
+        for (final ov
+            in generatedList(m['options'], max: GeneratedLimits.optionCount)) {
           final om = generatedObject(ov, ['optionKey', 'label', 'content']);
           final key = generatedToken(om['optionKey']);
           if (optionKeys.containsKey(key) || om['label'] is! String) {
@@ -233,7 +234,8 @@ final class GeneratedQuestionAdmission {
               content: generatedContent(om['content'], nonempty: true)));
         }
         final answer = _candidateAnswer(m['answer'], kind, optionKeys);
-        final keys = generatedList(m['evidenceKeys'], max: 8)
+        final keys = generatedList(m['evidenceKeys'],
+                max: GeneratedLimits.evidenceKeyCount)
             .map(generatedToken)
             .toList();
         if (keys.toSet().length != keys.length) {
@@ -272,7 +274,8 @@ final class GeneratedQuestionAdmission {
           items.map((i) => i.toJson()).toList(), GeneratedLimits.batchBytes);
       return GeneratedStageInput(
           submissionKey: generatedToken(root['submissionKey']),
-          requestedCount: generatedInt(root['requestedCount'], min: 1, max: 50),
+          requestedCount: generatedInt(root['requestedCount'],
+              min: 1, max: GeneratedLimits.itemCount),
           items: items);
     } on GeneratedQuestionException {
       rethrow;

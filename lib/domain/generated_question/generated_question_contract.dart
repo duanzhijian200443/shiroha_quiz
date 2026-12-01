@@ -44,6 +44,11 @@ Never generatedFail(GeneratedFailure failure) =>
     throw GeneratedQuestionException(failure);
 
 abstract final class GeneratedLimits {
+  static const itemCount = 50;
+  static const optionCount = 26;
+  static const evidenceKeyCount = 8;
+  static const contentNodeCount = 256;
+  static const localKeyPattern = r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$';
   static const submissionBytes = 1024 * 1024;
   static const batchBytes = 4 * 1024 * 1024;
   static const itemBytes = 128 * 1024;
@@ -73,7 +78,7 @@ String generatedToken(Object? value, {bool uuid = false}) {
   final pattern = uuid
       ? RegExp(
           r'^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$')
-      : RegExp(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$');
+      : RegExp(GeneratedLimits.localKeyPattern);
   if (value is! String || !pattern.hasMatch(value)) {
     generatedFail(GeneratedFailure.invalidSubmission);
   }
@@ -702,7 +707,7 @@ final class GeneratedQuestionProposal {
 RichContent generatedContent(Object? v, {bool nonempty = false}) {
   generatedSize(v, 32 * 1024);
   final nodes = <ContentNode>[];
-  for (final value in generatedList(v, max: 256)) {
+  for (final value in generatedList(v, max: GeneratedLimits.contentNodeCount)) {
     if (value is! Map) generatedFail(GeneratedFailure.invalidSubmission);
     final type = value['type'];
     if (!['text', 'inline_math', 'block_math'].contains(type)) {
@@ -781,7 +786,7 @@ void validateGeneratedDraft(QuestionDraftV2 d) {
   }
   if (d.kind == QuestionKind.singleChoice) {
     if (d.options.length < 2 ||
-        d.options.length > 26 ||
+        d.options.length > GeneratedLimits.optionCount ||
         d.answer is! ChoiceAnswer ||
         (d.answer as ChoiceAnswer).optionIds.length != 1 ||
         !d.options.any(
