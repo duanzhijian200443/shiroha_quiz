@@ -30,6 +30,8 @@ class BatchPracticePage extends StatefulWidget {
   State<BatchPracticePage> createState() => _BatchPracticePageState();
 }
 
+typedef _EditorIdentity = ({String sessionId, String itemId, int generation});
+
 class _BatchPracticePageState extends State<BatchPracticePage> {
   BatchPracticeSession? _session;
   StudyActivityRouteBinding? _activity;
@@ -37,8 +39,8 @@ class _BatchPracticePageState extends State<BatchPracticePage> {
   bool _judging = false;
   bool _closing = false;
   bool _dirty = false;
-  // Reloading authoritative progress may replace the text of the same item.
   int _editorGeneration = 0;
+  _EditorIdentity? _renderedEditor;
   String? _draft;
   Future<void>? _saving;
   String? _error;
@@ -67,10 +69,7 @@ class _BatchPracticePageState extends State<BatchPracticePage> {
     try {
       final session =
           await widget.command.open(widget.bankName, widget.filterType);
-      if (mounted) {
-        _editorGeneration++;
-        _showSession(session);
-      }
+      if (mounted) _showSession(session, reloadEditor: true);
     } on BatchPracticeEmpty {
       if (mounted) setState(() => _error = '当前没有可练习的题目');
     } catch (_) {
@@ -80,8 +79,14 @@ class _BatchPracticePageState extends State<BatchPracticePage> {
     }
   }
 
-  void _showSession(BatchPracticeSession session) {
+  void _showSession(BatchPracticeSession session, {bool reloadEditor = false}) {
     setState(() {
+      _renderedEditor = null;
+      if (reloadEditor ||
+          _session?.id != session.id ||
+          _session?.currentIndex != session.currentIndex) {
+        _editorGeneration++;
+      }
       _session = session;
       _error = null;
     });
@@ -107,14 +112,20 @@ class _BatchPracticePageState extends State<BatchPracticePage> {
 
   // Save serially against the latest revision. Input remains responsive while a
   // write is pending, and each subsequent action waits for the latest edit.
-  void _edit(String? payload) {
-    if (_busy || _closing || _comparison != null) return;
+  void _edit(_EditorIdentity editor, String? payload) {
+    if (!mounted || _renderedEditor != editor) return;
+    // While an action flushes edits, the old field can still deliver IME input.
+    // Once the action proceeds, its navigation or submission owns the session.
+    final flushing = _dirty && _saving != null;
+    if ((_busy || _closing) && _comparison == null && !flushing) return;
     setState(() {
       _draft = payload;
       _dirty = true;
       _error = null;
     });
-    unawaited(_save());
+    // setState may already have requested the comparison, while the original
+    // editor is still on screen. Keep its last callback local until it unmounts.
+    if (_comparison == null) unawaited(_save());
   }
 
   Future<void> _save() =>
@@ -198,8 +209,7 @@ class _BatchPracticePageState extends State<BatchPracticePage> {
     _dirty = false;
     _draft = null;
     _comparison = null;
-    _editorGeneration++;
-    _showSession(latest);
+    _showSession(latest, reloadEditor: true);
   }
 
   Future<void> _reapply(
@@ -386,6 +396,7 @@ class _BatchPracticePageState extends State<BatchPracticePage> {
 
   @override
   Widget build(BuildContext context) {
+    _renderedEditor = null;
     final s = _session;
     final comparison = _comparison;
     final active = s != null &&
@@ -545,6 +556,13 @@ class _BatchPracticePageState extends State<BatchPracticePage> {
         (data['kind'] == 'choice' ? data['option_ids'] : data['labels']) ??
             const []);
     final canEdit = answering && !_busy && !_closing && !item.invalid;
+    final editor = (
+      sessionId: session.id,
+      itemId: item.id,
+      generation: _editorGeneration,
+    );
+    if (answering && !item.invalid && view != null) _renderedEditor = editor;
+    void edit(String? payload) => _edit(editor, payload);
     return [
       Text(
           '第 ${index + 1} / ${session.items.length} 题 · ${_status(item, answering, payload)}',
@@ -559,17 +577,17 @@ class _BatchPracticePageState extends State<BatchPracticePage> {
         const SizedBox(height: 12),
         if (item.modality == AnswerAttemptModality.choice)
           for (final option in view.displayOptions)
-            _option(view, option, choices, canEdit)
+            _option(view, option, choices, canEdit ? edit : null)
         else if (answering)
           TextFormField(
-              key: ValueKey((item.id, _editorGeneration)),
+              key: ValueKey(editor),
               initialValue: text,
               readOnly: !canEdit,
               minLines: 2,
               maxLines: 6,
               decoration: const InputDecoration(
                   labelText: '我的作答', border: OutlineInputBorder()),
-              onChanged: (value) => _edit(value.trim().isEmpty
+              onChanged: (value) => edit(value.trim().isEmpty
                   ? null
                   : AnswerAttemptPayload.text(text: value)))
         else
@@ -629,7 +647,7 @@ class _BatchPracticePageState extends State<BatchPracticePage> {
   }
 
   Widget _option(PracticeQuestionContent view, PracticeOptionView option,
-      List<String> choices, bool editable) {
+      List<String> choices, ValueChanged<String?>? edit) {
     final key = option.optionId ?? option.label;
     final selected = choices.contains(key);
     final raw = (option.legacyRaw ?? '').trim();
@@ -647,7 +665,7 @@ class _BatchPracticePageState extends State<BatchPracticePage> {
           if (!hasLabel) Text('${option.label}. '),
           Expanded(child: _field(option.typedContent, raw, view.isTyped)),
         ]),
-        onChanged: !editable
+        onChanged: edit == null
             ? null
             : (checked) {
                 final keys =
@@ -661,7 +679,7 @@ class _BatchPracticePageState extends State<BatchPracticePage> {
                     .map((o) => o.optionId ?? o.label)
                     .where(keys.contains)
                     .toList();
-                _edit(ordered.isEmpty
+                edit(ordered.isEmpty
                     ? null
                     : view.isTyped
                         ? AnswerAttemptPayload.choice(optionIds: ordered)
