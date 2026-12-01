@@ -208,7 +208,9 @@ final class BatchPracticeRepository implements BatchPracticeStore {
       BatchPracticeSession caller,
       Set<BatchPracticePhase> phases,
       Future<_Row?> Function(Transaction, BatchPracticeSession) action,
-      {bool replayCompleted = false}) async {
+      {bool replayCompleted = false,
+      BatchPracticeSession Function(BatchPracticeSession)?
+          afterAdvance}) async {
     return (await _database).transaction((txn) async {
       final header = await _header(txn, caller.id);
       if (header['bank'] != caller.bank ||
@@ -226,6 +228,7 @@ final class BatchPracticeRepository implements BatchPracticeStore {
       final changes = await action(txn, current);
       if (changes == null) return current;
       await _advance(txn, current.id, current.revision, changes);
+      if (afterAdvance != null) return afterAdvance(current);
       return _read(txn, await _header(txn, current.id));
     });
   }
@@ -246,14 +249,50 @@ final class BatchPracticeRepository implements BatchPracticeStore {
         if (payload != null) {
           decodeBatchPracticePayload(item.modality, payload, view: item.view);
         }
-        await _updateItem(txn, item.id, {
+        final updated = await _updateItem(txn, item.id, {
           'payload': payload,
           'answered_at': payload == null
               ? 0
               : DateTime.now().millisecondsSinceEpoch ~/ 1000
         });
+        if (updated != 1) throw _conflict;
         return {};
-      });
+      }, afterAdvance: (current) => _savedDraft(current, itemId, payload));
+
+  // The source views and any sibling invalidations were read in the same
+  // transaction. Editing changes only the target payload and session revision
+  // in the projection returned to the caller.
+  BatchPracticeSession _savedDraft(
+          BatchPracticeSession current, String itemId, String? payload) =>
+      BatchPracticeSession(
+          id: current.id,
+          bank: current.bank,
+          filterType: current.filterType,
+          revision: current.revision + 1,
+          phase: current.phase,
+          currentIndex: current.currentIndex,
+          strategy: current.strategy,
+          manualRating: current.manualRating,
+          items: List.unmodifiable([
+            for (final item in current.items)
+              if (item.id != itemId)
+                item
+              else
+                BatchPracticeItem(
+                    id: item.id,
+                    questionId: item.questionId,
+                    fingerprint: item.fingerprint,
+                    view: item.view,
+                    modality: item.modality,
+                    payload: payload,
+                    invalid: item.invalid,
+                    original: item.original,
+                    feedback: item.feedback,
+                    finalCorrect: item.finalCorrect,
+                    manualGrade: item.manualGrade,
+                    aiState: item.aiState,
+                    ticket: item.ticket)
+          ]));
 
   @override
   Future<BatchPracticeSession> move(BatchPracticeSession session, int index) =>
