@@ -41,6 +41,7 @@ import 'package:shiroha_quiz/application/safe_write/agent_write_proposal_service
 import 'package:shiroha_quiz/application/u1_workspace/u1_workspace_dtos.dart';
 import 'package:shiroha_quiz/application/u1_workspace/u1_workspace_facade.dart';
 import 'package:shiroha_quiz/core/database/database_helper.dart';
+import 'package:shiroha_quiz/core/review_engine_service.dart';
 import 'package:shiroha_quiz/data/repositories/ai_engine_repository.dart';
 import 'package:shiroha_quiz/data/repositories/answer_attempt_repository.dart';
 import 'package:shiroha_quiz/data/repositories/question_repository.dart';
@@ -503,6 +504,84 @@ void main() {
       expect(tester.takeException(), isNull);
     });
   }
+
+  testWidgets(
+      'returning to Profile reloads committed reviews without counting twice',
+      (tester) async {
+    final previousFactory = databaseFactory;
+    await tester.runAsync(() async {
+      databaseFactory = databaseFactoryFfiNoIsolate;
+      await DatabaseHelper.resetRuntimeProfileForTesting();
+      DatabaseHelper.configureRuntimeProfile(
+          DatabaseRuntimeProfile.isolatedSmokeInMemory);
+      final db = await DatabaseHelper.instance.database;
+      for (var i = 0; i < 7; i++) {
+        final questionId = 'profile$i';
+        await db.insert('questions', {
+          'id': questionId,
+          'type': 3,
+          'content': 'Practice question $i',
+          'standard_answer': 'Answer',
+          'created_at': 0,
+        });
+        await db.insert('review_states', {'question_id': questionId});
+      }
+    });
+    addTearDown(() async {
+      await DatabaseHelper.resetRuntimeProfileForTesting();
+      databaseFactory = previousFactory;
+    });
+
+    await pumpApp(tester, const Size(800, 1200));
+    Finder tab(String label) => find.descendant(
+        of: find.byType(BottomNavigationBar), matching: find.text(label));
+    final empty = find.text('累计完成 0 题 · 学习 0 天');
+    final updated = find.text('累计完成 7 题 · 学习 2 天');
+    await tester.tap(tab('我的'));
+    await pumpUntilFound(tester, empty);
+    await tester.tap(tab('今日'));
+    await tester.pump();
+
+    await tester.runAsync(() async {
+      final db = await DatabaseHelper.instance.database;
+      expect(await db.query('review_states'), hasLength(7));
+      final reviews = ReviewEngineService();
+      final beforeMidnight = DateTime(2026, 8, 30, 23, 59, 57);
+      for (var i = 0; i < 7; i++) {
+        final questionId = 'profile$i';
+        await reviews.submitReview(questionId, 3);
+        // Pin synthetic logs around local midnight for both SQLite runtimes.
+        final reviewedAt = beforeMidnight.add(Duration(seconds: i));
+        await db.update(
+          'review_logs',
+          {'review_time': reviewedAt.millisecondsSinceEpoch ~/ 1000},
+          where: 'question_id = ?',
+          whereArgs: [questionId],
+        );
+      }
+      expect(await db.query('review_logs'), hasLength(7));
+      final persisted = await QuestionRepository.instance.getHeatmapData();
+      expect(persisted, {DateTime(2026, 8, 30): 3, DateTime(2026, 8, 31): 4});
+    });
+
+    for (var visit = 0; visit < 2; visit++) {
+      await tester.tap(tab('我的'));
+      await pumpUntilFound(tester, find.textContaining('累计完成'));
+      expect(
+        tester
+            .widget<BottomNavigationBar>(find.byType(BottomNavigationBar))
+            .currentIndex,
+        2,
+      );
+      expect(updated, findsOneWidget);
+      expect(empty, findsNothing);
+      await tester.tap(tab('今日'));
+      await tester.pump();
+    }
+    await tester.pumpWidget(const SizedBox());
+    await drainBackgroundWork(tester);
+    expect(tester.takeException(), isNull);
+  });
 
   testWidgets(
       'App exposes the canonical Assistant navigation and selected state',

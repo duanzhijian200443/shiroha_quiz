@@ -22,6 +22,7 @@ class ProfileScreen extends StatefulWidget {
     super.key,
     required this.aiConfigService,
     required this.agentSettingsService,
+    this.isActive = true,
     this.heatmapLoader,
     this.backupRestore,
     this.onRestoreCompleted,
@@ -31,6 +32,7 @@ class ProfileScreen extends StatefulWidget {
 
   final AiConfigPresentationService aiConfigService;
   final AgentSettingsService agentSettingsService;
+  final bool isActive;
   final ProfileHeatmapLoader? heatmapLoader;
   final BackupRestoreCoordinator? backupRestore;
   final VoidCallback? onRestoreCompleted;
@@ -45,6 +47,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
   Map<DateTime, int> _heatmapData = const {};
   int _totalReviewed = 0;
   int _learningDays = 0;
+  int _loadGeneration = 0;
   bool _isLoading = true;
   String? _loadErrorMessage;
   final ValueNotifier<bool> _themeSaving = ValueNotifier(false);
@@ -58,23 +61,28 @@ class _ProfileScreenState extends State<ProfileScreen> {
   @override
   void initState() {
     super.initState();
-    _loadData();
+    if (widget.isActive) _loadData();
+  }
+
+  @override
+  void didUpdateWidget(covariant ProfileScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.isActive && !oldWidget.isActive) _loadData();
   }
 
   Future<void> _loadData() async {
-    if (mounted) {
-      setState(() {
-        _isLoading = true;
-        _loadErrorMessage = null;
-      });
-    }
+    final generation = ++_loadGeneration;
+    setState(() {
+      _isLoading = true;
+      _loadErrorMessage = null;
+    });
     try {
       final heatmap = await (widget.heatmapLoader?.call() ??
           QuestionRepository.instance.getHeatmapData());
       final total = heatmap.values.fold<int>(0, (sum, value) => sum + value);
       final learningDays = heatmap.values.where((value) => value > 0).length;
 
-      if (!mounted) return;
+      if (!mounted || generation != _loadGeneration) return;
       setState(() {
         _heatmapData = heatmap;
         _totalReviewed = total;
@@ -84,7 +92,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
       });
     } catch (error) {
       debugPrint('Profile data load failed: ${error.runtimeType}');
-      if (mounted) {
+      if (mounted && generation == _loadGeneration) {
         setState(() {
           _isLoading = false;
           _loadErrorMessage = '暂时无法读取学习记录';
@@ -363,7 +371,10 @@ class _ProfileScreenState extends State<ProfileScreen> {
               ),
               children: [
                 if (_isLoading)
-                  const _ProfileOverviewLoading()
+                  TickerMode(
+                    enabled: widget.isActive,
+                    child: const _ProfileOverviewLoading(),
+                  )
                 else if (_loadErrorMessage case final message?)
                   _ProfileLoadError(message: message, onRetry: _loadData)
                 else

@@ -2925,6 +2925,28 @@ SELECT
   // --- 多巴胺引擎：获取热力图聚合数据 ---
   Future<Map<DateTime, int>> getHeatmapData() async {
     final db = await database;
+    final localDate = await db
+        .rawQuery("SELECT date(0, 'unixepoch', 'localtime') AS local_date");
+    if (localDate.single['local_date'] == null) {
+      // Some bundled SQLite builds omit localtime. Use the platform's local
+      // calendar for those builds, keeping the same review-log counts.
+      final rows = await db.rawQuery('''
+        SELECT CAST(review_time * 1000 AS INTEGER) AS review_time_ms,
+               COUNT(id) AS count
+        FROM review_logs
+        WHERE date(review_time, 'unixepoch') IS NOT NULL
+        GROUP BY review_time_ms
+      ''');
+      final heatmap = <DateTime, int>{};
+      for (final row in rows) {
+        final time =
+            DateTime.fromMillisecondsSinceEpoch(row['review_time_ms'] as int);
+        final day = DateTime(time.year, time.month, time.day);
+        final count = row['count'] as int;
+        heatmap.update(day, (total) => total + count, ifAbsent: () => count);
+      }
+      return heatmap;
+    }
     // 将 INT64 的 Unix 秒级时间戳转换为本地日期的字符串进行聚合统计
     final List<Map<String, dynamic>> maps = await db.rawQuery('''
       SELECT date(review_time, 'unixepoch', 'localtime') as date_str, COUNT(id) as count
