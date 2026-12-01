@@ -203,11 +203,13 @@ Future<void> pumpUntilLoaded(
   bool usePrepared = false,
   bool immediate = false,
   AiService? ai,
+  ThemeData? theme,
   PhotoAnswerCaptureLauncher? capture,
   PhotoAnswerSubmissionCommand? photoSubmission,
   List<Question>? initialQuestions,
 }) async {
   final app = MaterialApp(
+      theme: theme,
       home: PracticePage(
           bankName: bankName,
           bankImmediatePractice: immediate,
@@ -285,6 +287,142 @@ void main() {
   tearDown(() async {
     await DatabaseHelper.deleteDatabaseFile();
   });
+
+  for (final profile in [
+    (
+      name: 'phone',
+      size: const Size(390, 844),
+      scale: 1.0,
+      dark: false,
+      keyboard: 280.0,
+      manual: false
+    ),
+    (
+      name: 'narrow large text',
+      size: const Size(360, 720),
+      scale: 1.6,
+      dark: false,
+      keyboard: 240.0,
+      manual: false
+    ),
+    (
+      name: 'dark large text with manual grades',
+      size: const Size(360, 720),
+      scale: 1.6,
+      dark: true,
+      keyboard: 240.0,
+      manual: true
+    ),
+    (
+      name: 'desktop',
+      size: const Size(1024, 768),
+      scale: 1.0,
+      dark: false,
+      keyboard: 0.0,
+      manual: false
+    ),
+  ]) {
+    testWidgets('P1 self-review controls stay reachable: ${profile.name}',
+        (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = profile.size;
+      tester.platformDispatcher.textScaleFactorTestValue = profile.scale;
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      addTearDown(tester.view.resetViewInsets);
+
+      final spy = _SpyAiService();
+      await tester.runAsync(() async {
+        final db = await DatabaseHelper.instance.database;
+        await _practiceCommands().immediate!.setPreferences(
+            (strategy: PracticeStrategy.self, manualRating: false));
+        await _insertTyped(
+            db,
+            QuestionDraftV2(
+                questionId: 'layout',
+                kind: QuestionKind.shortAnswer,
+                stem: _text('Explain the result.'),
+                answer: ContentAnswer(content: _text('Reference answer'))),
+            storageId: _storageIdA);
+      });
+      await pumpUntilLoaded(tester,
+          bankName: _bankName,
+          immediate: true,
+          ai: spy,
+          theme: profile.dark ? ThemeData.dark() : ThemeData.light());
+      if (profile.manual) {
+        await tester.tap(find.byTooltip('练习设置'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byType(SwitchListTile));
+        await tester.tap(find.text('保存'));
+        await settle(tester);
+      }
+
+      final field = find.byType(TextField);
+      await tester.ensureVisible(field);
+      await tester.enterText(field, 'My answer');
+      tester.view.viewInsets = FakeViewPadding(bottom: profile.keyboard);
+      await settle(tester);
+
+      // The simulated keyboard reserves pixels without painting a hit-test target.
+      final visible = Rect.fromLTWH(
+          0, 0, profile.size.width, profile.size.height - profile.keyboard);
+      void expectReachable(Finder control) {
+        expect(control.hitTestable(), findsOneWidget);
+        final bounds = tester.getRect(control);
+        expect(bounds.intersect(visible), bounds);
+      }
+
+      final reveal = find.widgetWithText(FilledButton, '核对答案');
+      expectReachable(reveal);
+      await tester.tap(reveal);
+      await settle(tester);
+      expect(tester.takeException(), isNull);
+      final correct = find.widgetWithText(ChoiceChip, '正确');
+      final incorrect = find.widgetWithText(ChoiceChip, '错误');
+      final next = find.widgetWithText(FilledButton, '下一题');
+      const labels = ['重来', '困难', '顺利', '极易'];
+      if (profile.manual) {
+        expect(next, findsNothing);
+        for (final label in labels) {
+          final grade = find.widgetWithText(TextButton, label);
+          expect(tester.widget<TextButton>(grade).onPressed, isNull);
+        }
+      } else {
+        expect(tester.widget<FilledButton>(next).onPressed, isNull);
+      }
+      expectReachable(incorrect);
+      await tester.tap(incorrect);
+      await settle(tester);
+      expect(tester.widget<ChoiceChip>(incorrect).selected, isTrue);
+      expectReachable(correct);
+      await tester.tap(correct);
+      await settle(tester);
+      expect(tester.widget<ChoiceChip>(correct).selected, isTrue);
+      if (profile.manual) {
+        for (final label in labels) {
+          final grade = find.widgetWithText(TextButton, label);
+          expectReachable(grade);
+          expect(tester.widget<TextButton>(grade).onPressed, isNotNull);
+        }
+        await tester.tap(find.widgetWithText(TextButton, '困难'));
+      } else {
+        expectReachable(next);
+        await tester.tap(next);
+      }
+      await settle(tester);
+      expect(tester.takeException(), isNull);
+      expect(spy.practiceCalls, 0);
+      expect(spy.judgeAnswerCallCount, 0);
+      await tester.runAsync(() async {
+        final db = await DatabaseHelper.instance.database;
+        expect((await db.query('answer_attempts')).single['correctness'], 1);
+        expect((await db.query('review_logs')).single['grade'],
+            profile.manual ? 2 : 3);
+      });
+    });
+  }
 
   testWidgets(
       'P1 fill: resume typed input and reveal, correct the local verdict, then record Good once',
