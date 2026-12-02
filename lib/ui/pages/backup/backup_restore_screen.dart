@@ -6,6 +6,8 @@ import '../../../application/backup/backup_restore_coordinator.dart';
 import '../../../domain/backup/backup_failure.dart';
 import '../../../domain/backup/backup_manifest.dart';
 import '../../theme/design_tokens.dart';
+import '../../dependencies/snapshot_import_scope.dart';
+import '../../import_review/snapshot_import_screen.dart';
 
 enum _BackupUiState {
   idle,
@@ -220,6 +222,7 @@ class _BackupRestoreScreenState extends State<BackupRestoreScreen> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
+    final snapshot = SnapshotImportScope.maybeOf(context);
     final busy = _state != _BackupUiState.idle &&
         _state != _BackupUiState.readyToConfirm &&
         _state != _BackupUiState.failed &&
@@ -401,7 +404,7 @@ class _BackupRestoreScreenState extends State<BackupRestoreScreen> {
                 _BackupSurface(
                   child: ListTile(
                     key: const ValueKey<String>(
-                      'structured-bank-import-unavailable',
+                      'structured-question-snapshot-import',
                     ),
                     contentPadding: const EdgeInsets.all(
                       DesignTokens.cardInternalPadding,
@@ -410,10 +413,16 @@ class _BackupRestoreScreenState extends State<BackupRestoreScreen> {
                       Icons.inventory_2_outlined,
                       color: colors.onSurfaceVariant,
                     ),
-                    title: const Text('导入结构化题库包'),
-                    subtitle: const Text('暂未开放'),
-                    trailing: const Icon(Icons.lock_outline_rounded),
-                    enabled: false,
+                    title: const Text('导入结构化题目包'),
+                    subtitle: const Text('.shiroha-content'),
+                    trailing: const Icon(Icons.chevron_right),
+                    enabled: snapshot != null && !busy && !_prepared,
+                    onTap: snapshot == null || busy || _prepared
+                        ? null
+                        : () => Navigator.of(context).push(
+                            MaterialPageRoute<void>(
+                                builder: (_) =>
+                                    SnapshotImportScreen(service: snapshot))),
                   ),
                 ),
                 const SizedBox(height: DesignTokens.sectionGap),

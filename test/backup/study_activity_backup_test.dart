@@ -1,5 +1,5 @@
 import 'package:shiroha_quiz/data/repositories/answer_attempt_repository.dart';
-import 'package:shiroha_quiz/core/database/batch_practice_v38_schema.dart';
+import 'package:shiroha_quiz/core/database/snapshot_receipt_v39_schema.dart';
 import 'package:shiroha_quiz/application/practice/immediate_practice.dart';
 import 'package:shiroha_quiz/application/practice/batch_practice.dart';
 import 'package:shiroha_quiz/data/repositories/batch_practice_repository.dart';
@@ -242,7 +242,7 @@ void main() {
     await runtime().exportTo(archive);
     final manifest = await BackupArchiveIo.readManifestOnly(archive);
     expect(manifest.packageVersion, 2);
-    expect(manifest.schemaVersion, batchPracticeSchemaVersion);
+    expect(manifest.schemaVersion, snapshotReceiptSchemaVersion);
     await db.delete('batch_practice_sessions');
     expect(await db.query('batch_practice_items'), isEmpty);
     final restoring = runtime();
@@ -320,7 +320,7 @@ void main() {
     expect(await db.query('batch_practice_sessions'), hasLength(1));
     await restoring.commitPreparedRestore();
     final restored = await helper.database;
-    expect(await restored.getVersion(), batchPracticeSchemaVersion);
+    expect(await restored.getVersion(), snapshotReceiptSchemaVersion);
     expect(await restored.query('batch_practice_sessions'), isEmpty);
     expect(await restored.query('batch_practice_items'), isEmpty);
     final resumed = ImmediatePracticeCommand(
@@ -343,7 +343,7 @@ void main() {
     await candidate.close();
     final archive = await package(path, 37, 'mismatched-version');
     await expectLater(runtime().prepareRestore(archive), _invalid);
-    expect(await live.getVersion(), batchPracticeSchemaVersion);
+    expect(await live.getVersion(), snapshotReceiptSchemaVersion);
     expect(await live.query('batch_practice_items'), hasLength(5));
   });
 
@@ -371,7 +371,7 @@ void main() {
       await candidate.execute(corrupt.value);
       await candidate.close();
       final archive =
-          await package(path, batchPracticeSchemaVersion, 'corrupt-batch');
+          await package(path, snapshotReceiptSchemaVersion, 'corrupt-batch');
       final before =
           await live.query('batch_practice_items', orderBy: 'position');
       await expectLater(runtime().prepareRestore(archive), _invalid);
@@ -420,7 +420,7 @@ void main() {
         where: 'attempt_id=?', whereArgs: [itemId]);
     await badDb.close();
     final bad =
-        await package(badPath, batchPracticeSchemaVersion, 'bad-receipt');
+        await package(badPath, snapshotReceiptSchemaVersion, 'bad-receipt');
     await expectLater(runtime().prepareRestore(bad), _invalid);
     expect((await db.query('practice_confirmations')).single['grade'], 3);
 
@@ -429,7 +429,7 @@ void main() {
     await missing.delete('answer_attempts');
     await missing.close();
     final missingAttempt =
-        await package(badPath, batchPracticeSchemaVersion, 'missing-attempt');
+        await package(badPath, snapshotReceiptSchemaVersion, 'missing-attempt');
     await expectLater(runtime().prepareRestore(missingAttempt), _invalid);
     expect((await db.query('answer_attempts')).single['attempt_id'], itemId);
 
@@ -476,7 +476,7 @@ void main() {
     await db.setVersion(36);
     await helper.close();
     db = await helper.database;
-    expect(await db.getVersion(), batchPracticeSchemaVersion);
+    expect(await db.getVersion(), snapshotReceiptSchemaVersion);
     expect(await db.query('practice_pending'), isEmpty);
     var command = ImmediatePracticeCommand(
         PracticeConfirmationRepository(helper.database));

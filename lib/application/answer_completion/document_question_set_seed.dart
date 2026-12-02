@@ -19,16 +19,21 @@ const String documentImportEntryMarkerValue = 'document_v3';
 /// Set-aware document entry; the v3 marker remains a compatibility value.
 const String documentQuestionSetImportEntryMarkerValue = 'document_v4';
 
+/// Local snapshot entry and verified typed-route reason.
+const snapshotEntry = 'content_transfer_v1';
+const snapshotReason = 'content_transfer_ready';
+
 /// Validates capture intent without upgrading historical tasks.
 ///
 /// The entry/seed state machine is explicit: absent entry without a seed is a
 /// historical or non-document compatibility task, `document_v3` without a seed
 /// is a compatibility document task, and `document_v4` with a seed is a
-/// capture. Every other combination, including unknown, wrong-type or null
+/// capture. The local snapshot writer explicitly admits its own entry with the
+/// same strict seed. Other combinations, including unknown, wrong-type or null
 /// entry values, fails closed instead of degrading to compatibility.
 DocumentQuestionSetSeed? readDocumentQuestionSetSeed(
-  Map<String, Object?> diagnostics,
-) {
+    Map<String, Object?> diagnostics,
+    {bool allowContentTransfer = false}) {
   final present = diagnostics.containsKey(questionSetCaptureMetadataKey);
   final entry = diagnostics[documentImportEntryMarkerKey];
   if (!diagnostics.containsKey(documentImportEntryMarkerKey) ||
@@ -40,7 +45,9 @@ DocumentQuestionSetSeed? readDocumentQuestionSetSeed(
     }
     return null;
   }
-  if (entry != documentQuestionSetImportEntryMarkerValue || !present) {
+  if ((entry != documentQuestionSetImportEntryMarkerValue &&
+          !(allowContentTransfer && entry == snapshotEntry)) ||
+      !present) {
     throw const DocumentQuestionSetSeedException(
       DocumentQuestionSetSeedFailure.invalidEnvelope,
     );

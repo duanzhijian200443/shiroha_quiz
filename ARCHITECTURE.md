@@ -280,7 +280,7 @@ R1–R8 and P5 are closed architecture stages. New features build on them rather
 6. Typed content mutation must not pass through the legacy editor or reconstruct authority from a V1 projection.
 7. Review/FSRS state is separate from typed question content mutation.
 8. `RichContent` is structural: a persisted `TextNode` is not reparsed later as Markdown/math/image syntax.
-9. Current database schema is **v38**. The frozen v15 typed sidecar remains
+9. Current database schema is **v39**. The frozen v15 typed sidecar remains
    authoritative, with the additive v16 File Library, v17 Project, v18 flat
    File Library Folder, v19 Conversation, and v20 parsed-artifact tables, the
    additive RAG-1 derived lexical-retrieval cache and FTS5 objects, the
@@ -298,7 +298,7 @@ R1–R8 and P5 are closed architecture stages. New features build on them rather
    legacy rows default to exact scope/manual confirmation. v36 extends only the
    authorization category CHECK for independently consented studyStatistics; it
    inserts no permission. v37 adds the pending bank-practice answer and final
-   confirmation receipt. v38 adds fixed-list bank-practice sessions and items.
+   confirmation receipt. v38 adds fixed-list bank-practice sessions and items. v39 adds local question-snapshot recovery receipts, scrubbed alongside ImportTask in portable B0.
    Origin payload 2 retains readable payload 1 history.
    Portable B0 scrubs
    this policy; raw rollback retains it (external boundary section 14). The authorization
@@ -476,8 +476,7 @@ parse/OCR it; receiving a question package uses a truthful import source and
 the original typed Review/writer. Durable adoption by File/Import/Review ends
 remote cancellation authority over that local content, even before commit.
 Transfer receipts only link original owners; they are not another content,
-approval or commit authority. These are design requirements, not new runtime
-tools, permissions, source enums or database migrations.
+approval or commit authority. BANK-PKG-1 implements the local file-selection source, explicit typed Review decisions and original import transaction. Remote transfer and export remain design targets.
 
 ### ParsedArtifact lifecycle invariants
 

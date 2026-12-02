@@ -3,6 +3,9 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../../application/import/import_advanced_preferences.dart';
+import '../../application/import/snapshot_import.dart';
+import '../dependencies/snapshot_import_scope.dart';
+import '../import_review/snapshot_review_pane.dart';
 import '../../application/questions/folder_query_port.dart';
 import '../../services/bank_update_notifier.dart';
 import '../../services/import_pipeline/import_question_field_policy.dart';
@@ -29,7 +32,7 @@ import '../import_review/widgets/import_review_summary_bar.dart';
 import '../import_review/widgets/import_review_toolbar.dart';
 import '../widgets/review_repair_proposal_dialog.dart';
 
-class ImportStagingScreen extends StatefulWidget {
+class ImportStagingScreen extends StatelessWidget {
   final List<Map<String, dynamic>> parsedQuestions;
   final String? taskId;
   final List<String>? warnings;
@@ -59,10 +62,34 @@ class ImportStagingScreen extends StatefulWidget {
   });
 
   @override
-  State<ImportStagingScreen> createState() => _ImportStagingScreenState();
+  Widget build(BuildContext context) {
+    final entry = diagnostics?[documentImportEntryMarkerKey];
+    final reason = diagnostics?[TaskManager.keyImportStorageReason];
+    if (entry != snapshotEntry && reason != snapshotReason) {
+      return _LegacyImportReview(this);
+    }
+    final service = SnapshotImportScope.maybeOf(context);
+    final id = taskId;
+    if (service == null ||
+        id == null ||
+        entry != snapshotEntry ||
+        reason != snapshotReason) {
+      return Scaffold(
+          appBar: AppBar(title: const Text('题目包审校')),
+          body: const Center(child: Text('无法打开原审校任务，请返回任务中心重新读取。')));
+    }
+    return SnapshotReviewPane(key: ValueKey(id), service: service, taskId: id);
+  }
 }
 
-class _ImportStagingScreenState extends State<ImportStagingScreen> {
+class _LegacyImportReview extends StatefulWidget {
+  const _LegacyImportReview(this.input);
+  final ImportStagingScreen input;
+  @override
+  State<_LegacyImportReview> createState() => _ImportStagingScreenState();
+}
+
+class _ImportStagingScreenState extends State<_LegacyImportReview> {
   late final ImportReviewController _controller;
 
   // Page-owned on purpose: reopening the save dialog must preserve whatever
@@ -80,16 +107,17 @@ class _ImportStagingScreenState extends State<ImportStagingScreen> {
   void initState() {
     super.initState();
     _controller = ImportReviewController(
-      parsedQuestions: widget.parsedQuestions,
-      taskId: widget.taskId,
-      warnings: widget.warnings,
-      diagnostics: widget.diagnostics,
-      folderQuery: widget.folderQuery,
-      commitService: widget.commitService,
-      answerDistiller: widget.answerDistiller,
-      reviewRepairGenerator: widget.reviewRepairGenerator,
-      taskManager: widget.taskManager,
-      initialExplanationRetentionMode: widget.initialExplanationRetentionMode,
+      parsedQuestions: widget.input.parsedQuestions,
+      taskId: widget.input.taskId,
+      warnings: widget.input.warnings,
+      diagnostics: widget.input.diagnostics,
+      folderQuery: widget.input.folderQuery,
+      commitService: widget.input.commitService,
+      answerDistiller: widget.input.answerDistiller,
+      reviewRepairGenerator: widget.input.reviewRepairGenerator,
+      taskManager: widget.input.taskManager,
+      initialExplanationRetentionMode:
+          widget.input.initialExplanationRetentionMode,
       answerDistillerFactory: () => SubjectiveAnswerDistillationService(
         engineRepository: AiDependenciesScope.of(context).engineRepository,
       ),
@@ -164,7 +192,7 @@ class _ImportStagingScreenState extends State<ImportStagingScreen> {
     super.didChangeDependencies();
     if (_autoRepairInitialized) return;
     _autoRepairInitialized = true;
-    final loader = widget.importPreferencesLoader ??
+    final loader = widget.input.importPreferencesLoader ??
         context
             .dependOnInheritedWidgetOfExactType<AiDependenciesScope>()
             ?.importPreferencesLoader;
@@ -396,7 +424,7 @@ class _ImportStagingScreenState extends State<ImportStagingScreen> {
       isScrollControlled: true,
       builder: (_) => ImportReviewDiagnosticsSheet(
         messages: _state.diagnosticMessages,
-        diagnostics: widget.diagnostics,
+        diagnostics: widget.input.diagnostics,
       ),
     );
   }
@@ -464,10 +492,11 @@ class _ImportStagingScreenState extends State<ImportStagingScreen> {
               onShowDetails: _showDiagnosticsSheet,
             ),
           if (_controller.hasLowQualityVision)
-            ImportReviewVisionLowQualityBanner(diagnostics: widget.diagnostics),
+            ImportReviewVisionLowQualityBanner(
+                diagnostics: widget.input.diagnostics),
           if (_controller.hasUnsupportedStructure)
             ImportReviewUnsupportedStructureBanner(
-                diagnostics: widget.diagnostics),
+                diagnostics: widget.input.diagnostics),
           // Document import fixes retention, so only compatibility tasks keep
           // the document-level switch.
           if (!_state.isDocumentImportEntryTask)

@@ -34,6 +34,7 @@ import 'external_authorization_schema.dart';
 import 'external_access_v35_schema.dart';
 import 'external_study_statistics_v36_schema.dart';
 import 'batch_practice_v38_schema.dart';
+import 'snapshot_receipt_v39_schema.dart';
 import 'practice_confirmation_v37_schema.dart';
 import '../../data/repositories/generated_proposal_reader.dart';
 import '../../application/task_center/retry_file_selection.dart';
@@ -99,7 +100,7 @@ class DatabaseHelper
   DatabaseHelper._();
 
   static const String _dbName = 'shiroha_core_v1.db';
-  static const int _dbVersion = batchPracticeSchemaVersion;
+  static const int _dbVersion = snapshotReceiptSchemaVersion;
 
   static String get databaseFileName => _dbName;
   static int get databaseVersion => _dbVersion;
@@ -716,6 +717,7 @@ CREATE TABLE IF NOT EXISTS parsed_artifacts (
     await validateExternalAuthorizationData(db);
     await validatePracticeConfirmationSchema(db);
     await validateBatchPracticeSchema(db);
+    await validateSnapshotReceiptSchema(db);
     await validateExternalAccessV35Schema(db);
   }
 
@@ -829,6 +831,7 @@ CREATE TABLE IF NOT EXISTS parsed_artifacts (
     await validateExternalAuthorizationData(db);
     await validatePracticeConfirmationSchema(db);
     await validateBatchPracticeSchema(db);
+    await validateSnapshotReceiptSchema(db);
     await validateExternalAccessV35Schema(db);
   }
 
@@ -992,6 +995,7 @@ CREATE TABLE IF NOT EXISTS parsed_artifacts (
     await createExternalAccessV35Schema(db);
     await createPracticeConfirmationSchema(db);
     await createBatchPracticeSchema(db);
+    await createSnapshotReceiptSchema(db);
     await validateExternalAuthorizationSchema(db);
     await validateExternalAuthorizationData(db);
     await _validateV15Schema(db);
@@ -1217,6 +1221,9 @@ CREATE TABLE IF NOT EXISTS parsed_artifacts (
     }
     if (oldVersion < batchPracticeSchemaVersion) {
       await createBatchPracticeSchema(db);
+    }
+    if (oldVersion < snapshotReceiptSchemaVersion) {
+      await createSnapshotReceiptSchema(db);
     }
     await validateExternalAccessV35Schema(db);
     await validateExternalAuthorizationSchema(db);

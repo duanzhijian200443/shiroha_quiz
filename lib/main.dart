@@ -73,6 +73,9 @@ import 'application/practice/photo_answer_judgement.dart';
 import 'application/file_library/library_folder_service.dart';
 import 'application/import/import_advanced_preferences.dart';
 import 'application/import/import_target_catalog_service.dart';
+import 'application/import/snapshot_import.dart';
+import 'services/import_review/local_snapshot_import_service.dart';
+import 'ui/dependencies/snapshot_import_scope.dart';
 import 'application/import/import_completion_navigation_policy.dart';
 import 'application/retrieval/retrieval_scope_resolver.dart';
 import 'application/retrieval/retrieval_service.dart';
@@ -325,6 +328,7 @@ void runShirohaQuiz({
       var isFirstComposition = true;
       GeneratedLocalAuthorityFactory? generatedLocalAuthority;
       LocalAuthorizationService? localAuthorization;
+      LocalSnapshotImportService? localSnapshots;
 
       Future<void> composeAndRun() async {
         await externalIntegration?.close();
@@ -333,6 +337,7 @@ void runShirohaQuiz({
         // target confirmations must stay invalid after that window closes.
         generatedLocalAuthority?.invalidate();
         localAuthorization?.invalidate();
+        localSnapshots?.invalidate();
         if (!isFirstComposition) {
           // B0-I0 in-memory invalidation: clear process-lifetime transient
           // state before constructing a fresh composition over the restored DB.
@@ -924,7 +929,12 @@ void runShirohaQuiz({
                         }));
         externalIntegration = externalRegistration;
         await externalRegistration?.start();
+        localSnapshots = LocalSnapshotImportService(
+            questions: questionRepository,
+            manager: taskManager,
+            commitService: importCommitService);
         final app = ShirohaQuizApp(
+          snapshotImport: localSnapshots,
           localAuthorization: authorizationService,
           generatedLocalAuthority: localAuthority,
           generatedQuestionService: generatedQuestionService,
@@ -1038,6 +1048,7 @@ HomeTrainingDependencies _createHomeTrainingDependencies() {
 class ShirohaQuizApp extends StatelessWidget {
   const ShirohaQuizApp({
     super.key,
+    this.snapshotImport,
     this.generatedLocalAuthority,
     this.generatedQuestionService,
     this.generatedUiContributions = const [],
@@ -1091,6 +1102,7 @@ class ShirohaQuizApp extends StatelessWidget {
 
   final AiEngineRepository engineRepository;
   final LocalAuthorizationService? localAuthorization;
+  final SnapshotImport? snapshotImport;
   final GeneratedLocalAuthorityFactory? generatedLocalAuthority;
   final GeneratedQuestionService? generatedQuestionService;
   final List<ModuleUiContribution> generatedUiContributions;
@@ -1199,12 +1211,15 @@ class ShirohaQuizApp extends StatelessWidget {
             onRestoreCompleted: onRestoreCompleted,
           ),
         );
-        final localAuthorizationContent = localAuthorization == null
+        final snapshotContent = snapshotImport == null
             ? materialApp
+            : SnapshotImportScope(service: snapshotImport!, child: materialApp);
+        final localAuthorizationContent = localAuthorization == null
+            ? snapshotContent
             : LocalAuthorizationScope(
                 key: ObjectKey(localAuthorization),
                 service: localAuthorization!,
-                child: materialApp);
+                child: snapshotContent);
         final generatedContent =
             generatedLocalAuthority == null || generatedQuestionService == null
                 ? localAuthorizationContent

@@ -1,6 +1,8 @@
 import 'package:shiroha_quiz/application/content/content_asset_authority.dart';
 import 'package:shiroha_quiz/application/import_review/typed_review_snapshot.dart';
 
+import '../../application/answer_completion/document_question_set_seed.dart'
+    show snapshotEntry, snapshotReason;
 import 'import_question_field_policy.dart';
 import 'ocr_typed_candidate.dart';
 
@@ -23,7 +25,8 @@ final class ValidatedImportStorageMetadata {
 /// Rules:
 /// - [ImportStorageRoute.legacyV1]: reason must be absent or a bounded
 ///   lower_snake_case scalar (historical fixed reasons continue to pass).
-/// - [ImportStorageRoute.typedV2]: reason must be exactly
+/// - The local content transfer entry requires its exact verified reason.
+/// - OCR [ImportStorageRoute.typedV2]: reason must be exactly
 ///   [ocrTypedCandidateReadyReason]; typedV2 with a null, shadow-ready or
 ///   any other reason fails.
 /// - Unknown routes fail.
@@ -34,8 +37,19 @@ final class ValidatedImportStorageMetadata {
 ValidatedImportStorageMetadata validateImportStorageMetadata({
   required ImportStorageRoute route,
   required Object? reason,
+  Object? entry,
 }) {
   final normalizedReason = normalizeImportStorageReason(reason);
+  if (entry == snapshotEntry || normalizedReason == snapshotReason) {
+    if (entry != snapshotEntry ||
+        route != ImportStorageRoute.typedV2 ||
+        normalizedReason != snapshotReason) {
+      throw const TypedReviewSnapshotException(
+          TypedReviewSnapshotFailure.invalidEnvelope);
+    }
+    return const ValidatedImportStorageMetadata(
+        route: ImportStorageRoute.typedV2, reason: snapshotReason);
+  }
   switch (route) {
     case ImportStorageRoute.legacyV1:
       return ValidatedImportStorageMetadata(

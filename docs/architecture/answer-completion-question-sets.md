@@ -374,3 +374,7 @@ Implementation must prove:
 This epic does not authorize legacy -> typed migration/backfill, relaxing typed admission, bank identity/rename, batch AI or explanation, automatic pairing, matcher heuristics, silent OCR, second import transaction/writer, persistent count caches, or general retry redesign.
 
 Implementation stops and re-plans if current master/canonical contract changes incompatibly, committed storageIds cannot be obtained inside the existing task-bound transaction, set/member writes require another transaction, v4 seed cannot be strictly preserved, bank rename authority appears, deletion/FK/trigger semantics conflict with DM-P0, B0 cannot validate the relation, or P6/P7 must be weakened.
+
+## Local question snapshot capture
+
+A content_transfer_v1 typed task uses the same strict four-key seed and a null sourceFileId. A nonempty accepted set receives one setId and ordered membership for its actual storage IDs. The package owner checks exact typed duplicates at commit. Re-selecting a package returns its original task or receipt. All-rejected creates no set. Document v3/v4 grouping and duplicate-import rules retain their existing scope.

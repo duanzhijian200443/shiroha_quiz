@@ -549,3 +549,7 @@ must share that transaction or recover through a proven original-owner result;
 response loss must not cause another import. Portable B0 retains its distinction
 between formal content, transient ImportTask/Review state and transfer control
 history; no generated-Proposal inclusion is inferred for import drafts.
+
+## Local BANK-PKG-1 adoption
+
+A verified local question package publishes its ImportTask, typed ReviewDraft revision 1 and receipt together. Reopening uses the original attempt and durable working decisions. Each save compares the revision originally displayed. For this entry alone completed means Review settlement. The local receipt distinguishes imported from all-rejected. All-rejected remains available when the original target disappears. Three-day final-task cleanup leaves its terminal receipt available. Portable restores scrub both.

@@ -186,11 +186,11 @@ void main() {
       expect(find.text('全量备份与迁移'), findsOneWidget);
       expect(find.text('从备份恢复'), findsOneWidget);
       expect(find.text('导出全量备份 (.shiroha)'), findsOneWidget);
-      expect(find.text('导入结构化题库包'), findsOneWidget);
-      expect(find.text('暂未开放'), findsOneWidget);
+      expect(find.text('导入结构化题目包'), findsOneWidget);
+      expect(find.text('.shiroha-content'), findsOneWidget);
       expect(
         find.byKey(
-          const ValueKey<String>('structured-bank-import-unavailable'),
+          const ValueKey<String>('structured-question-snapshot-import'),
         ),
         findsOneWidget,
       );

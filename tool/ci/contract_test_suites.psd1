@@ -345,6 +345,9 @@
         'test/ui/pages/batch_practice_page_test.dart',
         'test/services/practice/practice_batch_judgement_test.dart',
         'test/application/practice/batch_practice_ai_recovery_test.dart',
-        'test/application/review/question_data_clear_all_exam_guard_test.dart'
+        'test/application/review/question_data_clear_all_exam_guard_test.dart',
+        'test/services/import_pipeline/local_question_snapshot_test.dart',
+        'test/local_snapshot_import_acceptance_test.dart',
+        'test/ui/snapshot_import_widget_test.dart'
     )
 }
