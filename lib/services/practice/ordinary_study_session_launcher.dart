@@ -1,5 +1,6 @@
 import '../../application/practice/study_session_launch.dart';
 import '../../core/review_engine_service.dart';
+import '../../data/models/persisted_question.dart';
 import '../../data/repositories/review_repository.dart';
 
 /// Prepares a normal Practice session through the existing typed-aware reader.
@@ -31,7 +32,14 @@ final class OrdinaryStudySessionLauncher implements StudySessionLauncher {
       );
       if (questions.isEmpty) return const StudySessionEmpty();
       _engine.initPreparedStudySession(questions);
-      return StudySessionReady(questions.length);
+      return StudySessionReady(questions.length,
+          preparedCandidates: List.unmodifiable([
+            for (final question in questions)
+              (
+                storageId: question.storageId,
+                practiceFingerprint: question.practiceFingerprint
+              )
+          ]));
     } catch (_) {
       return const StudySessionUnavailable();
     }

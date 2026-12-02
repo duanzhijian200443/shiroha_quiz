@@ -1,3 +1,4 @@
+import 'package:shiroha_quiz/application/practice/practice_origin.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shiroha_quiz/application/review/question_data_clear_all.dart';
 import 'package:shiroha_quiz/core/database/database_helper.dart';
@@ -22,6 +23,7 @@ Future<void> _seedQuestionData(dynamic db, String questionId) async {
     'payload_json': '{"kind":"synthetic","version":2}',
   });
   await db.insert('batch_practice_sessions', {
+    'origin_key': PracticeOrigin.bank('bank-$questionId', -1).key,
     'id': 'session-$questionId',
     'bank': 'bank-$questionId',
     'filter_type': -1,

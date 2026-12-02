@@ -1,3 +1,5 @@
+import 'batch_practice.dart';
+
 /// Initial candidate pool; grading and subsequent FSRS requeues are unchanged.
 enum StudySessionPool { mixed, newQuestions, dueReviews }
 
@@ -6,8 +8,9 @@ sealed class StudySessionLaunchResult {
 }
 
 final class StudySessionReady extends StudySessionLaunchResult {
-  const StudySessionReady(this.questionCount);
+  const StudySessionReady(this.questionCount, {this.preparedCandidates});
   final int questionCount;
+  final List<BatchPracticeCandidate>? preparedCandidates;
 }
 
 final class StudySessionEmpty extends StudySessionLaunchResult {

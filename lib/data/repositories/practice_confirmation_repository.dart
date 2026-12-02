@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import '../../application/practice/immediate_practice.dart';
+import '../../application/practice/practice_origin.dart';
 import '../../core/database/sqflite_runtime.dart';
 import '../../domain/attempt/answer_attempt.dart';
 import '../../domain/review/practice_rating.dart';
@@ -9,11 +10,50 @@ import '../persistence/practice_confirmation_codec.dart';
 import 'exact_question_materializer.dart';
 
 final class PracticeConfirmationRepository
-    implements PracticeConfirmationStore {
+    implements PracticeConfirmationStore, GlobalPracticeSettingsStore {
   PracticeConfirmationRepository(this._database);
   // Bound to this composition. A pre-restore callback cannot acquire the replacement DB.
   final Future<Database> _database;
   static final _conflict = StateError('作答已变化，请重新进入练习');
+
+  @override
+  Future<GlobalPracticePreferences> globalPreferences() async {
+    final rows = await (await _database).query('app_settings',
+        columns: ['key', 'value'],
+        where: 'key IN (?,?)',
+        whereArgs: [practicePreferencesKey, 'practice_mode_v1']);
+    final settings = {for (final row in rows) row['key']: row['value']};
+    final prefs = settings.containsKey(practicePreferencesKey)
+        ? decodePracticePreferences(settings[practicePreferencesKey])
+        : (strategy: PracticeStrategy.smart, manualRating: false);
+    final mode = settings.containsKey('practice_mode_v1')
+        ? PracticeMode.values.byName(settings['practice_mode_v1'] as String)
+        : PracticeMode.immediate;
+    return (
+      mode: mode,
+      strategy: prefs.strategy,
+      manualRating: prefs.manualRating
+    );
+  }
+
+  @override
+  Future<void> setGlobalPreferences(GlobalPracticePreferences value) async {
+    await (await _database).transaction((txn) async {
+      await txn.insert(
+          'app_settings', {'key': 'practice_mode_v1', 'value': value.mode.name},
+          conflictAlgorithm: ConflictAlgorithm.replace);
+      await txn.insert(
+          'app_settings',
+          {
+            'key': practicePreferencesKey,
+            'value': jsonEncode({
+              'strategy': value.strategy.name,
+              'manual_rating': value.manualRating
+            })
+          },
+          conflictAlgorithm: ConflictAlgorithm.replace);
+    });
+  }
 
   @override
   Future<PracticePreferences> preferences() async {
@@ -178,14 +218,26 @@ Future<void> writePracticeConfirmation(Transaction txn, AnswerAttempt attempt,
     required int grade,
     required PracticeStrategy strategy,
     required PracticeVerdict original,
-    required String feedback}) async {
+    required String feedback,
+    bool attemptExists = false}) async {
   final questionId = attempt.questionId;
   final state = await txn
       .query('review_states', where: 'question_id=?', whereArgs: [questionId]);
   final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
   final next =
       calculatePracticeReviewState(state.singleOrNull ?? {}, grade, now);
-  await txn.insert('answer_attempts', attempt.toMap());
+  if (attemptExists) {
+    final prior = (await txn.query('answer_attempts',
+            where: 'attempt_id=?', whereArgs: [attempt.attemptId]))
+        .singleOrNull;
+    final expected = attempt.toMap();
+    if (prior == null ||
+        expected.entries.any((entry) => prior[entry.key] != entry.value)) {
+      throw StateError('作答已变化，请重新进入练习');
+    }
+  } else {
+    await txn.insert('answer_attempts', attempt.toMap());
+  }
   if (state.isEmpty) {
     // Legacy wrong-book entries may have only an incorrect attempt.
     await txn.insert('review_states', {'question_id': questionId, ...next});

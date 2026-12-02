@@ -14,6 +14,25 @@ closure) are COMPLETE. B0 itself added no migration or dependency changes. At
 that closure point the runtime schema was v23 because the additive
 AnswerAttempt migration followed the original B0-P0 v22 freeze.
 
+### Global practice rounds, schema v40
+
+B0 v2 includes the global mode (`practice_mode_v1`), existing judging and
+manual-rating settings, and each round's original mode, launch origin,
+attribution, ordered presentations, cursor and phase. The v39→v40 migration
+preserves old bank/filter concentrated rounds and pending immediate answers
+as separate resumable rounds, including original item identities. The
+migration does not replay learning facts. There is no concentrated-mode
+limit on positions.
+
+Validation checks the source identity, question ordering, cursor, mode and
+phase-specific item state. An immediate round can contain confirmed
+presentations alongside unanswered ones. Each confirmed answer must match
+its original Attempt and grading receipt, including attribution. Repeated
+question IDs in an immediate round have distinct presentation IDs. A skipped
+position creates no Attempt. An explicitly submitted photo can precede its
+grading receipt. Concentrated rounds retain the frozen answers, pending
+judgements and atomic settlement contract.
+
 ### Local question snapshot import, schema v39
 
 The profile database adds `snapshot_receipts` for the original local
@@ -125,7 +144,7 @@ be delivered together if exchange persistence is implemented.
 
 ### Current-state amendment: AnswerAttempt schema v26
 
-This amendment raised the runtime to v26; the current runtime is v39 as stated
+This amendment raised the runtime to v26; the current runtime is v40 as stated
 below. Staged v25 databases rebuild `answer_attempts` inside
 DatabaseHelper's upgrade transaction, preserving all rows and both indexes;
 only the modality CHECK gains `image`. Image payload v1 uses `source_file_id`
@@ -139,7 +158,7 @@ prior schema boundary.
 ### Current-state amendment: Answer Completion schema v28
 
 ANSWER-COMP-D1 implemented the frozen Answer Completion relation as the
-additive v28 schema; **the current runtime is v39**. `imported_question_sets` /
+additive v28 schema; **the current runtime is v40**. `imported_question_sets` /
 `imported_question_set_items` — with their constraints, bank lookup index and
 required relationship triggers — are durable INCLUDE state, protected by the
 existing strict schema validator and by B0 portable-data relationship
@@ -338,7 +357,7 @@ closure are both implemented; the successor document records the evidence.
 ### Historical amendment: AI Config schema v24
 
 At that amendment's closure, runtime and current-runtime backup fixtures used
-schema **v24**; the current runtime is v39 as stated above.
+schema **v24**; the current runtime is v40 as stated above.
 The four additive AI configuration tables (`ai_providers`, `ai_models`,
 `ai_model_capability_claims`, `ai_capability_bindings`) are authoritative
 INCLUDE state. None has a credential column. Legacy `ai_engines.api_key` and
@@ -394,7 +413,7 @@ schemaVersion  = SQLite PRAGMA user_version
 - `schemaVersion` versions the SQLite schema carried inside the snapshot.
 - The manifest carries both; compatibility checks for each are separate
   (§8).
-- Current SQLite schema is **v38**. Version 27 added the derived ContentAsset
+- Current SQLite schema is **v40**. Version 27 added the derived ContentAsset
   reclamation-observation ledger, which the package excludes and scrubs like
   other derived state, and v28 is the additive durable `ImportedQuestionSet` /
   ordered-membership schema. v29 adds durable TrainingContent configuration;
@@ -477,7 +496,7 @@ payloads, or user file bytes. Those bytes remain only inside
 ## 3. Portable snapshot — INCLUDE
 
 The sanitized SQLite snapshot must preserve all authoritative durable user
-state. The v38 runtime retains the following authoritative rows.
+state. The v40 runtime retains the following authoritative rows.
 
 | Durable state | Current schema rows |
 |---|---|
@@ -1193,7 +1212,7 @@ B0 v0 explicitly excludes:
 - credential backup;
 - ParsedArtifact backup;
 - RAG cache backup;
-- future database schema migrations beyond the current runtime (v39);
+- future database schema migrations beyond the current runtime (v40);
 - DATA-MGMT destructive features;
 - UI redesign.
 
@@ -1252,7 +1271,7 @@ B0 .shiroha Backup / Restore — CLOSED / FROZEN
 The B0-V0 acceptance suite must cover:
 
 1. empty/fresh app export + restore;
-2. realistic populated current-schema v39 round trip;
+2. realistic populated current-schema v40 round trip;
 3. Questions + typed sidecars + `answer_attempts` preserved;
 4. FSRS/review history preserved;
 5. Library files + bytes/digests preserved;

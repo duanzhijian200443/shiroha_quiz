@@ -24,6 +24,10 @@ List<String> batchPracticeChoiceKeys(Map<String, dynamic> data) =>
 String batchPracticeAnswerText(String payload, PracticeQuestionContent? view) {
   final data = jsonDecode(payload) as Map<String, dynamic>;
   if (data['text'] case final String text) return text;
+  if (data['kind'] == 'image') {
+    final transcription = data['transcription'] as String? ?? '';
+    return transcription.isEmpty ? '图片作答（无文字转录）' : '图片作答：$transcription';
+  }
   final labels = {
     for (final option in view?.displayOptions ?? const <PracticeOptionView>[])
       option.optionId ?? option.label: option.label

@@ -2,7 +2,7 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
-import 'package:shiroha_quiz/core/database/snapshot_receipt_v39_schema.dart';
+import 'package:shiroha_quiz/core/database/formal_practice_v40_schema.dart';
 import 'package:shiroha_quiz/application/modules/module_composition.dart';
 import 'package:shiroha_quiz/application/modules/generated_question_module.dart';
 import 'package:shiroha_quiz/core/database/database_helper.dart';
@@ -107,7 +107,7 @@ void main() {
     final path = p.join(h.temp.path, 'roundtrip.shiroha');
     await runtime().exportTo(path);
     final manifest = await BackupArchiveIo.readManifestOnly(path);
-    expect(manifest.schemaVersion, snapshotReceiptSchemaVersion);
+    expect(manifest.schemaVersion, formalPracticeSchemaVersion);
     expect(manifest.packageVersion, 2);
     await h.db.delete('questions');
     final restoring = runtime();
@@ -192,7 +192,7 @@ void main() {
         current.proposalId);
     await restoring.commitPreparedRestore();
     h.db = await h.helper.database;
-    expect(await h.db.getVersion(), snapshotReceiptSchemaVersion);
+    expect(await h.db.getVersion(), formalPracticeSchemaVersion);
     expect(await h.count('generated_question_proposals'), 0);
     await validateGeneratedProposalSchema(h.db);
   });

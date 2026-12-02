@@ -4,6 +4,8 @@ import '../../application/agent/agent_config_service.dart';
 import '../../application/ai_config/ai_config_service.dart';
 import '../../application/appearance/appearance_settings_service.dart';
 import '../../application/backup/backup_restore_coordinator.dart';
+import '../../application/practice/immediate_practice.dart';
+import 'practice_settings_page.dart';
 import '../../data/repositories/question_repository.dart';
 import '../../main.dart';
 import 'backup/backup_restore_screen.dart';
@@ -28,6 +30,7 @@ class ProfileScreen extends StatefulWidget {
     this.onRestoreCompleted,
     this.onOpenFileLibrary,
     required this.appearanceSettings,
+    this.practiceSettings,
   });
 
   final AiConfigPresentationService aiConfigService;
@@ -38,6 +41,7 @@ class ProfileScreen extends StatefulWidget {
   final VoidCallback? onRestoreCompleted;
   final VoidCallback? onOpenFileLibrary;
   final AppearanceSettingsService appearanceSettings;
+  final ImmediatePracticeCommand? practiceSettings;
 
   @override
   State<ProfileScreen> createState() => _ProfileScreenState();
@@ -434,6 +438,16 @@ class _ProfileScreenState extends State<ProfileScreen> {
                   builder: (context, currentTheme, _) {
                     return _SettingsCard(
                       children: [
+                        if (widget.practiceSettings != null)
+                          _SettingsRow(
+                            key:
+                                const ValueKey('profile-practice-settings-row'),
+                            icon: Icons.tune_rounded,
+                            title: '练习设置',
+                            subtitle: '练习模式、判定策略与手动评级',
+                            onTap: () => _push(PracticeSettingsPage(
+                                command: widget.practiceSettings!)),
+                          ),
                         if (LocalAuthorizationScope.maybeOf(context) != null)
                           _SettingsRow(
                             key: const ValueKey<String>(

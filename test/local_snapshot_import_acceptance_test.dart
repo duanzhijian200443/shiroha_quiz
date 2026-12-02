@@ -342,7 +342,7 @@ void main() {
       await backup.openStagedAndValidate(old);
       final migrated = await databaseFactory.openDatabase(old);
       try {
-        expect(await migrated.getVersion(), 39);
+        expect(await migrated.getVersion(), DatabaseHelper.databaseVersion);
         expect(await migrated.query('snapshot_receipts'), isEmpty);
       } finally {
         await migrated.close();

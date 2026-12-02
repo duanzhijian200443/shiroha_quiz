@@ -17,7 +17,9 @@
 library;
 
 import '../../core/review_engine_service.dart';
+import '../../data/models/persisted_question.dart';
 import '../../data/repositories/review_repository.dart';
+import '../../application/practice/batch_practice.dart';
 
 /// Result of one 特训 session launch attempt.
 sealed class StudyPlanPracticeLaunchResult {
@@ -28,9 +30,11 @@ sealed class StudyPlanPracticeLaunchResult {
 /// PracticePage may open in normal review mode.
 final class StudyPlanPracticeLaunchSuccess
     extends StudyPlanPracticeLaunchResult {
-  const StudyPlanPracticeLaunchSuccess(this.questionCount);
+  const StudyPlanPracticeLaunchSuccess(this.questionCount,
+      {this.preparedCandidates});
 
   final int questionCount;
+  final List<BatchPracticeCandidate>? preparedCandidates;
 }
 
 /// Bounded preparation failure: missing/corrupt selected IDs, engine
@@ -68,7 +72,14 @@ class StudyPlanPracticeSessionLauncher {
     return switch (materialization) {
       StudyPlanSessionMaterializationSuccess(:final questions) => () {
           _reviewEngine.initPreparedStudySession(questions);
-          return StudyPlanPracticeLaunchSuccess(questions.length);
+          return StudyPlanPracticeLaunchSuccess(questions.length,
+              preparedCandidates: List.unmodifiable([
+                for (final question in questions)
+                  (
+                    storageId: question.storageId,
+                    practiceFingerprint: question.practiceFingerprint
+                  )
+              ]));
         }(),
       StudyPlanSessionMaterializationUnavailable() =>
         const StudyPlanPracticeLaunchFailed(),

@@ -60,7 +60,9 @@ final class AnswerAttemptRepository
   Future<void> clearAllData() async {
     final db = await _db;
     await db.transaction((txn) async {
-      await txn.delete('batch_practice_sessions', where: "phase = 'completed'");
+      await txn.delete('batch_practice_sessions',
+          where:
+              "phase = 'completed' OR id IN (SELECT session_id FROM batch_practice_items WHERE settled=1 OR modality='image')");
       await txn.delete('answer_attempts');
     });
   }

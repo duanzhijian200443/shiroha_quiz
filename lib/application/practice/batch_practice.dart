@@ -5,6 +5,7 @@ import '../backup/backup_restore_gate.dart';
 import 'batch_practice_judgement.dart';
 import 'immediate_practice.dart';
 import 'practice_question_view.dart';
+import 'practice_origin.dart';
 
 typedef BatchPracticeCandidate = ({
   String storageId,
@@ -58,12 +59,14 @@ final class BatchPracticeItem {
     required this.manualGrade,
     required this.aiState,
     this.ticket,
+    this.revealed = false,
+    this.settled = false,
   });
   final String id, questionId, fingerprint;
   final PracticeQuestionContent? view;
   final AnswerAttemptModality modality;
   final String? payload;
-  final bool invalid;
+  final bool invalid, revealed, settled;
   final PracticeVerdict original;
   final String feedback;
   final bool? finalCorrect;
@@ -116,7 +119,11 @@ final class BatchPracticeSession {
       required this.currentIndex,
       required this.strategy,
       required this.manualRating,
-      required this.items});
+      required this.items,
+      this.origin,
+      this.mode = PracticeMode.batch});
+  final PracticeOrigin? origin;
+  final PracticeMode mode;
   final String id, bank;
   final int filterType, revision, currentIndex;
   final BatchPracticePhase phase;
@@ -136,6 +143,7 @@ final class BatchPracticeSession {
 
   bool needsReview(BatchPracticeItem item) =>
       !item.invalid &&
+      !item.settled &&
       item.payload != null &&
       (item.finalCorrect == null || (manualRating && item.manualGrade == null));
 
@@ -176,6 +184,30 @@ abstract interface class BatchPracticeStore {
   Future<BatchPracticeSession> confirm(BatchPracticeSession session);
 }
 
+abstract interface class FormalPracticeStore {
+  Future<bool> hasUnfinished(PracticeOrigin origin);
+  Future<BatchPracticeSession?> findUnfinished(
+      PracticeOrigin origin, PracticeMode preferred,
+      {String? id});
+  Future<BatchPracticeSession?> loadById(String id);
+  Future<BatchPracticeSession> startFormal(
+      PracticeOrigin origin,
+      String bank,
+      List<BatchPracticeCandidate> questions,
+      PracticePreferences preferences,
+      PracticeMode mode,
+      {String? replacing});
+  Future<BatchPracticeSession> revealItem(
+      BatchPracticeSession session, String itemId, PracticeJudgement judgement,
+      {int? durationMs});
+  Future<BatchPracticeSession> confirmItem(
+      BatchPracticeSession session, String itemId, bool correct, int grade);
+  Future<BatchPracticeSession> skipItem(
+      BatchPracticeSession session, String itemId);
+  Future<BatchPracticeSession> savePhoto(
+      BatchPracticeSession session, String itemId, AnswerAttempt attempt);
+}
+
 /// Opens or resumes one fixed list for a bank and filter. Network requests run
 /// outside DB transactions; each response belongs to a durable claim.
 class BatchPracticeCommand {
@@ -184,9 +216,137 @@ class BatchPracticeCommand {
       required this.selectQuestions,
       required this.ticketFactory,
       required this.preferences,
-      required this.judgeBatch})
+      required this.judgeBatch,
+      this.globalPreferences,
+      this.judgeText})
       : _store = store;
   final BatchPracticeStore _store;
+  final Future<GlobalPracticePreferences> Function()? globalPreferences;
+  final Future<PracticeJudgement> Function(
+      String question, String standard, String answer)? judgeText;
+  FormalPracticeStore get _formal => _store as FormalPracticeStore;
+
+  Future<bool> hasUnfinished(PracticeOrigin origin) =>
+      _formal.hasUnfinished(origin);
+
+  Future<GlobalPracticePreferences> _settings() async {
+    final read = globalPreferences;
+    if (read != null) return read();
+    final saved = await preferences();
+    return (
+      mode: PracticeMode.immediate,
+      strategy: saved.strategy,
+      manualRating: saved.manualRating
+    );
+  }
+
+  Future<BatchPracticeSession?> unfinished(PracticeOrigin origin,
+      {String? id}) async {
+    final preferred = await _settings();
+    return _mutate(
+        () => _formal.findUnfinished(origin, preferred.mode, id: id));
+  }
+
+  Future<BatchPracticeSession> openFormal(PracticeOrigin origin,
+      {required String bank,
+      Future<List<BatchPracticeCandidate>> Function()? select}) async {
+    final preferred = await _settings();
+    final saved =
+        await _mutate(() => _formal.findUnfinished(origin, preferred.mode));
+    if (saved != null) return saved;
+    if (!origin.isBank && select == null) throw StateError('需要原入口提供练习题单');
+    final questions = select != null
+        ? await select()
+        : await selectQuestions(
+            bank, origin.filterType == -1 ? null : origin.filterType);
+    if (questions.isEmpty) throw const BatchPracticeEmpty();
+    return _mutate(() => _formal.startFormal(
+        origin,
+        bank,
+        questions,
+        (strategy: preferred.strategy, manualRating: preferred.manualRating),
+        preferred.mode));
+  }
+
+  Future<BatchPracticeSession> revealItem(
+      BatchPracticeSession session, String itemId,
+      {bool requestAi = false, int? durationMs}) async {
+    final item = session.items.firstWhere((i) => i.id == itemId);
+    final view = item.view;
+    if (session.mode != PracticeMode.immediate ||
+        session.phase != BatchPracticePhase.answering ||
+        item.settled ||
+        item.invalid ||
+        view == null ||
+        item.payload == null) {
+      throw BatchPracticeConflict();
+    }
+    if (item.revealed &&
+        !(requestAi &&
+            item.modality == AnswerAttemptModality.text &&
+            view.kind == PracticeQuestionKind.shortAnswer &&
+            session.strategy == PracticeStrategy.smart &&
+            (item.original == PracticeVerdict.none ||
+                item.original == PracticeVerdict.failed) &&
+            item.finalCorrect == null)) {
+      throw BatchPracticeConflict();
+    }
+    final payload = jsonDecode(item.payload!) as Map<String, dynamic>;
+    var verdict = PracticeVerdict.none;
+    String feedback = '';
+    if (session.strategy != PracticeStrategy.self) {
+      if (item.modality == AnswerAttemptModality.choice) {
+        final selected = (payload['option_ids'] ?? payload['labels']) as List;
+        verdict = judgePracticeChoice(
+            selected.cast<String>().toSet(), view.choiceKey);
+      } else if (view.kind == PracticeQuestionKind.fillBlank) {
+        verdict =
+            judgePracticeFill(payload['text'] as String, view.comparableAnswer);
+      } else if (requestAi &&
+          session.strategy == PracticeStrategy.smart &&
+          view.kind == PracticeQuestionKind.shortAnswer &&
+          view.canJudgeShortAnswerAsText &&
+          judgeText != null) {
+        final latest = await loadExisting(session);
+        if (latest == null || latest.revision != session.revision) {
+          throw BatchPracticeConflict();
+        }
+        try {
+          final result = await judgeText!(
+              view.stemText, view.answerText, payload['text'] as String);
+          verdict = result.verdict;
+          feedback = result.feedback;
+        } catch (_) {
+          verdict = PracticeVerdict.failed;
+        }
+      }
+    }
+    return _mutate(() => _formal.revealItem(
+        session, itemId, (verdict: verdict, feedback: feedback),
+        durationMs: durationMs));
+  }
+
+  Future<BatchPracticeSession> confirmItem(
+      BatchPracticeSession session, String itemId,
+      {int? manualGrade}) {
+    final item = session.items.firstWhere((i) => i.id == itemId);
+    final correct = item.finalCorrect;
+    if (!item.revealed || correct == null || item.payload == null) {
+      throw BatchPracticeConflict();
+    }
+    final grade = session.manualRating
+        ? (manualGrade ?? item.manualGrade)
+        : (correct ? 3 : 1);
+    if (grade == null || grade < 1 || grade > 4) throw StateError('请选择本题评级');
+    return _mutate(() => _formal.confirmItem(session, itemId, correct, grade));
+  }
+
+  Future<BatchPracticeSession> skipItem(
+          BatchPracticeSession session, String itemId) =>
+      _mutate(() => _formal.skipItem(session, itemId));
+  Future<BatchPracticeSession> savePhoto(
+          BatchPracticeSession session, String itemId, AnswerAttempt attempt) =>
+      _mutate(() => _formal.savePhoto(session, itemId, attempt));
   final String Function() ticketFactory;
   final Future<List<BatchPracticeCandidate>> Function(String bank, int? filter)
       selectQuestions;
@@ -219,12 +379,32 @@ class BatchPracticeCommand {
 
   /// Reconcile an existing screen without starting a round after a purge.
   Future<BatchPracticeSession?> loadExisting(BatchPracticeSession session) =>
-      _mutate(() => _store.load(session.bank, session.filterType));
+      _mutate(() => session.origin == null
+          ? _store.load(session.bank, session.filterType)
+          : _formal.loadById(session.id));
 
   Future<BatchPracticeSession> restart(BatchPracticeSession session) =>
-      _mutate(() {
+      _mutate(() async {
         if (session.phase != BatchPracticePhase.completed) {
           throw StateError('请先确认本次练习');
+        }
+        final origin = session.origin;
+        if (origin != null) {
+          if (!origin.isBank) throw StateError('请从原入口选择下一轮题目');
+          final preferred = await _settings();
+          final questions = await selectQuestions(
+              session.bank, origin.filterType == -1 ? null : origin.filterType);
+          if (questions.isEmpty) throw const BatchPracticeEmpty();
+          return _formal.startFormal(
+              origin,
+              session.bank,
+              questions,
+              (
+                strategy: preferred.strategy,
+                manualRating: preferred.manualRating
+              ),
+              preferred.mode,
+              replacing: session.id);
         }
         return _start(
             session.bank, session.filterType == -1 ? null : session.filterType,
@@ -261,8 +441,7 @@ class BatchPracticeCommand {
       {required bool retry,
       bool Function()? canContinue,
       void Function(BatchPracticeSession)? onProgress}) async {
-    final saved =
-        await _mutate(() => _store.load(session.bank, session.filterType));
+    final saved = await loadExisting(session);
     if (saved == null ||
         saved.id != session.id ||
         saved.revision != session.revision ||

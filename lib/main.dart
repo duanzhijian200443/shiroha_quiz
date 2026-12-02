@@ -730,12 +730,18 @@ void runShirohaQuiz({
           batch: BatchPracticeCommand(
             store: BatchPracticeRepository(Future.value(authorizationDatabase)),
             ticketFactory: uuid.v4,
-            selectQuestions: (bank, filter) => practiceReview
-                .getPersistedStudySessionQuestions(
-                    bank, DateTime.now().millisecondsSinceEpoch ~/ 1000,
-                    type: filter)
-                .then(batchPracticeCandidates),
+            selectQuestions: (bank, filter) async {
+              final quota = await SettingsRepository.instance
+                  .getDailyQuota(bank, defaultQuota: 40);
+              final questions =
+                  await practiceReview.getPersistedStudySessionQuestions(
+                      bank, DateTime.now().millisecondsSinceEpoch ~/ 1000,
+                      type: filter, limit: quota > 0 ? quota : 40);
+              return batchPracticeCandidates(questions);
+            },
             preferences: immediatePractice.preferences,
+            globalPreferences: immediatePractice.globalPreferences,
+            judgeText: aiService.judgePracticeText,
             judgeBatch: aiService.judgePracticeBatch,
           ),
           questionMutation:

@@ -1,11 +1,17 @@
 import '../../domain/attempt/answer_attempt.dart';
 import '../backup/backup_restore_gate.dart';
+import 'practice_origin.dart';
 
 enum PracticeStrategy { smart, mixed, self }
 
 enum PracticeVerdict { none, correct, incorrect, partial, failed }
 
 typedef PracticePreferences = ({PracticeStrategy strategy, bool manualRating});
+typedef GlobalPracticePreferences = ({
+  PracticeMode mode,
+  PracticeStrategy strategy,
+  bool manualRating,
+});
 typedef PracticeJudgement = ({PracticeVerdict verdict, String feedback});
 
 /// The mutable part of one saved question presentation. A null payload is
@@ -65,10 +71,31 @@ abstract interface class PracticeConfirmationStore {
   Future<bool> settle(String id, int revision, int grade, bool correct);
 }
 
+abstract interface class GlobalPracticeSettingsStore {
+  Future<GlobalPracticePreferences> globalPreferences();
+  Future<void> setGlobalPreferences(GlobalPracticePreferences value);
+}
+
 final class ImmediatePracticeCommand {
   const ImmediatePracticeCommand(this._store);
   final PracticeConfirmationStore _store;
 
+  Future<GlobalPracticePreferences> globalPreferences() async {
+    final store = _store;
+    if (store is GlobalPracticeSettingsStore) {
+      return (store as GlobalPracticeSettingsStore).globalPreferences();
+    }
+    final prefs = await store.preferences();
+    return (
+      mode: PracticeMode.immediate,
+      strategy: prefs.strategy,
+      manualRating: prefs.manualRating
+    );
+  }
+
+  Future<void> setGlobalPreferences(GlobalPracticePreferences value) =>
+      BackupRestoreMutationGate.instance.runMutation(() =>
+          (_store as GlobalPracticeSettingsStore).setGlobalPreferences(value));
   Future<PracticePreferences> preferences() => _store.preferences();
   Future<void> setPreferences(PracticePreferences value) =>
       BackupRestoreMutationGate.instance

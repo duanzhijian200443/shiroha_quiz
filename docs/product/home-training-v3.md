@@ -1115,13 +1115,10 @@ Widget / Navigation 测试不再要求学习日历、七日柱状图/热力图�
 
 后续 Agent 可以决定局部实现细节，但不得重新决定本 V3 已冻结的产品语义、authority、事务边界、生命周期、迁移规则、eligibility、状态矩阵或交付边界。
 
-### Bank detail immediate confirmation (P1)
+### 首页与题库的正式练习
 
-For bank-scoped all-type and filtered text/choice practice, the Practice P1
-amendment governs the pending presentation, atomic final confirmation and
-optional manual rating. On re-entry only one pending item for the selected
-bank/filter resumes. The rest of the dynamic queue is selected afresh.
-Again still appends a new presentation at the tail after durable success.
-NEW, Today counts and wrong-book queries continue to read shared ReviewState,
-ReviewLog and final AnswerAttempt facts. StudyPlan and Today prepared queues
-keep their existing selection, attribution and grading contract.
+首页新题、分类复习、计划特训和题库练习共用「我的」中的答题模式与评级设置。
+启动方负责选题及顺序。两种模式都使用启动时选出的完整列表，包括跨题库训练内容；
+集中答题以该入口的每日题量为准。分类复习与首页新题分别续做，计划按原计划身份
+恢复。首页保留原 StudyActivity 场景，计划作答保留 focused 归属。
+答题卡、逐题确认、统一提交与续做规则见[练习契约](practice-ui-refresh-freeze.md)。

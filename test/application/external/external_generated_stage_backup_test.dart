@@ -1,7 +1,7 @@
 import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
-import 'package:shiroha_quiz/core/database/snapshot_receipt_v39_schema.dart';
+import 'package:shiroha_quiz/core/database/formal_practice_v40_schema.dart';
 import 'package:shiroha_quiz/core/database/database_helper.dart';
 import 'package:shiroha_quiz/application/capabilities/capability.dart';
 import 'package:shiroha_quiz/application/external/external_authorization.dart';
@@ -78,7 +78,7 @@ void main() {
     await runtime().exportTo(destination);
     final manifest = await BackupArchiveIo.readManifestOnly(destination);
     expect(manifest.packageVersion, 2);
-    expect(manifest.schemaVersion, snapshotReceiptSchemaVersion);
+    expect(manifest.schemaVersion, formalPracticeSchemaVersion);
     expect(await s.h.db.query('external_grants'), grant);
     final restoring = runtime();
     await restoring.prepareRestore(destination);

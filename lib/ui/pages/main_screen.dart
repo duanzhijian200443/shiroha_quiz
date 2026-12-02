@@ -223,6 +223,7 @@ class _MainScreenState extends State<MainScreen> {
         isActive: _currentIndex == 2,
         appearanceSettings: widget.appearanceSettings,
         aiConfigService: dependencies.aiConfigService,
+        practiceSettings: widget.practiceCommands?.immediate,
         agentSettingsService: widget.agentSettingsService,
         backupRestore: widget.backupRestore,
         onRestoreCompleted: widget.onRestoreCompleted,

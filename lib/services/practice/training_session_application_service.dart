@@ -3,6 +3,7 @@ import 'dart:math';
 import '../../application/training/training_contracts.dart';
 import '../../application/training/training_session_contracts.dart';
 import '../../core/review_engine_service.dart';
+import '../../data/models/persisted_question.dart';
 import '../../data/repositories/training_question_selection.dart';
 import '../../domain/training/category_key.dart';
 
@@ -53,7 +54,14 @@ final class DefaultTrainingSessionApplicationService
   TrainingSessionLaunchResult _commit(TrainingQuestionSelectionResult result) =>
       switch (result) {
         TrainingQuestionSelectionSuccess(:final questions) => () {
-            final ready = TrainingSessionReady(questions.length);
+            final ready = TrainingSessionReady(questions.length,
+                preparedCandidates: List.unmodifiable([
+                  for (final question in questions)
+                    (
+                      storageId: question.storageId,
+                      practiceFingerprint: question.practiceFingerprint
+                    )
+                ]));
             _engine.initPreparedStudySession(questions);
             return ready;
           }(),

@@ -139,6 +139,10 @@ class StudyPlanSelectionService {
   final StudyPlanPoolOrder _poolOrder;
   final DateTime Function() _clock;
 
+  /// Identity-only read for resuming a saved round before new candidate admission.
+  Future<ActiveStudyPlan?> loadActivePlanForPractice() =>
+      _persistencePort.loadActivePlan();
+
   /// Runs the full fresh selection pipeline from live state and returns the
   /// typed focused state. Every call re-queries the live ActiveStudyPlan,
   /// planning admission, and candidate pools; callers MUST invoke this again
