@@ -55,6 +55,9 @@ When File Detail has observed no current artifact and the user selects "解析�
 For a healthy or corrupt current generation, "重新解析" uses the same deterministic
 route selection with `reparseArtifact` and the observed `expectedRevision`.
 Generation failure preserves the current metadata and any readable body.
+If the file is reopened while generation runs, successful publication refreshes
+the reopened detail from F1. The new selection receives no earlier OCR prompt
+or consent.
 
 ---
 
@@ -67,7 +70,10 @@ For a PDF file:
 2. Presentation displays:
    > "未检测到可提取文本，可能是扫描版 PDF。"
    (Must not assert "这一定是扫描版 PDF".)
-3. Presentation displays an explicit Confirmation Dialog before any OCR call:
+3. Presentation displays an explicit Confirmation Dialog before any OCR call.
+   Opening it and acting on confirmation both require the same File Detail
+   selection and revision on the current route. When the body page covers the
+   detail, the recommendation remains available after returning to the detail.
    - **Title**: 未检测到可提取文本
    - **Body**:
      > 这个 PDF 可能是扫描版。

@@ -335,6 +335,8 @@ class FileLibraryController extends ChangeNotifier {
     notifyListeners();
   }
 
+  int get currentSelection => _detailRequest;
+
   bool isCurrentSelection(int request) =>
       !_disposed && request == _detailRequest;
 
@@ -423,6 +425,12 @@ class FileLibraryController extends ChangeNotifier {
               ? await facade.ensureLibraryFileOcrPdf(fileId)
               : await facade.ensureLibraryFileParsed(fileId);
       if (!isCurrentSelection(request)) {
+        if (!_disposed &&
+            result.status == LibraryFileArtifactStatus.available &&
+            selectedDetail?.file.fileId == fileId) {
+          // A reopened detail observes the committed generation through F1.
+          await loadArtifactStatus(fileId);
+        }
         return const LibraryFileArtifactState(
             status: LibraryFileArtifactStatus.unavailable);
       }

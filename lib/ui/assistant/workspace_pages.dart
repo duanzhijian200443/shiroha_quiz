@@ -579,18 +579,33 @@ class _FileArtifactCard extends StatelessWidget {
     };
   }
 
-  Future<void> _handleParse(BuildContext context, int? revision) async {
-    if (controller.isArtifactBusy) return;
+  Future<void> _handleParse(
+      BuildContext context, int? revision, int selection) async {
+    if (controller.isArtifactBusy ||
+        !controller.isCurrentSelection(selection)) {
+      return;
+    }
     final state =
         await controller.parseFile(fileId, expectedRevision: revision);
     if (!context.mounted) return;
 
     if (state.status == LibraryFileArtifactStatus.ocrRecommended) {
-      await _confirmOcr(context, revision);
+      await _confirmOcr(context, revision, selection);
     }
   }
 
-  Future<void> _confirmOcr(BuildContext context, int? revision) async {
+  Future<void> _confirmOcr(
+      BuildContext context, int? revision, int selection) async {
+    final route = ModalRoute.of(context);
+    bool canConfirm() =>
+        route?.isCurrent == true &&
+        controller.isCurrentSelection(selection) &&
+        controller.selectedDetail?.file.fileId == fileId &&
+        controller.artifactState?.revision == revision &&
+        controller.artifactActionFailure?.status ==
+            LibraryFileArtifactStatus.ocrRecommended;
+
+    if (!canConfirm()) return;
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
@@ -617,7 +632,7 @@ class _FileArtifactCard extends StatelessWidget {
       ),
     );
 
-    if (confirmed == true && context.mounted) {
+    if (confirmed == true && context.mounted && canConfirm()) {
       await controller.parseFile(fileId,
           expectedRevision: revision, useOcr: true);
     }
@@ -629,6 +644,7 @@ class _FileArtifactCard extends StatelessWidget {
     final failure = controller.artifactActionFailure;
     final isBusy = controller.isArtifactBusy;
     final revision = state?.revision;
+    final selection = controller.currentSelection;
     final needsRefresh =
         failure?.status == LibraryFileArtifactStatus.revisionConflict ||
             (state != null &&
@@ -706,7 +722,9 @@ class _FileArtifactCard extends StatelessWidget {
               const Text('未检测到可提取文本，可能是扫描版 PDF。'),
               FilledButton.icon(
                 key: const ValueKey<String>('file-detail-ocr-button'),
-                onPressed: isBusy ? null : () => _confirmOcr(context, revision),
+                onPressed: isBusy
+                    ? null
+                    : () => _confirmOcr(context, revision, selection),
                 icon: const Icon(Icons.psychology_outlined, size: 18),
                 label: const Text('使用 OCR 识别'),
               ),
@@ -720,8 +738,9 @@ class _FileArtifactCard extends StatelessWidget {
             else if (state != null)
               FilledButton.tonalIcon(
                 key: const ValueKey<String>('file-detail-parse-button'),
-                onPressed:
-                    isBusy ? null : () => _handleParse(context, revision),
+                onPressed: isBusy
+                    ? null
+                    : () => _handleParse(context, revision, selection),
                 icon: const Icon(Icons.document_scanner_outlined, size: 18),
                 label: Text(revision != null ? '重新解析' : '解析内容'),
               ),

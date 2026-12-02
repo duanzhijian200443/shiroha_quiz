@@ -406,6 +406,128 @@ void main() {
     expect(lifecycle.ocrCalls, 0);
   });
 
+  Future<Completer<void>> startPendingScan(WidgetTester tester,
+      {bool published = true, bool recommendsOcr = false}) async {
+    await tester.binding.setSurfaceSize(const Size(1100, 1000));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    if (published) lifecycle.seed('scan', 7);
+    if (recommendsOcr) {
+      lifecycle.deterministicError = const ParsedArtifactLifecycleException(
+          ParsedArtifactLifecycleFailure.sourceUnavailable);
+    }
+    final gate = lifecycle.ensureGate = Completer<void>();
+    files.values['scan'] = _pdfFile('scan');
+    await controller.load();
+    await tester.pumpWidget(buildApp('scan'));
+    await tester.tap(find.byKey(const ValueKey('u1-ux01-file-scan')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('file-detail-parse-button')));
+    await tester.pump();
+    expect(controller.isArtifactBusy, isTrue);
+    return gate;
+  }
+
+  for (final operation in ['first parse', 'reparse', 'old recommendation']) {
+    testWidgets(
+        'reopening the same file during $operation observes the current generation',
+        (tester) async {
+      final first = operation == 'first parse';
+      final recommends = operation == 'old recommendation';
+      final gate = await startPendingScan(tester,
+          published: !first, recommendsOcr: recommends);
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('u1-ux01-file-scan')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(first ? find.text('尚未解析文件内容') : find.textContaining('revision 7'),
+          findsOneWidget);
+
+      gate.complete();
+      await tester.pumpAndSettle();
+      expect(lifecycle.ocrCalls, 0);
+      expect(controller.artifactActionFailure, isNull);
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(find.text('使用 OCR 识别'), findsNothing);
+      expect(find.text('查看已解析正文'), findsOneWidget);
+      if (recommends) {
+        expect(find.textContaining('revision 7'), findsOneWidget);
+      } else {
+        final committed = first ? 1 : 8;
+        expect(find.textContaining('revision $committed'), findsOneWidget);
+        await tapLabel(tester, '重新解析');
+        expect(lifecycle.reparseRevisions, first ? [1] : [7, 8]);
+        expect(
+            find.textContaining('revision ${committed + 1}'), findsOneWidget);
+      }
+    });
+  }
+
+  testWidgets('popping the detail suppresses OCR during the exit animation',
+      (tester) async {
+    final gate = await startPendingScan(tester, recommendsOcr: true);
+    final detailContext =
+        tester.element(find.byKey(const ValueKey('file-detail-parse-button')));
+    final detailRoute = ModalRoute.of(detailContext)!;
+    await tester.tap(find.byType(BackButton));
+    await tester.pump();
+    expect(detailContext.mounted, isTrue);
+    expect(detailRoute.isCurrent, isFalse);
+    gate.complete();
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('u1-ux01-file-scan')), findsOneWidget);
+    expect(find.byType(AlertDialog), findsNothing);
+    expect(lifecycle.ocrCalls, 0);
+  });
+
+  testWidgets(
+      'covering detail with its body keeps the recommendation on detail',
+      (tester) async {
+    final gate = await startPendingScan(tester, recommendsOcr: true);
+    await tester.tap(find.byKey(const ValueKey('file-detail-read-body')));
+    await tester.pumpAndSettle();
+    expect(find.text('已解析正文'), findsOneWidget);
+    gate.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('已解析正文'), findsOneWidget);
+    expect(find.byType(AlertDialog), findsNothing);
+    expect(lifecycle.ocrCalls, 0);
+
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    expect(find.byType(AlertDialog), findsNothing);
+    await tapLabel(tester, '使用 OCR 识别');
+    await tapLabel(tester, '使用 OCR');
+    expect(lifecycle.ocrCalls, 1);
+    expect(lifecycle.reparseRevisions, [7, 7]);
+  });
+
+  for (final changed in ['route', 'selection']) {
+    testWidgets('accepted dialog cannot start OCR after its $changed changes',
+        (tester) async {
+      final gate = await startPendingScan(tester, recommendsOcr: true);
+      gate.complete();
+      await tester.pumpAndSettle();
+      final button = find.byKey(const ValueKey('ocr-dialog-confirm'));
+      if (changed == 'route') {
+        final navigator = Navigator.of(tester.element(button));
+        // Navigation and the dialog result can arrive in the same event turn.
+        tester.widget<FilledButton>(button).onPressed!();
+        unawaited(navigator.push(MaterialPageRoute<void>(
+            builder: (_) => const Scaffold(body: Text('覆盖详情的页面')))));
+        await tester.pumpAndSettle();
+        expect(find.text('覆盖详情的页面'), findsOneWidget);
+      } else {
+        await controller.select('scan');
+        await tester.tap(button);
+        await tester.pumpAndSettle();
+        expect(find.textContaining('revision 7'), findsOneWidget);
+      }
+      expect(lifecycle.ocrCalls, 0);
+      expect(lifecycle.reparseRevisions, [7]);
+    });
+  }
+
   for (final operation in [
     'first parse',
     'reparse',
