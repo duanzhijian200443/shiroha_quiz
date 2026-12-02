@@ -37,10 +37,41 @@ final class BatchPracticeRepository implements BatchPracticeStore {
   BatchPracticeConflict get _conflict => BatchPracticeConflict();
 
   @override
-  Future<BatchPracticeSession?> load(String bank, int filter) async {
+  Future<List<BatchPracticeSummary>> listUnfinished(String bank) async {
+    final rows = await (await _database).rawQuery('''
+      SELECT s.id, s.filter_type, s.phase, COUNT(*) AS total,
+             SUM(i.invalid) AS invalid,
+             COUNT(CASE WHEN i.invalid=0 AND i.payload IS NOT NULL THEN 1 END) AS answered,
+             COUNT(CASE WHEN s.phase='review' AND i.invalid=0 AND i.payload IS NOT NULL
+                        AND (i.final_correct IS NULL OR (s.manual_rating=1 AND i.manual_grade IS NULL))
+                        THEN 1 END) AS pending
+      FROM $_sessions s JOIN $_items i ON i.session_id=s.id
+      WHERE s.bank=? AND s.phase IN ('answering', 'review')
+      GROUP BY s.id, s.filter_type, s.phase ORDER BY s.filter_type
+    ''', [bank]);
+    return [
+      for (final row in rows)
+        (
+          id: row['id'] as String,
+          filterType: row['filter_type'] as int,
+          phase: BatchPracticePhase.values.byName(row['phase'] as String),
+          total: row['total'] as int,
+          answered: row['answered'] as int,
+          invalid: row['invalid'] as int,
+          pending: row['pending'] as int
+        )
+    ];
+  }
+
+  @override
+  Future<BatchPracticeSession?> load(String bank, int filter,
+      {String? unfinishedId}) async {
     return (await _database).transaction((txn) async {
       final rows = await txn.query(_sessions,
-          where: 'bank=? AND filter_type=?', whereArgs: [bank, filter]);
+          where: unfinishedId == null
+              ? 'bank=? AND filter_type=?'
+              : "bank=? AND filter_type=? AND id=? AND phase IN ('answering','review')",
+          whereArgs: [bank, filter, if (unfinishedId != null) unfinishedId]);
       return rows.isEmpty ? null : _read(txn, rows.single);
     });
   }

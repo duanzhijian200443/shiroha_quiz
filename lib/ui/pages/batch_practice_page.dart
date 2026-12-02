@@ -21,9 +21,11 @@ class BatchPracticePage extends StatefulWidget {
       {super.key,
       required this.bankName,
       this.filterType,
+      this.resumeSessionId,
       required this.command});
   final String bankName;
   final int? filterType;
+  final String? resumeSessionId;
   final BatchPracticeCommand command;
 
   @override
@@ -83,9 +85,22 @@ class _BatchPracticePageState extends State<BatchPracticePage>
       _error = null;
     });
     try {
-      final session =
-          await widget.command.open(widget.bankName, widget.filterType);
-      if (mounted) _showSession(session, reloadEditor: true);
+      final resumeId = widget.resumeSessionId;
+      final session = resumeId == null
+          ? await widget.command.open(widget.bankName, widget.filterType)
+          : await widget.command.resumeUnfinished(
+              widget.bankName, widget.filterType, _session?.id ?? resumeId);
+      if (!mounted) return;
+      if (session == null) {
+        // The bank screen refreshes its summaries when this route returns.
+        if (ModalRoute.of(context)?.isCurrent == true) {
+          Navigator.of(context).pop(false);
+        } else {
+          setState(() => _error = '该轮练习已结束、被替换或清除。');
+        }
+        return;
+      }
+      _showSession(session, reloadEditor: true);
     } on BatchPracticeEmpty {
       if (mounted) setState(() => _error = '当前没有可练习的题目');
     } catch (_) {

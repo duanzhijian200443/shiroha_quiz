@@ -776,6 +776,8 @@ loading、real zero、unavailable、unconfigured 必须区分。真实 0 弱化�
 
 题库详情 V2 保留动态真实 bankName 和单列「开始练习」「专项练习」「题库管理」分组，复用 Today 灰阶主题与既有纸张装饰资源。全类型/选择/填空/简答分别沿用 bank-scoped filterType null/0/2/3、ordinaryPractice 的 bank context、Practice commands 和原 route 配置；不转成 Category review、TrainingContent 或 StudyPlan 会话。浏览题库保持原查询/变更/typed answer 依赖；「补充答案」只在既有 AnswerCompletionDependenciesScope 存在时显示。删除入口收进更多菜单，保留原确认、Application mutation guard、保留历史与引用阻断、失败提示和成功返回。题库详情 V2 退休本页番茄钟开关、UI 状态与启用标志传递。按 2026-10-06 用户确认的正式产品决策：番茄钟暂时不对用户开放，底层实现封存保留，供未来重新启用。该开关此前是 production 唯一传入 isPomodoroActive: true 的调用方；退休后 production 已不存在任何用户可见的番茄钟启动入口。PracticePage.isPomodoroActive 公开构造参数、计时与 UI 分支、insertPomodoroSession 持久化路径及 pomodoro_sessions 历史数据全部保留，但当前不可达（启动恒为 false 默认值）。不新增替代入口、不重新设计、不删除数据或兼容代码；这是有意暂停而非功能删除，未来恢复需要单独任务与验收（含入口形态与实机验收）。全局计时兼容与 StudyActivity 语义不变。
 
+当本题库有未完成的集中答题时，详情页在「开始练习」上方按题型提供续做入口。进度计数和会话恢复遵循 [Practice 契约](practice-ui-refresh-freeze.md#fixed-list-bank-practice)。
+
 刷新触发包括 import/Practice/config/题库删除或分类移动/StudyPlan detail/Today reactivation/app resumed。每次 query 带 context generation，late result 不覆盖新 selection，dispose 后不 publish。Home refresh 禁止触发 Practice、模型、OCR、catalog self-heal 或 durable write。
 
 ## 7.6 页面改造策略

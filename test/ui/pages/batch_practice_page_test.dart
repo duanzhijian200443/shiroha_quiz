@@ -35,6 +35,14 @@ class _ObservedBatchCommand extends BatchPracticeCommand {
     required super.judgeBatch,
   });
 
+  Future<List<BatchPracticeSummary>>? nextSummary;
+  @override
+  Future<List<BatchPracticeSummary>> listUnfinished(String bank) {
+    final response = nextSummary;
+    nextSummary = null;
+    return response ?? super.listUnfinished(bank);
+  }
+
   int editCount = 0;
   Future<BatchPracticeSession>? nextEditResponse;
 
@@ -142,6 +150,25 @@ void main() {
             find.text('本次练习已结算').evaluate().isNotEmpty);
   }
 
+  Future<void> renderBank(WidgetTester tester,
+      {String bank = _bank, double scale = 1, bool dark = false}) async {
+    final ports = _OtherPracticePorts();
+    await tester.pumpWidget(MaterialApp(
+        theme: dark ? ThemeData.dark() : ThemeData.light(),
+        builder: (context, child) => MediaQuery(
+            data: MediaQuery.of(context)
+                .copyWith(textScaler: TextScaler.linear(scale)),
+            child: child!),
+        home: BankDetailScreen(
+            bankName: bank,
+            practiceCommands: PracticeCommandDependencies(
+                batch: command,
+                questionMutation: QuestionMutationCommand(ports),
+                questionWriteMutation: QuestionWriteMutationCommand(ports),
+                practiceSessionMutation: PracticeSessionMutationCommand(ports),
+                recordAttempt: RecordAnswerAttemptCommand(ports)))));
+  }
+
   final compare = find.text('核对已保存进度');
   final reapply = find.text('将本地作答重新应用到此题');
   final discard = find.text('放弃本地修改，载入已保存进度');
@@ -178,6 +205,132 @@ void main() {
     await _tap(tester, button);
     await _wait(tester, () => find.text('只看错题').evaluate().isNotEmpty);
     await tester.pumpAndSettle();
+  }
+
+  testWidgets(
+      'bank resumes the selected unfinished round and refreshes after settlement',
+      (tester) async {
+    strategy = PracticeStrategy.smart;
+    await tester.runAsync(() async {
+      var all = await command.open(_bank, null);
+      all = await command.move(all, 1);
+      await command.edit(all, all.items.last.id, answer('全类型第二题草稿'));
+      final short = await command.open(_bank, 3);
+      await command.edit(short, short.items.first.id, answer('简答第一题草稿'));
+    });
+    final allEntry = find.text('全类型 · 继续作答');
+    final shortEntry = find.text('简答题 · 继续作答');
+    final reviewEntry = find.text('简答题 · 继续审阅');
+    Future<void> tapTo(Finder action, Finder visible) async {
+      await _tap(tester, action);
+      await _wait(tester, () => visible.evaluate().isNotEmpty);
+      await tester.pumpAndSettle();
+    }
+
+    await renderBank(tester);
+    await _wait(tester, () => shortEntry.evaluate().isNotEmpty);
+    expect(find.text('已保存作答 1 / 2 题'), findsNWidgets(2));
+    expect(find.text('全类型自适应复习'), findsOneWidget);
+    await tapTo(allEntry, find.text('第 2 / 2 题 · 已答'));
+    expect(
+        tester.widget<EditableText>(find.byType(EditableText)).controller.text,
+        '全类型第二题草稿');
+    await tapTo(find.byType(BackButton), shortEntry);
+    await tapTo(shortEntry, find.text('第 1 / 2 题 · 已答'));
+    expect(
+        tester.widget<EditableText>(find.byType(EditableText)).controller.text,
+        '简答第一题草稿');
+    await tapTo(find.text('统一提交'), find.text('确认提交'));
+    await tapTo(find.text('确认提交'), find.text('批量 AI 判题'));
+    await tapTo(find.byType(BackButton), reviewEntry);
+    expect(find.text('待处理 1 题'), findsOneWidget);
+    expect(allEntry, findsOneWidget);
+    await tapTo(reviewEntry, find.text('我的作答：简答第一题草稿'));
+    final confirm = find.widgetWithText(FilledButton, '确认全部结果并结算');
+    await _tap(tester, find.widgetWithText(ChoiceChip, '正确'));
+    await _wait(
+        tester, () => tester.widget<FilledButton>(confirm).onPressed != null);
+    await tapTo(confirm, find.text('本次练习已结算'));
+    await tapTo(find.text('返回题库'), allEntry);
+    await _wait(tester, () => reviewEntry.evaluate().isEmpty);
+    expect(shortEntry, findsNothing);
+    expect(filters, [null, 3]);
+    expect(sends, isEmpty);
+  });
+
+  for (final replace in [false, true]) {
+    testWidgets(
+        'a stale bank shortcut refreshes after ${replace ? "replacement" : "purge"}',
+        (tester) async {
+      late BatchPracticeSession original;
+      await tester.runAsync(() async {
+        original = await command.open(_bank, null);
+      });
+      await renderBank(tester);
+      final stale = find.text('全类型 · 继续作答');
+      final replacement = find.text('全类型 · 继续审阅');
+      await _wait(tester, () => stale.evaluate().isNotEmpty);
+      late int baseline;
+      await tester.runAsync(() async {
+        if (replace) {
+          final settled = await command.confirm(await command.freeze(original));
+          await command.freeze(await command.restart(settled));
+        } else {
+          await db.delete('batch_practice_sessions',
+              where: 'id=?', whereArgs: [original.id]);
+        }
+        baseline = await writes();
+      });
+      await _tap(tester, stale);
+      await _wait(
+          tester,
+          () =>
+              find.byType(BankDetailScreen).evaluate().isNotEmpty &&
+              find.byType(BatchPracticePage).evaluate().isEmpty &&
+              stale.evaluate().isEmpty &&
+              (!replace || replacement.evaluate().isNotEmpty));
+      expect(find.text('未完成的集中答题'), replace ? findsOneWidget : findsNothing);
+      expect(filters, replace ? [null, null] : [null]);
+      expect(sends, isEmpty);
+      await tester.runAsync(() async => expect(await writes(), baseline));
+    });
+  }
+
+  for (final wide in [false, true]) {
+    testWidgets(
+        'latest bank summary wins and remains actionable on a ${wide ? "wide" : "narrow"} screen',
+        (tester) async {
+      tester.view.physicalSize = Size(wide ? 1024 : 320, 720);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      late int before;
+      await tester.runAsync(() async {
+        await command.open(_bank, 3);
+        before = await writes();
+      });
+      final slow = Completer<List<BatchPracticeSummary>>();
+      command.nextSummary = slow.future;
+      await renderBank(tester, scale: wide ? 1 : 2, dark: !wide);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      final entry = find.text('简答题 · 继续作答');
+      await _wait(tester, () => entry.evaluate().isNotEmpty);
+      slow.complete([]);
+      await tester.pumpAndSettle();
+      expect(entry, findsOneWidget);
+      expect(tester.getTopLeft(entry).dy,
+          lessThan(tester.getTopLeft(find.text('开始练习')).dy));
+      await tester.ensureVisible(entry);
+      expect(entry.hitTestable(), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.runAsync(() async => expect(await writes(), before));
+      await _tap(tester, entry);
+      await _wait(
+          tester, () => find.byType(TextFormField).evaluate().isNotEmpty);
+      expect(filters, [3]);
+      expect(sends, isEmpty);
+    });
   }
 
   testWidgets(
@@ -525,16 +678,7 @@ void main() {
   testWidgets(
       'bank type entry, persisted card navigation and explicit self settlement',
       (tester) async {
-    final ports = _OtherPracticePorts();
-    await tester.pumpWidget(MaterialApp(
-        home: BankDetailScreen(
-            bankName: _bank,
-            practiceCommands: PracticeCommandDependencies(
-                batch: command,
-                questionMutation: QuestionMutationCommand(ports),
-                questionWriteMutation: QuestionWriteMutationCommand(ports),
-                practiceSessionMutation: PracticeSessionMutationCommand(ports),
-                recordAttempt: RecordAnswerAttemptCommand(ports)))));
+    await renderBank(tester);
     await _tap(tester, find.text('集中答题'));
     Future<void> enter() async {
       await _tap(tester, find.byKey(const ValueKey('bank-practice-short')));

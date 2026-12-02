@@ -78,6 +78,88 @@ void main() {
     }
   }
 
+  test('bank summaries count persisted progress without reconciling sources',
+      () async {
+    const automatic = (strategy: PracticeStrategy.self, manualRating: false);
+    const manual = (strategy: PracticeStrategy.self, manualRating: true);
+    final fill = await seed('fill');
+    final removed = await seed('removed');
+    final laterChanged = await seed('later-changed');
+    final blank = await seed('blank');
+    final multiple = await seed('multiple', type: 1);
+    expect(await repo.listUnfinished('Bank'), isEmpty);
+    var all = await start([fill, removed]);
+    all = await repo.edit(all, all.items.last.id, textAnswer('kept'));
+    await db.delete('questions', where: 'id=?', whereArgs: ['removed']);
+    all = await repo.move(all, 1); // Persists the removed position as invalid.
+    var review = await repo.start('Bank', 2,
+        batchPracticeCandidates([fill, laterChanged, blank]), manual);
+    for (final item in review.items.take(2)) {
+      review = await repo.edit(review, item.id, textAnswer('saved'));
+    }
+    review = await repo.freeze(review);
+    review = await repo.decide(
+        review, review.items.first.id, true); // Missing grade.
+    expect((await repo.listUnfinished('Bank')).last.pending, 2);
+    review =
+        await repo.decide(review, review.items[1].id, false, manualGrade: 2);
+    final multi = await repo.start(
+        'Bank', 1, batchPracticeCandidates([multiple]), automatic);
+    await repo
+        .start('Bank', 0, batchPracticeCandidates([multiple]), automatic)
+        .then(repo.freeze)
+        .then(repo.confirm);
+    // Listing summaries must neither inspect nor invalidate this newly edited source.
+    await db.update('questions', {'type': 'unreadable'},
+        where: 'id=?', whereArgs: ['later-changed']);
+    final before = await db.rawQuery('SELECT total_changes()');
+    final summaries = await repo.listUnfinished('Bank');
+    expect(summaries.map((s) => s.id), [all.id, multi.id, review.id]);
+    expect(
+        summaries.map((s) =>
+            (s.filterType, s.phase, s.total, s.answered, s.invalid, s.pending)),
+        [
+          (-1, BatchPracticePhase.answering, 2, 0, 1, 0),
+          (1, BatchPracticePhase.answering, 1, 0, 0, 0),
+          (2, BatchPracticePhase.review, 3, 2, 0, 1),
+        ]);
+    expect(await repo.listUnfinished('Another bank'), isEmpty);
+    expect(await repo.listUnfinished('Bank'), summaries);
+    expect(await db.rawQuery('SELECT total_changes()'), before);
+    await expectNoWrites();
+  });
+
+  test(
+      'resume verifies the exact bank, filter, unfinished phase and round in storage',
+      () async {
+    final q = await seed('one');
+    final original = await start([q], strategy: PracticeStrategy.self);
+    var latest =
+        await repo.edit(original, original.items.first.id, textAnswer('saved'));
+    latest = await repo.freeze(latest);
+    final firstRead = await repo.load('Bank', -1, unfinishedId: original.id);
+    expect(firstRead!.phase, BatchPracticePhase.review);
+    expect(firstRead.items.first.payload, textAnswer('saved'));
+    expect(firstRead.id, original.id);
+    expect(await repo.load('Other', -1, unfinishedId: original.id), isNull);
+    expect(await repo.load('Bank', 2, unfinishedId: original.id), isNull);
+    latest = await repo.decide(latest, latest.items.first.id, false);
+    final completed = await repo.confirm(latest);
+    expect(await repo.load('Bank', -1, unfinishedId: original.id), isNull);
+    final next = await repo.start('Bank', -1, batchPracticeCandidates([q]),
+        (strategy: PracticeStrategy.smart, manualRating: true),
+        replacing: completed.id);
+    await db.delete('questions', where: 'id=?', whereArgs: ['one']);
+    final before = await db.rawQuery('SELECT total_changes()');
+    expect(await repo.load('Bank', -1, unfinishedId: original.id), isNull);
+    expect((await repo.listUnfinished('Bank')).single.invalid, 0);
+    expect((await repo.listUnfinished('Bank')).single.id, next.id);
+    expect(await db.rawQuery('SELECT total_changes()'), before);
+    await db.delete('batch_practice_sessions');
+    expect(await repo.load('Bank', -1, unfinishedId: next.id), isNull);
+    expect(await repo.listUnfinished('Bank'), isEmpty);
+  });
+
   for (final interruptAtTerminal in [false, true]) {
     test(
         'all formal writes roll back on ${interruptAtTerminal ? 'terminal transition' : 'second item receipt'} failure and replay exactly once',
