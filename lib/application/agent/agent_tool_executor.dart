@@ -389,6 +389,7 @@ final class AgentToolExecutor {
             m.sequence > source.sequence)) {
       return AgentToolDispatchResult(
           json: retrievalAccessDeniedOutput(),
+          fileContentAbsent: true,
           receipt: _rejections
               .reject(retrieveFileContent, _readContext(turn, trusted),
                   CapabilityFailure.accessDenied)
@@ -605,7 +606,11 @@ final class AgentToolExecutor {
             sourceMessage != null &&
             message.sequence > sourceMessage.sequence,
       );
-      if (sourceMessage == null || hasLaterUserMessage) return false;
+      if (sourceMessage == null ||
+          sourceMessage.role != ConversationMessageRole.user ||
+          hasLaterUserMessage) {
+        return false;
+      }
       final latestFileIds = await fileIds(
         scope: latest.conversation.scope,
         conversationFileIds:

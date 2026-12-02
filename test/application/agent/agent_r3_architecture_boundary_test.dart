@@ -1,7 +1,23 @@
 import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
+import '../modules/r7_runtime_baseline.dart';
 
 void main() {
+  test('retained projection freezes the historical retrieval send guard', () {
+    const path = 'lib/application/agent/agent_round_engine.dart';
+    final source = File(path).readAsStringSync().replaceAll('\r\n', '\n');
+    const guard = 'if (releasedContentCallIds.isNotEmpty) {';
+    expect(source.split(guard), hasLength(2));
+    for (final replacement in ['', '$guard$guard']) {
+      expect(
+          () => retainedR6RuntimeSource(
+              path, source.replaceFirst(guard, replacement)),
+          throwsA(isA<TestFailure>()));
+    }
+    const unrelated = '// unrelated change\n';
+    expect(retainedR6RuntimeSource(path, source + unrelated),
+        retainedR6RuntimeSource(path, source) + unrelated);
+  });
   test(
       'R3 owners retain facade and separate execution, finalization and authority',
       () {

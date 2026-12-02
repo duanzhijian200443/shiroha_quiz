@@ -8,6 +8,8 @@ import '../modules/module_test_support.dart';
 import '../modules/module_service_fakes.dart';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:shiroha_quiz/application/backup/backup_restore_gate.dart';
 import 'package:path/path.dart' as p;
 import 'package:shiroha_quiz/application/capabilities/capability.dart';
@@ -21,6 +23,7 @@ import 'package:shiroha_quiz/core/observability/log_record.dart';
 import 'package:shiroha_quiz/core/observability/trace_context.dart';
 import 'package:shiroha_quiz/application/agent/agent_config_service.dart';
 import 'package:shiroha_quiz/application/agent/agent_provider.dart';
+import 'package:shiroha_quiz/services/agent/deepseek_responses_provider.dart';
 import 'package:shiroha_quiz/services/agent/deepseek_responses_sse_parser.dart';
 import 'package:shiroha_quiz/application/agent/agent_retrieval_tool.dart';
 import 'package:shiroha_quiz/application/agent/retrieval_egress_grant.dart';
@@ -68,6 +71,7 @@ import 'package:shiroha_quiz/services/retrieval/parsed_artifact_retrieval_source
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 part 'agent_read_continuation_cases.dart';
+part 'agent_retrieval_continuation_cases.dart';
 
 typedef _Script = Stream<AgentProviderEvent> Function(
   AgentProviderRequest request,
@@ -78,6 +82,7 @@ void main() {
   setUp(BackupRestoreMutationGate.resetForTesting);
   tearDown(BackupRestoreMutationGate.resetForTesting);
   _readContinuationTests();
+  _retrievalContinuationTests();
 
   group('AR-R4 source contribution integration', () {
     for (final enabled in [true, false]) {
@@ -4736,6 +4741,7 @@ final class _Harness {
     List<_Script> fallbackScripts = const <_Script>[],
     AgentProviderCapabilities? capabilities,
     AgentProviderCapabilities? fallbackCapabilities,
+    AgentProviderFactory? primaryProviderFactory,
     AgentRuntimeLimits? limits,
     bool webEnabled = false,
     bool wireProposal = false,
@@ -4838,7 +4844,7 @@ final class _Harness {
         if (resolved.profile.profileId == fallbackProfileId) {
           return fallbackProvider;
         }
-        return provider;
+        return primaryProviderFactory?.call(resolved) ?? provider;
       },
       agentSurface: agentSurface,
       enableBoundedReadContinuation: enableBoundedReadContinuation,
@@ -5284,12 +5290,14 @@ final class _FakeDispatcher implements AgentStudyToolDispatcher {
 final class _RuntimeRetrievalScope implements RetrievalScopeResolverPort {
   int calls = 0;
   int? stallOnCall;
+  final stalled = Completer<void>();
   Object? throwable;
 
   @override
   Future<List<String>> resolveFileIds(RetrievalScopeRequest scope) async {
     calls++;
     if (calls == stallOnCall) {
+      stalled.complete();
       return Completer<List<String>>().future;
     }
     final error = throwable;
