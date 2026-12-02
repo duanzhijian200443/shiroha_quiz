@@ -10,7 +10,7 @@ import 'deepseek_responses_transport_contract.dart';
 
 typedef AgentHttpClientFactory = http.Client Function();
 
-final class DeepSeekResponsesProvider implements AgentProviderPort {
+final class DeepSeekResponsesProvider implements AgentFileHistoryProvider {
   DeepSeekResponsesProvider({
     required AgentProviderProfile profile,
     required AgentHttpClientFactory clientFactory,
@@ -91,7 +91,10 @@ final class DeepSeekResponsesProvider implements AgentProviderPort {
           'Content-Type': 'application/json',
         })
         ..body = jsonEncode(requestBody);
-      final response = await client.send(httpRequest).timeout(_requestTimeout);
+      final response = await request.startTransport(() {
+        cancellationToken.throwIfCancelled();
+        return client!.send(httpRequest).timeout(_requestTimeout);
+      });
       responseEstablished = true;
       cancellationToken.throwIfCancelled();
       if (response.statusCode != 200) {

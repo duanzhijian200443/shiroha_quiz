@@ -5,21 +5,126 @@ enum _RetrievalHistoryCase {
   detachedAfterPruning,
   laterUserMessage,
   providerChanged,
+  sameProfileCredentialChanged,
   checkFailed,
   cancelledDuringCheck,
   deadlineDuringCheck,
   noPassages,
   deniedBeforeFirstSend,
+  projectRemovalDuringProfile,
+  attachmentRemovalDuringProfile,
+  newUserDuringProfile,
+  profileSwitchDuringProfile,
+  unrelatedCommitDuringProfile,
+  missingAdmission,
 }
 
 void _retrievalContinuationTests() {
+  test('file history observes a commit on another SQLite connection', () async {
+    final store = await _historyStore(fileBacked: true);
+    final db = await DatabaseHelper.instance.database;
+    await db.execute('CREATE TABLE witness_fixture (allowed INTEGER NOT NULL)');
+    await db.insert('witness_fixture', {'allowed': 1});
+    final peer = await databaseFactory.openDatabase(db.path,
+        options: OpenDatabaseOptions(singleInstance: false));
+    addTearDown(peer.close);
+    var validations = 0;
+    var sends = 0;
+    final admitted = await store.admitFileHistory(() async {
+      final rows = await db.query('witness_fixture');
+      if (++validations == 1) {
+        await peer.update('witness_fixture', {'allowed': 0});
+      }
+      return rows.single['allowed'] == 1;
+    }, () {
+      sends++;
+      return true;
+    });
+    expect(admitted, isFalse);
+    expect(validations, 2);
+    expect(sends, 0);
+  });
+
+  test('file history refuses a replaced connection and bounds repeated changes',
+      () async {
+    final store = await _historyStore();
+    final helper = DatabaseHelper.instance;
+    var validations = 0;
+    var sends = 0;
+    bool admit() {
+      sends++;
+      return true;
+    }
+
+    expect(
+        await store.admitFileHistory(() async {
+          validations++;
+          await helper.saveSetting('witness_fixture', '$validations');
+          return true;
+        }, admit),
+        isFalse);
+    expect(validations, 2);
+    expect(
+        await store.admitFileHistory(() async {
+          await helper.close();
+          await helper.database;
+          return true;
+        }, admit),
+        isFalse);
+    expect(sends, 0);
+  });
+
+  test('file history releases the SQLite transaction before the HTTP response',
+      () async {
+    final store = await _historyStore();
+    final request = AgentProviderRequest(
+        systemPrompt: 'fixture',
+        messages: [
+          AgentProviderMessage(
+              role: AgentProviderMessageRole.user, content: 'fixture')
+        ],
+        temperature: 1,
+        reasoningEffort: AgentReasoningEffort.high,
+        admitFileHistory: (send) =>
+            store.admitFileHistory(() async => true, () {
+              send();
+              return true;
+            }));
+    await request
+        .startTransport(
+            () => DatabaseHelper.instance.saveSetting('witness_fixture', 'ok'))
+        .timeout(const Duration(seconds: 5));
+    expect(await DatabaseHelper.instance.getSetting('witness_fixture'), 'ok');
+  });
+
   for (final scenario in _RetrievalHistoryCase.values) {
     test('same-provider retrieval at the HTTP boundary: ${scenario.name}',
         () async {
       const passage = 'synthetic approved passage';
       final sentRetrieval = <List<String>>[];
+      final store = await _historyStore();
+      final projects = ProjectService(
+          repository: SqliteProjectRepository(),
+          projectIdFactory: () => 'project-a');
+      await projects.createProject(displayName: 'fixture');
+      await LibraryFileRepository().save(LibraryFile(
+          fileId: 'file-1',
+          displayName: 'fixture',
+          mimeType: 'text/plain',
+          sizeBytes: 1,
+          sha256: 'a' * 64,
+          storageKey: 'library/file-1',
+          createdAt: DateTime.utc(2026)));
+      await projects.attachFile(projectId: 'project-a', fileId: 'file-1');
       final harness = _Harness(
         wireRetrieval: true,
+        configOverride: store,
+        conversationOverride: scenario == _RetrievalHistoryCase.checkFailed
+            ? null
+            : SqliteConversationRepository(),
+        admitFileHistory: scenario == _RetrievalHistoryCase.missingAdmission
+            ? null
+            : store.admitFileHistory,
         fallbackProfileId: 'profile-b',
         limits: AgentRuntimeLimits(
             turnTimeout: scenario == _RetrievalHistoryCase.deadlineDuringCheck
@@ -62,6 +167,8 @@ void _retrievalContinuationTests() {
                       200);
                 })),
       );
+      await store.writeAgentConfig(harness.configStore.encoded!);
+      harness.retrievalScope.projectFiles = projects.listProjectFileIds;
       final (cid, mid) = await harness.seedUser('fixture',
           scope: ConversationScope.learningSpace('project-a'),
           fileIds: const ['file-1']);
@@ -69,18 +176,29 @@ void _retrievalContinuationTests() {
         harness.retrievalIndex.hits = [_runtimeHit(passage)];
       }
       harness.retrievalIndex.buildEffect = RetrievalBuildEffect.derivedCache;
+      var commitsDuringProfile = 0;
+      Future<void> switchProfile() =>
+          store.writeAgentConfig(AgentConfigCodec().encode(AgentConfig(
+              mainProfileId: 'profile-b',
+              providerKind: AgentProviderKind.deepSeekResponses)));
       harness.dispatcher.onDispatch = (_) async {
         switch (scenario) {
           case _RetrievalHistoryCase.detachedAfterPruning:
           case _RetrievalHistoryCase.noPassages:
           case _RetrievalHistoryCase.deniedBeforeFirstSend:
-            harness.repository._filesByConversation[cid]!.clear();
+            await harness.conversationService
+                .detachFile(conversationId: cid, fileId: 'file-1');
           case _RetrievalHistoryCase.laterUserMessage:
             await harness.appendUser(cid, 'next request');
           case _RetrievalHistoryCase.providerChanged:
-            harness.configStore.encoded = AgentConfigCodec().encode(AgentConfig(
-                mainProfileId: 'profile-b',
-                providerKind: AgentProviderKind.deepSeekResponses));
+            await switchProfile();
+          case _RetrievalHistoryCase.sameProfileCredentialChanged:
+            final original = harness.profileResolver.profile!;
+            harness.profileResolver.profile = AgentProviderProfile(
+                profileId: original.profileId,
+                baseUrl: original.baseUrl,
+                modelName: original.modelName,
+                apiKey: 'synthetic replacement');
           case _RetrievalHistoryCase.checkFailed:
             harness.repository.loadFailure =
                 ConversationFailure.temporarilyUnavailable;
@@ -89,7 +207,32 @@ void _retrievalContinuationTests() {
             harness.retrievalScope.stallOnCall =
                 harness.retrievalScope.calls + 1;
           case _RetrievalHistoryCase.authorized:
+          case _RetrievalHistoryCase.missingAdmission:
             break;
+          default:
+            // The production source lookup has settled. Commit a real SQLite
+            // mutation while the asynchronous recipient lookup is pending.
+            harness.profileResolver.beforeMainRead = () async {
+              harness.profileResolver.beforeMainRead = null;
+              switch (scenario) {
+                case _RetrievalHistoryCase.projectRemovalDuringProfile:
+                  await projects.detachFile(
+                      projectId: 'project-a', fileId: 'file-1');
+                case _RetrievalHistoryCase.attachmentRemovalDuringProfile:
+                  await harness.conversationService
+                      .detachFile(conversationId: cid, fileId: 'file-1');
+                case _RetrievalHistoryCase.newUserDuringProfile:
+                  await harness.appendUser(cid, 'next fixture');
+                case _RetrievalHistoryCase.profileSwitchDuringProfile:
+                  await switchProfile();
+                case _RetrievalHistoryCase.unrelatedCommitDuringProfile:
+                  await projects.renameProject(
+                      projectId: 'project-a', displayName: 'new label');
+                default:
+                  fail('unexpected fixture');
+              }
+              commitsDuringProfile++;
+            };
         }
       };
 
@@ -103,6 +246,8 @@ void _retrievalContinuationTests() {
         session.cancel();
       }
       final result = await session.result.timeout(const Duration(seconds: 5));
+      expect(commitsDuringProfile,
+          scenario.name.endsWith('DuringProfile') ? 1 : 0);
       expect(harness.retrievalIndex.searchCalls, 1);
       expect(harness.dispatcher.calls, [
         if (scenario == _RetrievalHistoryCase.deniedBeforeFirstSend)
@@ -116,6 +261,7 @@ void _retrievalContinuationTests() {
       final firstOutput = sentRetrieval[1].single;
       switch (scenario) {
         case _RetrievalHistoryCase.authorized:
+        case _RetrievalHistoryCase.unrelatedCommitDuringProfile:
         case _RetrievalHistoryCase.noPassages:
         case _RetrievalHistoryCase.deniedBeforeFirstSend:
           expect(result, isA<AgentTurnSuccess>());
@@ -123,7 +269,9 @@ void _retrievalContinuationTests() {
           expect(sentRetrieval.last, [firstOutput]);
           expect(
               firstOutput,
-              scenario == _RetrievalHistoryCase.authorized
+              scenario == _RetrievalHistoryCase.authorized ||
+                      scenario ==
+                          _RetrievalHistoryCase.unrelatedCommitDuringProfile
                   ? contains(passage)
                   : isNot(contains(passage)));
           if (scenario == _RetrievalHistoryCase.deniedBeforeFirstSend) {
@@ -160,6 +308,24 @@ void _retrievalContinuationTests() {
       }
     });
   }
+}
+
+Future<SqliteAgentConfigStore> _historyStore({bool fileBacked = false}) async {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  sqfliteFfiInit();
+  databaseFactory = databaseFactoryFfi;
+  await DatabaseHelper.resetRuntimeProfileForTesting();
+  if (fileBacked) {
+    final temp = await Directory.systemTemp.createTemp('agent_release_');
+    addTearDown(() => temp.delete(recursive: true));
+    DatabaseHelper.configureRuntimeProfile(DatabaseRuntimeProfile.explicitFile,
+        databasePath: temp.path);
+  } else {
+    DatabaseHelper.configureRuntimeProfile(
+        DatabaseRuntimeProfile.isolatedSmokeInMemory);
+  }
+  addTearDown(DatabaseHelper.resetRuntimeProfileForTesting);
+  return SqliteAgentConfigStore();
 }
 
 String _toolEvent(String id, String name, String args) =>

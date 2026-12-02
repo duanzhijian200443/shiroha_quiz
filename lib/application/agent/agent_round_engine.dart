@@ -89,7 +89,17 @@ final class AgentRoundEngine {
               turn, readGroups, trusted, currentResolved)) {
         throw primaryFailure!;
       }
-      if (pendingRetrieval.isNotEmpty || releasedContentCallIds.isNotEmpty) {
+      Future<bool> Function(void Function())? admitFileHistory;
+      if (releasedContentCallIds.isNotEmpty) {
+        final authority = _configResolver.admitFileHistory;
+        if (authority == null || provider is! AgentFileHistoryProvider) {
+          _denyFileHistory(
+              turn, [...releasedContentCallIds, ...pendingRetrieval.keys]);
+        }
+        final recipient = currentResolved.profile;
+        admitFileHistory = (send) =>
+            _tools._admitFileHistory(turn, trusted, recipient, authority, send);
+      } else if (pendingRetrieval.isNotEmpty) {
         final remaining = turn.remainingBudget();
         if (remaining <= Duration.zero) {
           throw const _TurnTimeoutException();
@@ -111,22 +121,10 @@ final class AgentRoundEngine {
         }
         _throwIfExpired(turn);
         _throwIfCancelled(turn);
-        if (serializationAllowed) {
-          releasedContentCallIds.addAll(pendingRetrieval.entries
-              .where((entry) => entry.value)
-              .map((entry) => entry.key));
-        } else {
+        if (!serializationAllowed) {
           final denied = _tools.retrievalAccessDeniedOutput();
-          for (final callId in [
-            ...releasedContentCallIds,
-            ...pendingRetrieval.keys
-          ]) {
+          for (final callId in pendingRetrieval.keys) {
             turn.transcript!.denyRelease(callId, denied);
-          }
-          // Earlier authorized content may also appear in adapter-private
-          // reasoning or calls. Withhold the entire continuation on denial.
-          if (releasedContentCallIds.isNotEmpty) {
-            throw const _TurnFailure(AgentTurnFailure.scopeUnavailable);
           }
           toolOutputs = <AgentFunctionToolOutput>[
             for (final output in toolOutputs)
@@ -137,8 +135,12 @@ final class AgentRoundEngine {
                     : output.output,
               ),
           ];
+          pendingRetrieval = const {};
         }
       }
+      releasedContentCallIds.addAll(pendingRetrieval.entries
+          .where((entry) => entry.value)
+          .map((entry) => entry.key));
       _throwIfExpired(turn);
       _throwIfCancelled(turn);
       final currentTools =
@@ -151,6 +153,7 @@ final class AgentRoundEngine {
         tools: currentTools,
         toolOutputs: toolOutputs,
         continuationState: continuationState,
+        admitFileHistory: admitFileHistory,
         canonicalToolHistory: [
           for (final group in readGroups)
             AgentProviderToolExchange(call: group.call, result: group.result)
@@ -166,6 +169,11 @@ final class AgentRoundEngine {
       try {
         round = await _runProviderRound(turn, provider, request);
       } catch (error) {
+        if (error is AgentFileHistoryDenied) {
+          _throwIfExpired(turn);
+          _throwIfCancelled(turn);
+          _denyFileHistory(turn, releasedContentCallIds);
+        }
         if (turn.policy._canFallback(
           turn: turn,
           resolved: resolved,
@@ -382,6 +390,14 @@ final class AgentRoundEngine {
         );
       }
     }
+  }
+
+  Never _denyFileHistory(_ActiveTurn turn, Iterable<String> callIds) {
+    final denied = _tools.retrievalAccessDeniedOutput();
+    for (final callId in callIds) {
+      turn.transcript!.denyRelease(callId, denied);
+    }
+    throw const _TurnFailure(AgentTurnFailure.scopeUnavailable);
   }
 
   /// The Kernel uses the same trusted deadline. Its timer may settle before

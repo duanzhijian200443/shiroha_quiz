@@ -109,6 +109,7 @@ final class AgentProviderRequest {
         const <AgentFunctionToolOutput>[],
     AgentProviderContinuationState? continuationState,
     List<AgentProviderToolExchange> canonicalToolHistory = const [],
+    Future<bool> Function(void Function() send)? admitFileHistory,
     bool enableNativeWebSearch = false,
     int maxOutputTokens = 4096,
     required double temperature,
@@ -133,6 +134,7 @@ final class AgentProviderRequest {
       toolOutputs: List<AgentFunctionToolOutput>.unmodifiable(toolOutputs),
       continuationState: continuationState,
       canonicalToolHistory: List.unmodifiable(canonicalToolHistory),
+      admitFileHistory: admitFileHistory,
       enableNativeWebSearch: enableNativeWebSearch,
       maxOutputTokens: maxOutputTokens,
       temperature: temperature,
@@ -147,11 +149,12 @@ final class AgentProviderRequest {
     required this.toolOutputs,
     required this.continuationState,
     required this.canonicalToolHistory,
+    required Future<bool> Function(void Function() send)? admitFileHistory,
     required this.enableNativeWebSearch,
     required this.maxOutputTokens,
     required this.temperature,
     required this.reasoningEffort,
-  });
+  }) : _admitFileHistory = admitFileHistory;
 
   final String systemPrompt;
   final List<AgentProviderMessage> messages;
@@ -159,6 +162,25 @@ final class AgentProviderRequest {
   final List<AgentFunctionToolOutput> toolOutputs;
   final AgentProviderContinuationState? continuationState;
   final List<AgentProviderToolExchange> canonicalToolHistory;
+  final Future<bool> Function(void Function() send)? _admitFileHistory;
+
+  /// Starts the frozen HTTP request synchronously at the release boundary.
+  /// Its response settles after the admission transaction has been released.
+  Future<T> startTransport<T>(Future<T> Function() send) async {
+    final admit = _admitFileHistory;
+    if (admit == null) return send();
+    Future<T>? response;
+    await admit(() {
+      final started = Future<T>.sync(send);
+      // A transport error can arrive before the short transaction completes.
+      started.ignore();
+      response = started;
+    });
+    // Once admission started a request, its own transport outcome is final.
+    if (response == null) throw const AgentFileHistoryDenied();
+    return response!;
+  }
+
   final bool enableNativeWebSearch;
   final int maxOutputTokens;
   final double temperature;
@@ -251,6 +273,10 @@ abstract interface class AgentProviderPort {
     AgentCancellationToken cancellationToken,
   );
 }
+
+/// A trusted adapter whose transport always uses the request's admission.
+abstract interface class AgentFileHistoryProvider
+    implements AgentProviderPort {}
 
 /// Safe evidence of an explicit unsuccessful terminal, never executable output.
 final class AgentProviderFailureTerminal extends AgentProviderEvent {
@@ -379,6 +405,12 @@ final class AgentProviderException implements Exception {
 
   @override
   String toString() => 'AgentProviderException(${failure.name})';
+}
+
+final class AgentFileHistoryDenied extends AgentProviderException {
+  const AgentFileHistoryDenied()
+      : super.detailed(ProviderFailureCode.invalidRequest,
+            legacyFallbackAllowed: false);
 }
 
 final class AgentCancellationController {

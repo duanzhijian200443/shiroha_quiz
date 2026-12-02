@@ -22,6 +22,10 @@ import 'package:shiroha_quiz/core/observability/app_logger.dart';
 import 'package:shiroha_quiz/core/observability/log_record.dart';
 import 'package:shiroha_quiz/core/observability/trace_context.dart';
 import 'package:shiroha_quiz/application/agent/agent_config_service.dart';
+import 'package:shiroha_quiz/application/projects/project_service.dart';
+import 'package:shiroha_quiz/data/repositories/agent_config_repository.dart';
+import 'package:shiroha_quiz/data/repositories/conversation_repository.dart';
+import 'package:shiroha_quiz/data/repositories/project_repository.dart';
 import 'package:shiroha_quiz/application/agent/agent_provider.dart';
 import 'package:shiroha_quiz/services/agent/deepseek_responses_provider.dart';
 import 'package:shiroha_quiz/services/agent/deepseek_responses_sse_parser.dart';
@@ -4742,6 +4746,9 @@ final class _Harness {
     AgentProviderCapabilities? capabilities,
     AgentProviderCapabilities? fallbackCapabilities,
     AgentProviderFactory? primaryProviderFactory,
+    AgentFileHistoryAdmission? admitFileHistory,
+    ConversationRepositoryPort? conversationOverride,
+    AgentConfigStorePort? configOverride,
     AgentRuntimeLimits? limits,
     bool webEnabled = false,
     bool wireProposal = false,
@@ -4783,7 +4790,7 @@ final class _Harness {
                 ),
         ) {
     conversationService = ConversationService(
-      repository: repository,
+      repository: conversationOverride ?? repository,
       conversationIdFactory: () => 'conversation-${++_conversationSequence}',
       messageIdFactory: () => 'message-${++_messageSequence}',
       clock: () => DateTime.utc(2026, 8, 10, 12),
@@ -4837,7 +4844,8 @@ final class _Harness {
     runtime = ShirohaAgentRuntime(
       conversationService: conversationService,
       configResolver: AgentRuntimeConfigResolver(
-        configStore: configStore,
+        configStore: configOverride ?? configStore,
+        admitFileHistory: admitFileHistory,
         profileResolver: profileResolver,
       ),
       providerFactory: (resolved) {
@@ -4959,10 +4967,14 @@ final class _FakeProfileResolver implements AgentProviderProfileResolverPort {
 
   AgentProviderProfile? profile;
   AgentProviderProfile? fallbackProfile;
+  Future<void> Function()? beforeMainRead;
 
   @override
   Future<AgentProviderProfile?> resolveMainProfile(String profileId) async {
-    if (profile?.profileId == profileId) return profile;
+    if (profile?.profileId == profileId) {
+      await beforeMainRead?.call();
+      return profile;
+    }
     if (fallbackProfile?.profileId == profileId) return fallbackProfile;
     return null;
   }
@@ -5291,6 +5303,7 @@ final class _RuntimeRetrievalScope implements RetrievalScopeResolverPort {
   int calls = 0;
   int? stallOnCall;
   final stalled = Completer<void>();
+  Future<List<String>> Function(String)? projectFiles;
   Object? throwable;
 
   @override
@@ -5304,6 +5317,8 @@ final class _RuntimeRetrievalScope implements RetrievalScopeResolverPort {
     if (error != null) throw error;
     return switch (scope) {
       RetrievalFilesScope(:final fileIds) => fileIds,
+      RetrievalProjectScope(:final projectId) when projectFiles != null =>
+        await projectFiles!(projectId),
       _ => const <String>['file-1'],
     };
   }
