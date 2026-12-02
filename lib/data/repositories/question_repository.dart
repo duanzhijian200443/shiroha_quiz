@@ -1014,6 +1014,68 @@ class QuestionRepository
     );
   }
 
+  @override
+  Future<QuestionListPage> readQuestionListPage(String bankName,
+      {QuestionListCursor? after}) async {
+    final bank = bankName.trim();
+    if (bank.isEmpty) throw ArgumentError('Bank name is required.');
+    final db = await _databaseHelper.database;
+    final wrongBook = bank == _globalWrongBookBankName;
+    final membership = wrongBook
+        ? 'FROM questions q LEFT JOIN review_states r ON r.question_id = q.id WHERE $_wrongBookMembership'
+        : 'FROM questions q WHERE q.bank_name = ?';
+    final scopeArgs = <Object?>[if (!wrongBook) bank];
+    final sortTime =
+        wrongBook ? 'COALESCE(r.last_lapse_time, 0)' : 'q.created_at';
+    const sortId = "COALESCE(q.id, '')";
+    final cursorFilter =
+        after == null ? '' : 'AND ($sortTime, $sortId, q.rowid) < (?, ?, ?)';
+
+    Future<QuestionListPage> read(DatabaseExecutor reader, int? count) async {
+      // Select bounded keys before fetching potentially large content/sidecars.
+      final rows = await reader.rawQuery("""
+        WITH page AS (
+          SELECT q.rowid AS row_key, $sortTime AS sort_time, $sortId AS sort_id
+          $membership $cursorFilter
+          ORDER BY sort_time DESC, sort_id DESC, row_key DESC LIMIT ?
+        )
+        SELECT q.*, page.row_key, page.sort_time, page.sort_id,
+          ${wrongBook ? 'r.lapses, r.difficulty, r.stability, r.last_lapse_time,' : ''}
+          p.payload_schema_version AS ${QuestionV2PersistenceMapper.payloadSchemaVersionAlias},
+          p.payload_json AS ${QuestionV2PersistenceMapper.payloadJsonAlias}
+        FROM page JOIN questions q ON q.rowid = page.row_key
+        ${wrongBook ? 'LEFT JOIN review_states r ON r.question_id = q.id' : ''}
+        LEFT JOIN question_v2_payloads p ON p.question_id = q.id
+        ORDER BY page.sort_time DESC, page.sort_id DESC, page.row_key DESC
+      """, [
+        ...scopeArgs,
+        if (after != null) ...[after.sortTime, after.storageId, after.rowKey],
+        QuestionListPage.size
+      ]);
+      final questions = List<QuestionPresentationRead>.unmodifiable(
+        rows.map((row) => _toQuestionPresentationRead(
+            _attachReviewMetrics(_mapper.decodeJoinedRow(row), row))),
+      );
+      final more = rows.length == QuestionListPage.size && rows.length != count;
+      return QuestionListPage(questions,
+          bankCount: count,
+          next: more
+              ? (
+                  sortTime: rows.last['sort_time'] as int,
+                  storageId: rows.last['sort_id'] as String,
+                  rowKey: rows.last['row_key'] as int,
+                )
+              : null);
+    }
+
+    if (after != null) return read(db, null);
+    return db.transaction((txn) async {
+      final counts =
+          await txn.rawQuery('SELECT COUNT(*) AS n $membership', scopeArgs);
+      return read(txn, counts.single['n'] as int);
+    }, exclusive: false);
+  }
+
   QuestionPresentationRead _toQuestionPresentationRead(
     PersistedQuestion row,
   ) {
@@ -1476,6 +1538,14 @@ class QuestionRepository
         .replaceAll('_', r'\_');
   }
 
+  static const _wrongBookMembership = '''(
+        EXISTS (
+          SELECT 1 FROM answer_attempts aa
+          WHERE aa.question_id = q.id AND aa.correctness = 0
+        )
+        OR (r.lapses IS NOT NULL AND r.lapses > 0)
+      )''';
+
   Future<List<Map<String, Object?>>> _queryWrongBookRows(Database db) {
     return db.rawQuery('''
       SELECT q.*,
@@ -1488,13 +1558,7 @@ class QuestionRepository
       FROM questions q
       LEFT JOIN review_states r ON q.id = r.question_id
       LEFT JOIN question_v2_payloads p ON q.id = p.question_id
-      WHERE (
-        EXISTS (
-          SELECT 1 FROM answer_attempts aa
-          WHERE aa.question_id = q.id AND aa.correctness = 0
-        )
-        OR (r.lapses IS NOT NULL AND r.lapses > 0)
-      )
+      WHERE $_wrongBookMembership
       ORDER BY COALESCE(r.last_lapse_time, 0) DESC, q.id DESC
     ''');
   }

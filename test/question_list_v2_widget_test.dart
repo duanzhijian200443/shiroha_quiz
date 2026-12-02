@@ -4,7 +4,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shiroha_quiz/application/questions/question_list_query_port.dart';
 import 'package:shiroha_quiz/application/questions/question_mutation_command.dart';
-import 'package:shiroha_quiz/application/questions/question_presentation_read.dart';
 import 'package:shiroha_quiz/application/safe_write/typed_answer_command.dart';
 import 'package:shiroha_quiz/data/models/persisted_question.dart';
 import 'package:shiroha_quiz/data/models/question.dart';
@@ -38,12 +37,12 @@ class _FakeQuestionRepository extends Fake
   final List<String> deletedIds = <String>[];
 
   @override
-  Future<List<QuestionPresentationRead>> listQuestionsForBank(
-    String bankName,
-  ) async {
+  Future<QuestionListPage> readQuestionListPage(String bankName,
+      {QuestionListCursor? after}) async {
     persistedCalls++;
     if (failLoad) throw StateError('synthetic load failure');
-    return questionPresentationReadsFrom(persisted);
+    return questionListFixturePage(
+        questionPresentationReadsFrom(persisted), after);
   }
 
   @override
@@ -171,7 +170,8 @@ void main() {
     expect(lastCount, 2);
   });
 
-  testWidgets('56/57: search filters in memory and clearing restores all',
+  testWidgets(
+      '56/57: search reads through the page port and clearing restores browsing',
       (tester) async {
     final repository = _FakeQuestionRepository(
       persisted: <PersistedQuestion>[
@@ -183,7 +183,7 @@ void main() {
 
     await _search(tester, 'Legacy content marker');
     expect(find.byType(PersistedQuestionCard), findsOneWidget);
-    expect(repository.persistedCalls, 1);
+    expect(repository.persistedCalls, 2);
 
     await _search(tester, '');
     expect(find.byType(PersistedQuestionCard), findsNWidgets(2));
@@ -439,7 +439,7 @@ void main() {
     await tester.tap(find.widgetWithText(ElevatedButton, '删除'));
     await tester.pumpAndSettle();
 
-    expect(repository.persistedCalls, 2);
+    expect(repository.persistedCalls, 3);
     expect(find.byType(PersistedQuestionCard), findsNothing);
     expect(find.text('没有找到匹配的题目'), findsOneWidget);
   });

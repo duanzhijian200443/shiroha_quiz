@@ -57,10 +57,10 @@ UI 不得直连 SQLite 或自行 join sidecar。
 
 ## 4. Typed production authority
 
-三个消费者的读取入口全部返回 `PersistedQuestion` union：
+三个消费者共享 `PersistedQuestion` union 解码规则，QuestionList 经 Application 读取展示投影。
 
 - QuestionList：`QuestionListScreen` →
-  `QuestionRepository.getPersistedQuestionsByBank`；
+  `QuestionListQueryPort.readQuestionListPage`（R7D 定义按页校验与全库搜索）；
 - Practice：`PracticePage` → `ReviewEngineService.initStudySession` →
   `ReviewRepository.getPersistedStudySessionQuestions`（新题/到期选择、
   type 过滤、limit、`state DESC, next_review_time ASC` 顺序、全局错题本

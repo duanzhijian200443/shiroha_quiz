@@ -1,3 +1,4 @@
+import 'package:shiroha_quiz/application/questions/question_list_query_port.dart';
 import 'package:shiroha_quiz/application/questions/question_presentation_read.dart';
 import 'package:shiroha_quiz/data/models/persisted_question.dart';
 
@@ -41,5 +42,19 @@ List<QuestionPresentationRead> questionPresentationReadsFrom(
           ),
       };
     }),
+  );
+}
+
+QuestionListPage questionListFixturePage(
+  List<QuestionPresentationRead> rows,
+  QuestionListCursor? after,
+) {
+  final start = after?.rowKey ?? 0;
+  final page = rows.skip(start).take(QuestionListPage.size).toList();
+  final end = start + page.length;
+  return QuestionListPage(
+    page,
+    bankCount: after == null ? rows.length : null,
+    next: end < rows.length ? (sortTime: 0, storageId: '', rowKey: end) : null,
   );
 }

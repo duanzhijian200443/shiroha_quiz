@@ -17,6 +17,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
+import 'package:shiroha_quiz/application/questions/question_list_query_port.dart';
 import 'package:shiroha_quiz/core/database/database_helper.dart';
 import 'package:shiroha_quiz/core/review_engine_service.dart';
 import 'package:shiroha_quiz/data/models/persisted_question.dart';
@@ -100,11 +101,10 @@ class _CountingQuestionRepository extends QuestionRepository {
   int wrongReadCalls = 0;
 
   @override
-  Future<List<PersistedQuestion>> getPersistedQuestionsByBank(
-    String bankName,
-  ) async {
+  Future<QuestionListPage> readQuestionListPage(String bankName,
+      {QuestionListCursor? after}) async {
     persistedReadCalls++;
-    return super.getPersistedQuestionsByBank(bankName);
+    return super.readQuestionListPage(bankName, after: after);
   }
 
   @override

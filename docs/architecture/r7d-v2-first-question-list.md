@@ -5,8 +5,9 @@
 R7D 将第一个生产读取页面 `QuestionListScreen` 迁移为 V2-first 读取：
 
 ```text
-getPersistedQuestionsByBank
-→ PersistedQuestion union
+QuestionListQueryPort.readQuestionListPage
+→ Repository 逐行解码 PersistedQuestion union
+→ QuestionListPage（QuestionPresentationRead）
 → PersistedQuestionViewAdapter（presentation projection）
 → PersistedQuestionCard
 → RichContentRenderer / StructuredContentRenderer
@@ -17,10 +18,11 @@ V1 compatibility row 只保留给旧消费者，不作为 typed 页面展示来�
 
 ## 实现边界
 
-- 页面唯一读取入口为 `QuestionRepository.getPersistedQuestionsByBank`；
+- 页面通过 Application 的 `QuestionListQueryPort.readQuestionListPage` 读取。
   禁止 `getQuestionsByBank`、`searchQuestions`、`DatabaseHelper`、raw SQL
   或 UI 自行 join sidecar。
-- corrupt / partial / unsafe sidecar 由 Repository 整列表硬失败，页面显示
+- 普通浏览首批至多读取并解码 50 道题，滚动或点击加载更多时读取后续页。首批在同一数据库快照内统计完整题数，`onLoadFinished` 成功仍报告题库总数。普通题库按创建时间倒序，全局错题本按最近失误时间倒序，同时间按存储 ID、行键倒序续读。
+- 当前请求读到任一 corrupt / partial / unsafe sidecar 时，Repository 立即抛错，页面清除全部已展示题目并显示
   固定安全错误页（固定文案、重试按钮、`onLoadFinished(null)`），禁止
   legacy fallback，禁止展示异常正文、payload、storageId、sourceId、路径
   或 stack trace。
@@ -28,8 +30,8 @@ V1 compatibility row 只保留给旧消费者，不作为 typed 页面展示来�
   桥接），legacy 内容继续走 `StructuredContentRenderer`；不复制 tokenizer、
   LaTeX renderer 或 RawFallback placeholder，typed TextNode 不再交给 legacy
   tokenizer 重解析。
-- 搜索为纯内存过滤（`searchText` 小写包含匹配，400ms debounce），禁止
-  `searchQuestions`。
+- 搜索覆盖所选题库全部成员。输入停顿 400ms 后从首批开始按页扫描既有可见文本投影，以小写字面子串匹配。凑够一批结果后可继续加载，稀疏匹配一直扫描到库尾。换词、换库或刷新使旧请求失效；旧成功或失败均不能改变当前展示或回调。无需持久化搜索索引。
+- 编辑或删除成功后按当前查询重新读取已展开的结果窗口。读取失败不会写回、修复或删除损坏的原始数据。按页校验仅适用于 QuestionList，练习、导入、备份恢复与其他全量读取消费者继续执行各自的完整性校验。
 - typed 行禁止进入旧编辑器（`onPressed == null`，不创建
   `QuestionEditScreen`，不调用 `updateQuestion`）；legacy 行继续走旧编辑器，
   返回成功后重新读取 union 并重应用当前 query。

@@ -3,7 +3,7 @@ import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import 'package:shiroha_quiz/application/questions/question_presentation_read.dart';
+import 'package:shiroha_quiz/application/questions/question_list_query_port.dart';
 import 'package:shiroha_quiz/data/models/persisted_question.dart';
 import 'package:shiroha_quiz/data/models/question.dart';
 import 'package:shiroha_quiz/data/models/question_draft.dart';
@@ -83,12 +83,13 @@ class _SmokeQuestionRepository extends Fake implements QuestionRepository {
   }
 
   @override
-  Future<List<QuestionPresentationRead>> listQuestionsForBank(
-    String bankName,
-  ) async {
-    return questionPresentationReadsFrom(
-      await getPersistedQuestionsByBank(bankName),
-    );
+  Future<QuestionListPage> readQuestionListPage(String bankName,
+      {QuestionListCursor? after}) async {
+    return questionListFixturePage(
+        questionPresentationReadsFrom(
+          await getPersistedQuestionsByBank(bankName),
+        ),
+        after);
   }
 }
 

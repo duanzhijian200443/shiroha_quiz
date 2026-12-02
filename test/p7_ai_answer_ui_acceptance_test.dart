@@ -15,7 +15,6 @@ import 'package:shiroha_quiz/application/answers/ai_answer_provider.dart';
 import 'package:shiroha_quiz/application/ai_config/ai_config_service.dart';
 import 'package:shiroha_quiz/application/exam/exam_mutation_command.dart';
 import 'package:shiroha_quiz/application/questions/question_list_query_port.dart';
-import 'package:shiroha_quiz/application/questions/question_presentation_read.dart';
 import 'package:shiroha_quiz/application/study_query/study_query_dtos.dart';
 import 'package:shiroha_quiz/application/study_query/study_query_ports.dart';
 import 'package:shiroha_quiz/data/models/persisted_question.dart';
@@ -48,11 +47,11 @@ class _FakeQuestionRepository extends Fake implements QuestionListQueryPort {
   int persistedCalls = 0;
 
   @override
-  Future<List<QuestionPresentationRead>> listQuestionsForBank(
-    String bankName,
-  ) async {
+  Future<QuestionListPage> readQuestionListPage(String bankName,
+      {QuestionListCursor? after}) async {
     persistedCalls++;
-    return questionPresentationReadsFrom(persisted);
+    return questionListFixturePage(
+        questionPresentationReadsFrom(persisted), after);
   }
 }
 
