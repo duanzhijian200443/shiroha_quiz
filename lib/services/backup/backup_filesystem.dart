@@ -118,7 +118,8 @@ abstract final class BackupFilesystem {
   }) async {
     if (!await source.exists()) return;
     await target.create(recursive: true);
-    await for (final entity in source.list(recursive: true)) {
+    await for (final entity
+        in source.list(recursive: true, followLinks: false)) {
       final relative = p.relative(entity.path, from: source.path);
       final destinationPath = p.join(target.path, relative);
       if (entity is Directory) {

@@ -92,20 +92,10 @@ final class BackupSnapshotRepository {
 
       final versionRows = await candidate.rawQuery('PRAGMA user_version');
       final schemaVersion = versionRows.single['user_version'] as int;
-      final rows = await candidate.query('library_files', orderBy: 'file_id');
-      final files = <SnapshotLibraryFile>[
-        for (final row in rows)
-          SnapshotLibraryFile(
-            fileId: row['file_id']! as String,
-            storageKey: row['storage_key']! as String,
-            sizeBytes: row['size_bytes']! as int,
-            sha256: row['sha256']! as String,
-          ),
-      ];
       return BackupSnapshot(
         databasePath: snapshotPath,
         schemaVersion: schemaVersion,
-        files: files,
+        files: await _readLibraryFiles(candidate),
       );
     } finally {
       await candidate.close();
@@ -233,6 +223,16 @@ final class BackupSnapshotRepository {
 
   /// Integrity and durable relationships that must also hold after normal use.
   Future<void> validateLiveInvariantsOn(Database db) async {
+    try {
+      await _validateDurableRelations(db);
+    } on BackupException {
+      rethrow;
+    } catch (_) {
+      throw const BackupException(BackupFailure.databaseInvalid);
+    }
+  }
+
+  Future<void> _validateDurableRelations(Database db) async {
     final quick = await db.rawQuery('PRAGMA quick_check');
     if (quick.isEmpty || quick.single.values.single != 'ok') {
       throw const BackupException(BackupFailure.databaseInvalid);
@@ -258,7 +258,8 @@ final class BackupSnapshotRepository {
       await validateImportTaskV31Schema(db);
       await validateStudyActivityV30Schema(db);
       await validateStudyActivityV30Data(db);
-    } catch (_) {
+    } on FormatException {
+      // A persisted value was read successfully and rejected by its decoder.
       throw const BackupException(BackupFailure.databaseInvalid);
     }
   }
@@ -316,8 +317,7 @@ final class BackupSnapshotRepository {
   }
 
   Future<void> _validateQuestionSetPortableData(Database db) async {
-    try {
-      final emptySets = await db.rawQuery('''
+    final emptySets = await db.rawQuery('''
         SELECT 1 FROM $importedQuestionSetsTable AS s
         WHERE NOT EXISTS (
           SELECT 1 FROM $importedQuestionSetItemsTable AS i
@@ -325,7 +325,7 @@ final class BackupSnapshotRepository {
         )
         LIMIT 1
       ''');
-      final invalidMembers = await db.rawQuery('''
+    final invalidMembers = await db.rawQuery('''
         SELECT 1 FROM $importedQuestionSetItemsTable AS i
         LEFT JOIN $importedQuestionSetsTable AS s ON s.set_id = i.set_id
         LEFT JOIN questions AS q ON q.id = i.question_storage_id
@@ -333,25 +333,20 @@ final class BackupSnapshotRepository {
           OR s.bank_name IS NOT q.bank_name
         LIMIT 1
       ''');
-      final duplicateQuestions = await db.rawQuery('''
+    final duplicateQuestions = await db.rawQuery('''
         SELECT 1 FROM $importedQuestionSetItemsTable
         GROUP BY question_storage_id HAVING COUNT(*) > 1
         LIMIT 1
       ''');
-      final duplicatePositions = await db.rawQuery('''
+    final duplicatePositions = await db.rawQuery('''
         SELECT 1 FROM $importedQuestionSetItemsTable
         GROUP BY set_id, position HAVING COUNT(*) > 1
         LIMIT 1
       ''');
-      if (emptySets.isNotEmpty ||
-          invalidMembers.isNotEmpty ||
-          duplicateQuestions.isNotEmpty ||
-          duplicatePositions.isNotEmpty) {
-        throw const BackupException(BackupFailure.databaseInvalid);
-      }
-    } on BackupException {
-      rethrow;
-    } catch (_) {
+    if (emptySets.isNotEmpty ||
+        invalidMembers.isNotEmpty ||
+        duplicateQuestions.isNotEmpty ||
+        duplicatePositions.isNotEmpty) {
       throw const BackupException(BackupFailure.databaseInvalid);
     }
   }
@@ -364,29 +359,122 @@ final class BackupSnapshotRepository {
     return (rows.single['count'] as int) > 0;
   }
 
-  Future<void> openRollbackAndValidateSchema(String rollbackDatabasePath) {
-    return _openAndValidate(rollbackDatabasePath,
-        includeScrubInvariants: false);
+  Future<void> openRollbackAndValidateSchema(
+      String rollbackDatabasePath) async {
+    await inspectRecoveryDatabase(rollbackDatabasePath,
+        scratchDirectory: p.dirname(rollbackDatabasePath));
   }
 
-  Future<void> openStagedAndValidate(
-    String stagedDatabasePath,
-  ) {
-    return _openAndValidate(stagedDatabasePath, includeScrubInvariants: true);
+  /// Read the original with no creation, migration or onOpen callbacks.
+  /// The full schema authority uses write probes, so run it on a consistent
+  /// SQLite snapshot. VACUUM INTO includes committed WAL frames.
+  Future<RecoveryFileInventory> inspectRecoveryDatabase(String path,
+      {required String scratchDirectory}) async {
+    Directory? workspace;
+    try {
+      try {
+        if (await File(path).length() == 0) {
+          throw const BackupException(BackupFailure.databaseInvalid);
+        }
+      } on PathNotFoundException {
+        throw const BackupException(BackupFailure.databaseInvalid);
+      }
+      await Directory(scratchDirectory).create(recursive: true);
+      workspace = await Directory(scratchDirectory).createTemp('inspect-');
+      final snapshot = p.join(workspace.path, 'snapshot.db');
+      final original = await databaseFactory.openDatabase(path,
+          options: OpenDatabaseOptions(readOnly: true, singleInstance: false));
+      final int version;
+      try {
+        version = await _existingSchemaVersion(original);
+        final quick = await original.rawQuery('PRAGMA quick_check');
+        if (quick.length != 1 || quick.single.values.single != 'ok') {
+          throw const BackupException(BackupFailure.databaseInvalid);
+        }
+        if ((await original.rawQuery('PRAGMA foreign_key_check')).isNotEmpty) {
+          throw const BackupException(BackupFailure.databaseInvalid);
+        }
+        // This statement reads the original and writes only the destination.
+        await original.execute('VACUUM INTO ?', [snapshot]);
+      } finally {
+        await original.close();
+      }
+      final copy = version == DatabaseHelper.databaseVersion
+          ? await databaseFactory.openDatabase(snapshot,
+              options: OpenDatabaseOptions(singleInstance: false))
+          : await _databaseHelper.openPathForStagedMigration(snapshot);
+      try {
+        await copy.execute('PRAGMA foreign_keys = ON');
+        await DatabaseHelper.validateStagedBackupSchema(copy);
+        await _validateDurableRelations(copy);
+        return (
+          libraryFiles: await _readLibraryFiles(copy),
+          contentAssets: await _readReferencedContentAssetIdentities(copy),
+          hasLocalAssetRoots: (await copy.rawQuery(
+            'SELECT 1 FROM import_tasks UNION ALL SELECT 1 FROM parsed_artifacts LIMIT 1',
+          ))
+              .isNotEmpty,
+        );
+      } finally {
+        await copy.close();
+      }
+    } on BackupException {
+      rethrow;
+    } on FormatException {
+      // A persisted value was read successfully and rejected by its decoder.
+      throw const BackupException(BackupFailure.databaseInvalid);
+    } on DatabaseException catch (error) {
+      // SQLite extended result codes retain the primary code in the low byte.
+      final code = (error.getResultCode() ?? 0) & 0xff;
+      if (code == 11 || code == 26) {
+        // SQLITE_CORRUPT, SQLITE_NOTADB
+        throw const BackupException(BackupFailure.databaseInvalid);
+      }
+      throw const BackupException(BackupFailure.storageUnavailable);
+    } catch (_) {
+      // An opaque schema probe, I/O or platform failure cannot authorize an overwrite.
+      throw const BackupException(BackupFailure.storageUnavailable);
+    } finally {
+      await workspace?.delete(recursive: true);
+    }
   }
 
-  Future<void> _openAndValidate(
-    String databasePath, {
-    required bool includeScrubInvariants,
-  }) async {
+  Future<int> _existingSchemaVersion(Database db) async {
+    final version = await db.getVersion();
+    if (version == 0) {
+      throw const BackupException(BackupFailure.databaseInvalid);
+    }
+    if (version > DatabaseHelper.databaseVersion || version < 10) {
+      throw const BackupException(BackupFailure.unsupportedSchemaVersion);
+    }
+    if (!await _tableExists(db, 'questions')) {
+      throw const BackupException(BackupFailure.databaseInvalid);
+    }
+    return version;
+  }
+
+  Future<void> verifyExistingIdentity(String path) async {
+    final existing = await databaseFactory.openDatabase(path,
+        options: OpenDatabaseOptions(readOnly: true, singleInstance: false));
+    try {
+      await _existingSchemaVersion(existing);
+    } finally {
+      await existing.close();
+    }
+  }
+
+  Future<void> openStagedAndValidate(String databasePath) async {
     if (await File(databasePath).exists() == false) {
       throw const BackupException(BackupFailure.databaseInvalid);
     }
     final Database migrated;
     try {
+      await verifyExistingIdentity(databasePath);
       migrated = await _databaseHelper.openPathForStagedMigration(
         databasePath,
       );
+    } on BackupException {
+      rethrow;
     } catch (_) {
       throw const BackupException(BackupFailure.databaseInvalid);
     }
@@ -397,9 +485,7 @@ final class BackupSnapshotRepository {
         throw const BackupException(BackupFailure.unsupportedSchemaVersion);
       }
       await DatabaseHelper.validateStagedBackupSchema(migrated);
-      if (includeScrubInvariants) {
-        await validateScrubInvariantsOn(migrated);
-      }
+      await validateScrubInvariantsOn(migrated);
     } on BackupException {
       rethrow;
     } catch (_) {
@@ -419,19 +505,23 @@ final class BackupSnapshotRepository {
       throw const BackupException(BackupFailure.databaseInvalid);
     }
     try {
-      final rows = await db.query('library_files', orderBy: 'file_id');
-      return <SnapshotLibraryFile>[
-        for (final row in rows)
-          SnapshotLibraryFile(
-            fileId: row['file_id']! as String,
-            storageKey: row['storage_key']! as String,
-            sizeBytes: row['size_bytes']! as int,
-            sha256: row['sha256']! as String,
-          ),
-      ];
+      return await _readLibraryFiles(db);
     } finally {
       await db.close();
     }
+  }
+
+  Future<List<SnapshotLibraryFile>> _readLibraryFiles(Database db) async {
+    final rows = await db.query('library_files', orderBy: 'file_id');
+    return [
+      for (final row in rows)
+        SnapshotLibraryFile(
+          fileId: row['file_id']! as String,
+          storageKey: row['storage_key']! as String,
+          sizeBytes: row['size_bytes']! as int,
+          sha256: row['sha256']! as String,
+        ),
+    ];
   }
 
   Future<void> discardSnapshot(String snapshotPath) async {

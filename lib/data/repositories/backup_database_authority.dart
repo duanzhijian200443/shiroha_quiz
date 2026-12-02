@@ -31,9 +31,12 @@ final class SqliteBackupDatabaseAuthority implements BackupDatabaseAuthority {
   @override
   Future<void> reopenProduction() async {
     try {
+      await _snapshots.verifyExistingIdentity(await productionDatabasePath());
       await _databaseHelper.database;
+    } on BackupException {
+      rethrow;
     } catch (_) {
-      throw const BackupException(BackupFailure.databaseInvalid);
+      throw const BackupException(BackupFailure.storageUnavailable);
     }
   }
 
@@ -42,8 +45,10 @@ final class SqliteBackupDatabaseAuthority implements BackupDatabaseAuthority {
       _snapshots.openStagedAndValidate(path);
 
   @override
-  Future<void> validateRollbackDatabaseFile(String path) =>
-      _snapshots.openRollbackAndValidateSchema(path);
+  Future<RecoveryFileInventory> inspectRecoveryDatabase(String path,
+          {required String scratchDirectory}) =>
+      _snapshots.inspectRecoveryDatabase(path,
+          scratchDirectory: scratchDirectory);
 
   @override
   Future<void> validateOpenProduction() async {

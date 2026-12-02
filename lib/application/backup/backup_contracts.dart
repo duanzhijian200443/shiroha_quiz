@@ -105,6 +105,12 @@ final class SnapshotLibraryFile {
   final String sha256;
 }
 
+typedef RecoveryFileInventory = ({
+  List<SnapshotLibraryFile> libraryFiles,
+  Set<(String, String)> contentAssets,
+  bool hasLocalAssetRoots,
+});
+
 final class BackupSnapshot {
   const BackupSnapshot({
     required this.databasePath,
@@ -146,7 +152,8 @@ abstract interface class BackupDatabaseAuthority {
   Future<void> closeProduction();
   Future<void> reopenProduction();
   Future<void> validateDatabaseFile(String path);
-  Future<void> validateRollbackDatabaseFile(String path);
+  Future<RecoveryFileInventory> inspectRecoveryDatabase(String path,
+      {required String scratchDirectory});
   Future<void> validateOpenProduction();
   Future<void> validateRestoredData({required bool requirePortableState});
   Future<List<SnapshotLibraryFile>> readOpenProductionLibraryFiles();

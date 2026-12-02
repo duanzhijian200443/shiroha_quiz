@@ -885,6 +885,10 @@ pre-restore DB + managed files
 - LIVE may be touched only after the staged package has been fully validated.
 - Complete rollback copies of the pre-restore DB and managed files must be
   prepared and verified before the first live mutation.
+- New private rollback copies retain a SHA-256 receipt bound to the operation,
+  rollback keys, raw database digest and sorted managed-tree entries (relative
+  identity, file size and SHA-256). Cleanup removes it with that operation's
+  rollback DB directory. This preserves local-only files and content assets.
 - The durable restore journal (§11) must be in `SWAPPING` state before the
   first live mutation. Live mutation without a durable `SWAPPING` journal is
   forbidden.
@@ -1019,22 +1023,34 @@ PREPARED
 
 - `ROLLED_BACK`: startup verifies the restored old state, cleans staging and
   rollback temporary state, clears the journal, and enters normal startup with
-  the old state.
+  the old state. A cleanup failure retains this completed state for retry on
+  startup, even when part of the temporary state has already been removed.
 
-- `COMMITTED`: startup reopens the current live database and checks its
-  schema, integrity and durable relationships. Portable scrub requirements
+- `COMMITTED`: startup opens the existing LIVE file read-only without
+  initialization callbacks. It checks SQLite identity, integrity and durable
+  relationships before normal reopen. Write probes and any supported
+  historical migration run on a private consistent snapshot during inspection.
+  A lock, access failure, unsupported version or inconclusive probe blocks
+  startup with the original journal and LIVE intact for retry. Portable scrub requirements
   apply to the staged database and its first installation. Startup preserves
   valid data created since the commit, including active or paused Activity.
   It retries cleanup, clears the journal when cleanup succeeds, and enters
-  normal operation. If new-state verification fails while complete rollback state
-  still exists, startup transitions to `ROLLING_BACK`; if complete rollback
-  state no longer exists, startup transitions to `ROLLBACK_FAILED`. Cleanup
+  normal operation. Confirmed damage permits rollback only after verification
+  of the existing rollback DB and files, before any replacement of LIVE.
+  A truncated DB is invalid. Every registered original must match the
+  rollback database's size and SHA-256. New private copies must also match
+  their whole-tree receipt, including content assets. Legacy copies without a
+  receipt qualify only when their managed files can be fully established from
+  library registrations, with no unproven content asset or local asset owner.
+  Incomplete rollback evidence retains LIVE and enters `ROLLBACK_FAILED`. Cleanup
   failure does not change the already-committed success state; a retained
   `COMMITTED` journal is retried at next startup.
 
 - `ROLLBACK_FAILED`: the running process immediately blocks business writes
   and further restore operations, including a second commit of the original
-  stage. The root UI enters maintenance and exposes the OBS `diagnosticId`.
+  stage. The data center's subject-tree query holds a mutation lease during
+  its legacy review-state and folder repairs, so maintenance drains admitted
+  queries and rejects subsequent repairs. The root UI enters maintenance and exposes the OBS `diagnosticId`.
   The journal, staged files and rollback copies remain available for
   maintenance. If the terminal journal update itself fails, the process
   stays blocked and retains the last durable journal. Startup with a

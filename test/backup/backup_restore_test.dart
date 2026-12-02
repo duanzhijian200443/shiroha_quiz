@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -229,6 +230,15 @@ void main() {
     await storage
         .resolveManagedFile('library/file-1')
         .writeAsBytes('mutated'.codeUnits, flush: true);
+    final file = storage.resolveManagedFile('library/file-1');
+    await db.update(
+        'library_files',
+        {
+          'size_bytes': await file.length(),
+          'sha256': BackupFilesystem.sha256File(file.path),
+        },
+        where: 'file_id = ?',
+        whereArgs: ['file-1']);
   }
 
   Future<void> expectLiveMutated() async {
@@ -248,6 +258,257 @@ void main() {
       'original-bytes'.codeUnits,
     );
   }
+
+  Future<BackupJournalStore> retainedCommit(
+      {Future<void> Function()? beforeRestore}) async {
+    final package = await exportPackage();
+    Future<void> addQuestion(String id) async {
+      final db = await helper.database;
+      await db.insert(
+          'questions', {...(await db.query('questions')).single, 'id': id});
+    }
+
+    await addQuestion('before-restore-only');
+    await beforeRestore?.call();
+    final committing = runtime(
+        faults: _Faults(
+            onBeforeCleanup: () async =>
+                throw const FileSystemException('cleanup')));
+    await committing.prepareRestore(package);
+    await committing.commitPreparedRestore();
+    await addQuestion('after-restore-only');
+    await helper.close();
+    final store = BackupJournalStore(keyRoot: restoreRoot);
+    expect((await store.read())!.state, RestoreJournalState.committed);
+    return store;
+  }
+
+  Future<void> corruptLivePreference() async {
+    await (await helper.database).insert(
+        'app_settings', {'key': 'practice_mode_v1', 'value': 'corrupt'});
+    await helper.close();
+  }
+
+  Future<List<Object?>> questionIds() async =>
+      (await (await helper.database).query('questions', orderBy: 'id'))
+          .map((q) => q['id'])
+          .toList();
+
+  test('COMMITTED retains healthy locked LIVE and retries after unlock',
+      () async {
+    final store = await retainedCommit();
+    final journal = (await store.read())!;
+    final path = await helper.getProductionDatabasePath();
+    final locker = await databaseFactory.openDatabase(path,
+        options: OpenDatabaseOptions(singleInstance: false));
+    var held = true;
+    Future<void> unlock() async {
+      if (!held) return;
+      await locker.execute('ROLLBACK');
+      held = false;
+    }
+
+    try {
+      await locker.rawQuery('PRAGMA journal_mode=DELETE');
+      await locker.execute('BEGIN EXCLUSIVE');
+      // If recovery mistakenly starts a rollback, release the actual lock so
+      // an OS sharing violation cannot mask the destructive overwrite.
+      final result = await runtime(faults: _Faults(onBeforeRollbackDb: unlock))
+          .recoverStartupIfNeeded();
+      expect(result.blocked, isTrue);
+      expect(result.recoveredJournalState, RestoreJournalState.committed);
+      expect((await store.read())!.encode(), journal.encode());
+      expect(held, isTrue);
+    } finally {
+      await unlock();
+      await locker.close();
+    }
+    expect((await runtime().recoverStartupIfNeeded()).blocked, isFalse);
+    expect(await store.read(), isNull);
+    expect(await questionIds(), ['after-restore-only', 'q-1']);
+  });
+
+  test('COMMITTED zero-byte LIVE restores the complete old database', () async {
+    final store = await retainedCommit();
+    await File(await helper.getProductionDatabasePath())
+        .writeAsBytes([], flush: true);
+    final result = await runtime().recoverStartupIfNeeded();
+    expect(result.blocked, isFalse);
+    expect(result.recoveredJournalState, RestoreJournalState.rolledBack);
+    expect(await store.read(), isNull);
+    expect(await questionIds(), ['before-restore-only', 'q-1']);
+    expect(
+        BackupFilesystem.sha256File(
+            storage.resolveManagedFile('library/file-1').path),
+        sourceHash);
+  });
+
+  test('first installation rejects a truncated database before initialization',
+      () async {
+    await (await helper.database).delete('library_files');
+    final package = await exportPackage();
+    final live = await helper.getProductionDatabasePath();
+    final installing = runtime(faults: _Faults(
+      onBeforePostSwapValidation: () async {
+        await File(live).writeAsBytes([], flush: true);
+      },
+    ));
+    await installing.prepareRestore(package);
+    await expectLater(
+        installing.commitPreparedRestore(), throwsA(isA<BackupException>()));
+    expect(await questionIds(), ['q-1']);
+    expect(await BackupJournalStore(keyRoot: restoreRoot).read(), isNull);
+  });
+
+  test('COMMITTED inspects the committed WAL before deciding to roll back',
+      () async {
+    final store = await retainedCommit();
+    final path = await helper.getProductionDatabasePath();
+    final writer = await databaseFactory.openDatabase(path,
+        options: OpenDatabaseOptions(singleInstance: false));
+    try {
+      await writer.rawQuery('PRAGMA journal_mode=WAL');
+      await writer.rawQuery('PRAGMA wal_autocheckpoint=0');
+      await writer.insert(
+          'app_settings', {'key': 'practice_mode_v1', 'value': 'corrupt'});
+      expect(await File('$path-wal').length(), greaterThan(32));
+      final result =
+          await runtime(faults: _Faults(onBeforeRollbackDb: writer.close))
+              .recoverStartupIfNeeded();
+      expect(result.recoveredJournalState, RestoreJournalState.rolledBack);
+      expect(await store.read(), isNull);
+      expect(await questionIds(), ['before-restore-only', 'q-1']);
+    } finally {
+      if (writer.isOpen) await writer.close();
+    }
+  });
+
+  for (final defect in [
+    'zero-byte database',
+    'missing registered original',
+    'same-size damaged original',
+    'missing whole-tree receipt'
+  ]) {
+    test('COMMITTED rejects rollback with $defect before replacing LIVE',
+        () async {
+      final store = await retainedCommit();
+      final journal = (await store.read())!;
+      await corruptLivePreference();
+      final live = await helper.getProductionDatabasePath();
+      final liveHash = BackupFilesystem.sha256File(live);
+      final copy = File(p.join(store.resolveKey(journal.rollbackDbKey),
+          DatabaseHelper.databaseFileName));
+      final original = File(p.join(
+          store.resolveKey(journal.rollbackFilesKey), 'library', 'file-1'));
+      switch (defect) {
+        case 'zero-byte database':
+          await copy.writeAsBytes([], flush: true);
+        case 'missing registered original':
+          await original.delete();
+        case 'missing whole-tree receipt':
+          await File(p.join(copy.parent.path, 'rollback.sha256')).delete();
+        default:
+          await original.writeAsBytes(List.filled(await original.length(), 0),
+              flush: true);
+      }
+      final copyHash = BackupFilesystem.sha256File(copy.path);
+      final result = await runtime().recoverStartupIfNeeded();
+      expect(result.blocked, isTrue);
+      expect((await store.read())!.state, RestoreJournalState.rollbackFailed);
+      expect(BackupFilesystem.sha256File(copy.path), copyHash);
+      expect(BackupFilesystem.sha256File(live), liveHash);
+      expect(await questionIds(), ['after-restore-only', 'q-1']);
+      expect(
+          BackupFilesystem.sha256File(
+              storage.resolveManagedFile('library/file-1').path),
+          sourceHash);
+      expect(await Directory(store.resolveKey(journal.stagingKey)).exists(),
+          isTrue);
+    });
+  }
+
+  for (final contents in [
+    'registered library',
+    'older supported database',
+    'empty tree',
+    'unproven local file',
+    'wrong registered digest'
+  ]) {
+    test('legacy rollback without receipt checks $contents', () async {
+      final store = await retainedCommit(beforeRestore: () async {
+        if (contents == 'empty tree') {
+          await (await helper.database).delete('library_files');
+          await storage.resolveManagedFile('library/file-1').delete();
+        } else if (contents == 'unproven local file') {
+          await File(p.join(managedRoot.path, 'local-only'))
+              .writeAsBytes([1], flush: true);
+        }
+      });
+      final journal = (await store.read())!;
+      final dbKey = 'rollback/${journal.operationId}/db';
+      final legacyDb = await Directory(store.resolveKey(journal.rollbackDbKey))
+          .rename(store.resolveKey(dbKey));
+      await File(p.join(legacyDb.path, 'rollback.sha256')).delete();
+      if (contents == 'older supported database') {
+        final path = p.join(legacyDb.path, DatabaseHelper.databaseFileName);
+        final old = await databaseFactory.openDatabase(path);
+        await old.execute('DROP TABLE snapshot_receipts');
+        await old.setVersion(38);
+        await old.close();
+        final bytesBefore = BackupFilesystem.sha256File(path);
+        await snapshots.openRollbackAndValidateSchema(path);
+        expect(BackupFilesystem.sha256File(path), bytesBefore);
+      }
+      await store.write(RestoreJournal.fromJson(
+          {...journal.toJson(), 'rollbackDbKey': dbKey}));
+      if (contents == 'wrong registered digest') {
+        final original = File(p.join(
+            store.resolveKey(journal.rollbackFilesKey), 'library', 'file-1'));
+        await original.writeAsBytes(List.filled(await original.length(), 42),
+            flush: true);
+      }
+      await corruptLivePreference();
+      final live = await helper.getProductionDatabasePath();
+      final before = BackupFilesystem.sha256File(live);
+      final result = await runtime().recoverStartupIfNeeded();
+      if (contents == 'registered library' ||
+          contents == 'older supported database' ||
+          contents == 'empty tree') {
+        expect(result.blocked, isFalse);
+        expect(result.recoveredJournalState, RestoreJournalState.rolledBack);
+        expect(await questionIds(), ['before-restore-only', 'q-1']);
+        expect(await storage.resolveManagedFile('library/file-1').exists(),
+            contents != 'empty tree');
+        expect(await store.read(), isNull);
+      } else {
+        expect(result.blocked, isTrue);
+        expect((await store.read())!.state, RestoreJournalState.rollbackFailed);
+        expect(BackupFilesystem.sha256File(live), before);
+        expect(await questionIds(), ['after-restore-only', 'q-1']);
+      }
+    });
+  }
+
+  test('ROLLED_BACK cleanup obstruction retains journal and retries on startup',
+      () async {
+    final store = await retainedCommit();
+    await corruptLivePreference();
+    final obstruction = Directory('${store.journalPath}.tombstone.tmp');
+    await obstruction.create();
+    final first = await runtime().recoverStartupIfNeeded();
+    expect(first.recoveredJournalState, RestoreJournalState.rolledBack);
+    final journal = (await store.read())!;
+    expect(journal.state, RestoreJournalState.rolledBack);
+    expect(await questionIds(), ['before-restore-only', 'q-1']);
+    await helper.close();
+    final retry = await runtime().recoverStartupIfNeeded();
+    expect(retry.recoveredJournalState, RestoreJournalState.rolledBack);
+    expect((await store.read())!.encode(), journal.encode());
+    await obstruction.delete();
+    expect((await runtime().recoverStartupIfNeeded()).blocked, isFalse);
+    expect(await store.read(), isNull);
+    expect(await questionIds(), ['before-restore-only', 'q-1']);
+  });
 
   test(
       'whole restore replaces DB and managed files, second restore is identical',
@@ -446,6 +707,9 @@ void main() {
       'failed rollback blocks business writes and the spent stage until restart',
       () async {
     final package = await exportPackage();
+    final before = await helper.database;
+    await before.insert('questions',
+        {...(await before.query('questions')).single, 'id': 'no-review-yet'});
     final faults = _Faults(
       onFilesReplaced: () async =>
           throw const BackupException(BackupFailure.integrityMismatch),
@@ -475,6 +739,14 @@ void main() {
     expect(original.state, RestoreJournalState.rollbackFailed);
     final blocked = throwsA(isA<BackupException>()
         .having((e) => e.failure, 'failure', BackupFailure.restoreBlocked));
+    final live = await helper.database;
+    Future<List<Map<String, Object?>>> missingReview() =>
+        live.query('review_states',
+            where: 'question_id=?', whereArgs: ['no-review-yet']);
+    expect(await missingReview(), isEmpty);
+    await expectLater(
+        QuestionRepository.instance.getSubjectTreeIndex(), blocked);
+    expect(await missingReview(), isEmpty);
     final projects = ProjectService(
         repository: SqliteProjectRepository(databaseHelper: helper));
     await expectLater(
@@ -504,6 +776,35 @@ void main() {
       File(p.join(restoreRoot.path, 'journal', 'journal.json')).existsSync(),
       isTrue,
     );
+  });
+
+  test('maintenance drains an admitted subject-tree review repair', () async {
+    final db = await helper.database;
+    await db.delete('review_states');
+    final started = Completer<void>();
+    final release = Completer<void>();
+    final holding = db.transaction((txn) async {
+      started.complete();
+      await release.future;
+    });
+    await started.future;
+    final gate = BackupRestoreMutationGate.instance;
+    final read = QuestionRepository.instance.getSubjectTreeIndex();
+    final draining = gate.enterQuiescence();
+    try {
+      expect(gate.activeMutationCount, 1);
+      await expectLater(
+          QuestionRepository.instance.getSubjectTreeIndex(),
+          throwsA(isA<BackupException>().having(
+              (e) => e.failure, 'failure', BackupFailure.restoreBlocked)));
+    } finally {
+      release.complete();
+      await holding;
+    }
+    await read;
+    await draining;
+    expect(gate.activeMutationCount, 0);
+    expect((await db.query('review_states')).single['question_id'], 'q-1');
   });
 
   test(

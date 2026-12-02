@@ -89,11 +89,11 @@ final class BackupJournalStore {
       await _removeClearMarker();
     } on FileSystemException {
       // A generation-bound clear marker can safely outlive its cleanup.
-      // Only continue when there is no work left or a readable committed
-      // owner whose validation and cleanup will run again at startup.
+      // A completed owner can revalidate LIVE and retry its own cleanup.
       final remaining = await _readJournal();
       if (remaining != null &&
-          remaining.state != RestoreJournalState.committed) {
+          remaining.state != RestoreJournalState.committed &&
+          remaining.state != RestoreJournalState.rolledBack) {
         rethrow;
       }
     }

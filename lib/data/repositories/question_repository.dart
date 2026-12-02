@@ -970,7 +970,7 @@ class QuestionRepository
   }
 
   Future<SubjectTreeIndex> getSubjectTreeIndex() async {
-    return SubjectTreeIndex.fromRawTree(await _databaseHelper.getSubjectTree());
+    return SubjectTreeIndex.fromRawTree(await getSubjectTree());
   }
 
   Future<List<String>> getAvailableBanksAndFolders() async {
@@ -1106,7 +1106,9 @@ class QuestionRepository
   // ---------------------------------------------------------------------------
 
   Future<Map<String, List<Map<String, dynamic>>>> getSubjectTree() {
-    return _databaseHelper.getSubjectTree();
+    // The legacy tree reader repairs missing review states and folder tables.
+    return BackupRestoreMutationGate.instance
+        .runMutation(_databaseHelper.getSubjectTree);
   }
 
   @override
@@ -1740,7 +1742,7 @@ class QuestionRepository
   }
 
   Future<bool> _folderExists(String name) async {
-    await _databaseHelper.getSubjectTree();
+    await getSubjectTree();
     final db = await _databaseHelper.database;
     final customFolders = await db.query(
       'custom_folders',
