@@ -98,7 +98,7 @@ foreach ($pair in @(
 $observer = [regex]::Match($workflow, '(?ms)^  impact:\r?\n(.*?)(?=^  [a-z_]+:|\z)')
 Assert-True $observer.Success 'impact job exists'
 foreach ($script in @(
-    'ci_impact_test.py', 'ci_reuse_test.py', 'ci_gate_test.py',
+    'ci_impact_test.py', 'ci_reuse_test.py', 'ci_gate_test.py', 'tool/tests/verify_script_test.py',
     'tool/external/check_bootstrap_source.ps1', 'check_l1_windows_source.ps1 -SelfTest',
     'check_acceptance_readiness.ps1 -SelfTest', 'tool/ci/resolve_ci_impact.py --mode plan')) {
     Assert-True ($observer.Value.Contains($script)) "impact job executes $script"
@@ -115,6 +115,7 @@ Assert-True ($workflow.Contains('actions: read')) 'plan and evidence reads use r
 Assert-True (!$workflow.Contains('paths-ignore')) 'no workflow-level path filter bypasses required checks'
 $native = [regex]::Match($workflow, '(?ms)^  windows_native:\r?\n(.*?)(?=^  [a-z_]+:|\z)')
 foreach ($command in @(
+    'run: python -B tool/tests/verify_script_test.py',
     'run: ./windows/external_native/check_offline.ps1',
     'cmake -S windows/local_relay -B build/ci-local-relay -G "Visual Studio 17 2022" -A x64',
     'cmake --build build/ci-local-relay --config Debug --target shiroha_relay_native',
@@ -142,6 +143,14 @@ $arR2 = @(Get-ChildItem -LiteralPath (Join-Path $root 'test/application/capabili
     [IO.Path]::GetRelativePath($root, $_.FullName).Replace('\', '/')
 })
 foreach ($path in $arR2) { Assert-True ($paths -contains $path) "AR-R2 coverage missing: $path" }
+foreach ($path in @(
+    'test/data/repositories/ai_engine_repository_s0_concurrency_test.dart',
+    'test/data/credentials/secure_engine_credential_store_test.dart',
+    'test/data/credentials/legacy_engine_credential_migrator_test.dart',
+    'test/data/persistence/engine_credential_store_test.dart'
+)) {
+    Assert-True ($paths -contains $path) "S0 credential coverage missing: $path"
+}
 foreach ($path in @('test/application/agent/agent_turn_transcript_test.dart', 'test/application/agent/agent_r3_architecture_boundary_test.dart', 'test/application/agent/agent_runtime_test.dart')) {
     Assert-True ($paths -contains $path) "AR-R3 coverage missing: $path"
 }

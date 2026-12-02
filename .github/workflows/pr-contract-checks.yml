@@ -57,6 +57,9 @@ jobs:
         shell: pwsh
         run: ./tool/tests/ci_contract_timings_test.ps1
 
+      - name: Check full verification script exit codes
+        run: python3 -B tool/tests/verify_script_test.py
+
       - name: Check inactive bootstrap source boundary
         shell: pwsh
         run: ./tool/external/check_bootstrap_source.ps1
@@ -97,6 +100,8 @@ jobs:
       - name: Compile and inspect helper, run fake-only contracts
         shell: pwsh
         run: ./windows/external_native/check_offline.ps1
+      - name: Check full verification script exit codes on Windows
+        run: python -B tool/tests/verify_script_test.py
       - name: Compile local relay without loading the DLL
         shell: pwsh
         run: |

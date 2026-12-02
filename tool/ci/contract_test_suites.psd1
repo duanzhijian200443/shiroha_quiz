@@ -351,6 +351,11 @@
         'test/application/review/question_data_clear_all_exam_guard_test.dart',
         'test/services/import_pipeline/local_question_snapshot_test.dart',
         'test/local_snapshot_import_acceptance_test.dart',
-        'test/ui/snapshot_import_widget_test.dart'
+        'test/ui/snapshot_import_widget_test.dart',
+        # S0 credential contracts, one new suite per modulo shard.
+        'test/data/repositories/ai_engine_repository_s0_concurrency_test.dart',
+        'test/data/credentials/secure_engine_credential_store_test.dart',
+        'test/data/credentials/legacy_engine_credential_migrator_test.dart',
+        'test/data/persistence/engine_credential_store_test.dart'
     )
 }

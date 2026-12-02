@@ -8,6 +8,15 @@ the existing `index % 4` split. Support fixtures are not executable entries.
 Training/StudyActivity suites are standing coverage even when a PR changes only
 production code.
 
+The standing shards cover S0 credential input validation, secure-store failures,
+legacy migration and per-engine concurrency. The coverage check requires all four
+suites, and the shared manifest check rejects duplicate entries.
+
+The impact job runs `scripts/verify.ps1` with isolated Dart and Flutter stand-ins.
+The Windows native job repeats those cases in PowerShell 7 and Windows PowerShell.
+The full verifier reports warnings and infos, stops on a missing tool, and returns
+the first failing native exit code from format, analysis or tests.
+
 The coverage check reads that same manifest and limits inline workflow run
 blocks to 10,000 characters. This conservative budget leaves room for GitHub's
 interpolation expansion under its 21,000-character expression limit; growing
