@@ -375,6 +375,86 @@ void main() {
     expect(task.parsedData!.map((row) => row['standard_answer']), ['3', '2.5']);
   });
 
+  test('DOCX Review retains the question after an inline answer heading',
+      () async {
+    final task = await _reviewSyntheticDocx(manager, const [
+      '1. 第一题。',
+      'A. 甲',
+      'B. 乙',
+      '答案',
+      'A',
+      '2. 第二题。',
+      'A. 丙',
+      'B. 丁',
+      '解析',
+      '1. A',
+      '2. B',
+    ]);
+    final rows = task.parsedData!;
+    expect(rows.map((row) => row['q_num']), ['1', '2']);
+    expect(rows.map((row) => row['content']), ['第一题。', '第二题。']);
+    expect(rows.map((row) => row['options']), [
+      ['A. 甲', 'B. 乙'],
+      ['A. 丙', 'B. 丁'],
+    ]);
+    expect(rows.map((row) => row['standard_answer']), ['A', 'B']);
+  });
+
+  test('DOCX Review keeps compact decimal quantities in subjective keys',
+      () async {
+    final task = await _reviewSyntheticDocx(manager, const [
+      '1. 求色彩。',
+      '2. 求五厘米的一半。',
+      '参考答案',
+      '1 蓝色',
+      '2.2.5厘米 解析：五厘米除以二。',
+    ]);
+    expect(task.parsedData!.map((row) => row['q_num']), ['1', '2']);
+    expect(
+        task.parsedData!.map((row) => row['standard_answer']), ['蓝色', '2.5厘米']);
+  });
+
+  test('DOCX Review keeps a compact choice followed by a prose explanation',
+      () async {
+    final task = await _reviewSyntheticDocx(manager, const [
+      '1. 请选择。',
+      'A. 甲',
+      'B. 乙',
+      '2. 缺答。',
+      '3. 求解。',
+      '参考答案',
+      '1B 由题意可知只有乙满足条件。',
+      '3. x = 4 解析：化简如下。',
+      '2A = 8',
+    ]);
+    expect(task.parsedData!.map((row) => row['q_num']), ['1', '2', '3']);
+    expect(task.parsedData!.map((row) => row['standard_answer']),
+        ['B', '', 'X = 4']);
+  });
+
+  test(
+      'DOCX Review preserves all four rows in a mixed key with two derivations',
+      () async {
+    final task = await _reviewSyntheticDocx(manager, const [
+      '1. 请选择。',
+      'A. 甲',
+      'B. 乙',
+      '2. 缺答。',
+      '3. 求五的一半。',
+      '4. 求变量。',
+      '参考答案',
+      '1B，理由：由图可得。',
+      '3.2.5 解析：折半。',
+      '4. x = 4 解析：化简如下。',
+      '2x = 8',
+      '2 : 3 = 4 : 6',
+    ]);
+    final rows = task.parsedData!;
+    expect(rows.map((row) => row['q_num']), ['1', '2', '3', '4']);
+    expect(
+        rows.map((row) => row['standard_answer']), ['B', '', '2.5', 'X = 4']);
+  });
+
   test('DOCX Review prefers objective keys and rejects unsafe subjective text',
       () async {
     final task = await _reviewSyntheticDocx(manager, [

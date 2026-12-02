@@ -9,7 +9,7 @@ class AnswerBlockMatcher {
   );
 
   static final RegExp _numberPrefix = RegExp(
-    r'^\s*(?:第\s*)?(?<number>\d{1,3})(?!\d)\s*'
+    r'^\s*(?:第\s*)?(?<number>\d{1,3})(?!\d)(?<gap>\s*)'
     r'(?:(?<marker>题|[、:：.．])(?<spacing>\s*))?'
     r'(?:(?<label>正确答案|答案)\s*)?[:：]?\s*',
   );
@@ -18,20 +18,22 @@ class AnswerBlockMatcher {
     r'^([A-DＡ-Ｄ]{1,4}|[√×]|对|错|正确|错误)(?=[\s，,。．.;；]|$)',
   );
 
-  // A compact choice may end at punctuation regardless of the wording of its note.
+  // Ordinary prose, in any language, may follow a separated choice token.
   static final RegExp _compactChoiceTail = RegExp(
-    r'^\s*(?:$|[，,。;；]|[.．](?![0-9０-９])|[\p{L}]+\s*[:：]|解析|分析|详解|因为|所以|本题|考查)',
+    r'^\s*(?:$|[，,。;；]|[.．](?![0-9０-９])|\p{L})',
     unicode: true,
   );
+  static final RegExp _optionLine = RegExp(r'^[（(]?([A-BＡ-Ｂ])(?:[)）.．、])\s*\S');
   static final RegExp _noteContent = RegExp(r'[^\s，,。．.;；]');
+  static final RegExp _variableRelation =
+      RegExp(r'^\s*\p{L}\s*[=＝+\-−*/×÷^]', unicode: true);
   static final RegExp _inlineExplanation = RegExp(
     r'\s+(?:解析|分析|详解)\s*[:：]',
   );
   static final RegExp _explanationLine = RegExp(
     r'^\s*(?:解析|分析|详解)\s*(?:[:：]|$)',
   );
-  static final RegExp _numericLiteral =
-      RegExp(r'^[0-9０-９]+(?:[.．][0-9０-９]+)?$');
+  static final RegExp _decimalAnswer = RegExp(r'^[0-9０-９]+[.．][0-9０-９]');
   static final RegExp _startsWithDigit = RegExp(r'^[0-9０-９]');
   static final RegExp _equality = RegExp(r'[=＝]');
 
@@ -48,64 +50,40 @@ class AnswerBlockMatcher {
       );
     }
 
-    // A standalone 解析 may head a legacy answer key, or introduce notes
-    // inside an explicit answer key. Keep the latter with its parent section.
-    final candidates = [
-      ...matches.reversed.where((m) => m[1] != '解析'),
-      ...matches.reversed.where((m) => m[1] == '解析'),
-    ];
-    for (final match in candidates) {
-      final answerTextCandidate = rawText.substring(match.start);
-      final questionTextCandidate = rawText.substring(0, match.start).trim();
-
-      final choiceAnswers = <int, String>{};
-      final subjectiveAnswers = <int, String>{};
-      var inExplanation = false;
-      for (final line in LineSplitter.split(answerTextCandidate).skip(1)) {
-        if (_explanationLine.hasMatch(line)) {
-          // With no preceding item, this standalone heading owns its own key.
-          if (_answerStart.hasMatch(line) &&
-              choiceAnswers.isEmpty &&
-              subjectiveAnswers.isEmpty) {
-            break;
-          }
-          inExplanation = true;
-          continue;
-        }
-        final prefix = _numberPrefix.firstMatch(line);
-        if (prefix == null) continue;
-        final number = int.parse(prefix.namedGroup('number')!);
-        final hasNumberMarker = prefix.namedGroup('marker') != null ||
-            prefix.namedGroup('label') != null;
-        final value = line.substring(prefix.end).trim();
-        final choice = _choiceAnswer.firstMatch(value);
-        if (choice != null &&
-            (hasNumberMarker ||
-                _compactChoiceTail.hasMatch(value.substring(choice.end)))) {
-          choiceAnswers[number] = choice.group(1)!;
-          inExplanation = _noteContent.hasMatch(value.substring(choice.end));
-          continue;
-        }
-        if (!hasNumberMarker) continue;
-        final note = _inlineExplanation.firstMatch(value);
-        final answer = value.substring(0, note?.start).trim();
-        if (_isSafeSubjectiveAnswer(answer) &&
-            _startsSubjectiveItem(prefix, answer,
-                inExplanation: inExplanation, hasNote: note != null)) {
-          subjectiveAnswers[number] = answer;
-          inExplanation = note != null;
-        }
+    _AnswerKey? current;
+    _AnswerKey? lastValid;
+    for (var i = 0; i < matches.length; i++) {
+      final heading = matches[i];
+      final end =
+          i + 1 < matches.length ? matches[i + 1].start : rawText.length;
+      final lines = LineSplitter.split(rawText.substring(heading.end, end))
+          .map((line) => line.trim())
+          .where((line) => line.isNotEmpty)
+          .toList();
+      // Evidence for a heading comes only from its own section. A later
+      // question invalidates every proposed cut before it.
+      final nestedNote =
+          heading[1] == '解析' && current != null && current.ownsFollowingNote;
+      if (_containsQuestionBody(lines, nestedNote: nestedNote)) {
+        current = null;
+        lastValid = null;
+        continue;
       }
-
-      // 同号冲突时优先采用选择/判断答案；其他题号仍保留安全的短答案。
-      final answers = {...subjectiveAnswers, ...choiceAnswers};
-      if (answers.isNotEmpty) {
-        return (
-          questionBodyText: questionTextCandidate,
-          answers: answers,
-          answerBlockText: answerTextCandidate,
-        );
+      final key = nestedNote ? current : _AnswerKey(heading.start);
+      current = key;
+      key.inExplanation = nestedNote;
+      for (var j = 0; j < lines.length; j++) {
+        final accepted = _readEntry(lines[j], key);
+        if (j == 0 && accepted) key.ownsFollowingNote = true;
       }
+      if (key.hasAnswers) lastValid = key;
+    }
+    if (lastValid != null) {
+      return (
+        questionBodyText: rawText.substring(0, lastValid.start).trim(),
+        answers: lastValid.answers,
+        answerBlockText: rawText.substring(lastValid.start),
+      );
     }
 
     // 没有可用答案时保留正文。
@@ -114,6 +92,75 @@ class AnswerBlockMatcher {
       answers: const <int, String>{},
       answerBlockText: ''
     );
+  }
+
+  bool _containsQuestionBody(List<String> lines, {required bool nestedNote}) {
+    if (lines.isEmpty) return false;
+    final firstChoice = _choiceAnswer.firstMatch(lines.first);
+    if (!nestedNote &&
+        firstChoice != null &&
+        firstChoice.end == lines.first.length) {
+      return true; // A standalone answer belongs to the preceding question.
+    }
+    var possibleStem = false;
+    var sawOptionA = false;
+    for (final line in lines) {
+      final prefix = _numberPrefix.firstMatch(line);
+      if (prefix != null) {
+        final value = line.substring(prefix.end);
+        possibleStem = !_choiceAnswer.hasMatch(value) &&
+            !_inlineExplanation.hasMatch(value);
+        sawOptionA = false;
+      } else if (_explanationLine.hasMatch(line)) {
+        possibleStem = false;
+      } else if (possibleStem) {
+        final option = _optionLine.firstMatch(line)?[1];
+        if (option == 'A' || option == 'Ａ') sawOptionA = true;
+        if (sawOptionA && (option == 'B' || option == 'Ｂ')) return true;
+      }
+    }
+    return false;
+  }
+
+  bool _readEntry(String line, _AnswerKey key) {
+    if (_explanationLine.hasMatch(line)) {
+      key.inExplanation = true;
+      return false;
+    }
+    final prefix = _numberPrefix.firstMatch(line);
+    if (prefix == null) return false;
+    final number = int.parse(prefix.namedGroup('number')!);
+    final hasMarker = prefix.namedGroup('marker') != null ||
+        prefix.namedGroup('label') != null;
+    final value = line.substring(prefix.end).trim();
+    final choice = _choiceAnswer.firstMatch(value);
+    if (choice != null) {
+      final tail = value.substring(choice.end);
+      if (hasMarker ||
+          (_compactChoiceTail.hasMatch(tail) &&
+              !(key.inExplanation && _variableRelation.hasMatch(tail)))) {
+        key.choices[number] = choice[1]!;
+        key.inExplanation = _noteContent.hasMatch(tail);
+        return true;
+      }
+    }
+    final note = _inlineExplanation.firstMatch(value);
+    final answer = value.substring(0, note?.start).trim();
+    if (!_isSafeSubjectiveAnswer(answer)) return false;
+    if (!hasMarker) {
+      // The legacy all-subjective layout also used a space after the number.
+      // Its weaker boundary cannot establish a mixed-key answer or end a note.
+      if (prefix.namedGroup('gap') == '' || key.inExplanation) return false;
+    } else {
+      if (!_startsSubjectiveItem(prefix, answer,
+          inExplanation: key.inExplanation, hasNote: note != null)) {
+        return false;
+      }
+      key.subjective[number] = answer;
+    }
+    key.allSubjective[number] = answer;
+    key.inExplanation = note != null;
+    return true;
   }
 
   bool _startsSubjectiveItem(RegExpMatch prefix, String answer,
@@ -125,8 +172,9 @@ class AnswerBlockMatcher {
         _startsWithDigit.hasMatch(answer)) {
       // In a derivation, a single decimal such as 2.5 has no item boundary.
       // In 2.2.5 the first dot separates the number from a whole decimal answer.
-      return _numericLiteral.hasMatch(answer) &&
-          (!inExplanation || hasNote || answer.contains(RegExp(r'[.．]')));
+      return hasNote ||
+          _decimalAnswer.hasMatch(answer) ||
+          (!inExplanation && !_equality.hasMatch(answer));
     }
     if (inExplanation && !hasNote && (marker == ':' || marker == '：')) {
       // A bare ratio equation continues the preceding note. Ordinary numeric
@@ -148,4 +196,18 @@ class AnswerBlockMatcher {
     }
     return true;
   }
+}
+
+class _AnswerKey {
+  _AnswerKey(this.start);
+  final int start;
+  final choices = <int, String>{};
+  final subjective = <int, String>{};
+  final allSubjective = <int, String>{};
+  bool inExplanation = false;
+  bool ownsFollowingNote = false;
+
+  bool get hasAnswers => choices.isNotEmpty || allSubjective.isNotEmpty;
+  Map<int, String> get answers =>
+      choices.isEmpty ? allSubjective : {...subjective, ...choices};
 }

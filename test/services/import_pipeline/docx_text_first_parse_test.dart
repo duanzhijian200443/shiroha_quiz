@@ -5,6 +5,51 @@ import 'package:shiroha_quiz/services/import_pipeline/text_question_regionizer.d
 
 void main() {
   group('AnswerBlockMatcher Tests', () {
+    test('每个标题只用本段证据，题内答案和选项行保留在题干中', () {
+      const body = '1. 第一题。\nA. 甲\nB. 乙\n答案\nA\n'
+          '2. 第二题？\n（Ａ）丙\n（Ｂ）丁';
+      const matcher = AnswerBlockMatcher();
+      for (final heading in ['解析', '参考答案', '答案及解析']) {
+        final split = matcher.splitAnswerBlock('$body\n$heading\n1A\n2B');
+        expect(split.questionBodyText, body);
+        expect(split.answers, {1: 'A', 2: 'B'});
+      }
+      final inlineOnly = matcher.splitAnswerBlock(body);
+      expect(inlineOnly.questionBodyText, body);
+      expect(inlineOnly.answers, isEmpty);
+    });
+
+    test('纯主观旧格式与混合键采用各自的编号边界', () {
+      const matcher = AnswerBlockMatcher();
+      const quantity = '2.2.5厘米 解析：折半。';
+      final pure = matcher.splitAnswerBlock('题干\n参考答案\n1 蓝色\n$quantity');
+      expect(pure.answers, {1: '蓝色', 2: '2.5厘米'});
+      final mixed = matcher.splitAnswerBlock('题干\n参考答案\n1 蓝色\n$quantity\n3B');
+      expect(mixed.answers, {2: '2.5厘米', 3: 'B'});
+      final derivation =
+          matcher.splitAnswerBlock('题干\n参考答案\n3. x = 4 解析：折半。\n1 蓝色\n2.5厘米');
+      expect(derivation.answers, {3: 'x = 4'});
+    });
+
+    test('紧凑答案支持单位、普通说明和标点，保留数学表达式的归属', () {
+      const matcher = AnswerBlockMatcher();
+      for (final entry in ['1.2.5厘米', '1.2.5 kg', '1.5米', '1. 2.5 m²']) {
+        final split = matcher.splitAnswerBlock('题干\n答案\n$entry');
+        expect(split.answers[1], entry.substring(2).trim());
+      }
+      for (final entry in [
+        '1B 根据图示可得。',
+        '1B 图中成立',
+        '1B 由题意可知。',
+        '1B Ordinary prose.',
+        '1B，任意说明。'
+      ]) {
+        final split =
+            matcher.splitAnswerBlock('题干\n答案\n$entry\n3. x = 4 解析：说明。\n2A = 8');
+        expect(split.answers, {1: 'B', 3: 'x = 4'});
+      }
+    });
+
     test('主观项要求明确题号，系数、小数和推导续行不产生跨题答案', () {
       const matcher = AnswerBlockMatcher();
       for (final line in [
@@ -18,6 +63,7 @@ void main() {
         '2 ： x ＝ 4 ： y',
         '2 × 4 = 8',
         '2A = 8',
+        '2A x = 8',
         '2A .5 = 8',
         '2 + 6 = 8',
         r'2\sqrt{x} = 8',
