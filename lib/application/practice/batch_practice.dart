@@ -13,6 +13,16 @@ typedef BatchPracticeCandidate = ({
 
 enum BatchPracticePhase { answering, review, completed }
 
+typedef BatchPracticeSummary = ({
+  String id,
+  int filterType,
+  BatchPracticePhase phase,
+  int total,
+  int answered,
+  int invalid,
+  int pending,
+});
+
 enum BatchPracticeOutcome { correct, incorrect, unanswered, invalid }
 
 enum BatchRecapSourceIssue { modified, deleted, unreadable }
@@ -142,7 +152,9 @@ final class BatchPracticeSession {
 }
 
 abstract interface class BatchPracticeStore {
-  Future<BatchPracticeSession?> load(String bank, int filter);
+  Future<List<BatchPracticeSummary>> listUnfinished(String bank);
+  Future<BatchPracticeSession?> load(String bank, int filter,
+      {String? unfinishedId});
   Future<BatchPracticeRecap?> readRecap(String sessionId, {int? position});
   Future<BatchPracticeSession> start(String bank, int filter,
       List<BatchPracticeCandidate> questions, PracticePreferences preferences,
@@ -191,6 +203,15 @@ class BatchPracticeCommand {
         if (saved != null) return saved;
         return _start(bank, filter);
       });
+
+  Future<List<BatchPracticeSummary>> listUnfinished(String bank) =>
+      _store.listUnfinished(bank);
+
+  /// Opening the chosen round can reconcile source invalidations. It cannot
+  /// select questions, start a round or read a replacement at the same filter.
+  Future<BatchPracticeSession?> resumeUnfinished(
+          String bank, int? filter, String id) =>
+      _mutate(() => _store.load(bank, filter ?? -1, unfinishedId: id));
 
   /// Reads only a completed round with this identity. A missing round stays missing.
   Future<BatchPracticeRecap?> readRecap(String sessionId, {int? position}) =>

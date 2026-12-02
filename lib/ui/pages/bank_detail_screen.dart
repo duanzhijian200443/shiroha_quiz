@@ -3,6 +3,7 @@ import '../dependencies/answer_completion_dependencies_scope.dart';
 import 'package:flutter/material.dart';
 import 'practice_page.dart';
 import 'batch_practice_page.dart';
+import '../../application/practice/batch_practice.dart';
 import '../../application/study_activity/study_activity_contracts.dart';
 import '../../domain/study_activity/study_activity_values.dart';
 import '../study_activity/study_activity_route_binding.dart';
@@ -43,8 +44,65 @@ class BankDetailScreen extends StatefulWidget {
   State<BankDetailScreen> createState() => _BankDetailScreenState();
 }
 
-class _BankDetailScreenState extends State<BankDetailScreen> {
+class _BankDetailScreenState extends State<BankDetailScreen>
+    with WidgetsBindingObserver {
   bool _batch = false;
+  bool _practiceOpen = false;
+  int _queryGeneration = 0;
+  List<BatchPracticeSummary> _unfinished = const [];
+  bool _summaryFailed = false;
+
+  Future<void> _queryUnfinished() async {
+    final generation = ++_queryGeneration;
+    final command = widget.practiceCommands?.batch;
+    if (command == null) return;
+    try {
+      final rounds = await command.listUnfinished(widget.bankName);
+      if (!mounted || generation != _queryGeneration) return;
+      setState(() {
+        _unfinished = rounds;
+        _summaryFailed = false;
+      });
+    } catch (_) {
+      if (!mounted || generation != _queryGeneration) return;
+      setState(() {
+        _unfinished = const [];
+        _summaryFailed = true;
+      });
+    }
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _queryUnfinished();
+  }
+
+  @override
+  void didUpdateWidget(BankDetailScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.bankName != widget.bankName ||
+        oldWidget.practiceCommands?.batch != widget.practiceCommands?.batch) {
+      _unfinished = const [];
+      _summaryFailed = false;
+      _queryUnfinished();
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && !_practiceOpen) {
+      _queryUnfinished();
+    }
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
   QuestionBankMutationCommand get _questionBankMutation =>
       widget.questionBankMutation ??
       QuestionBankMutationCommand(_requireQuestionBankMutationPersistence);
@@ -58,31 +116,71 @@ class _BankDetailScreenState extends State<BankDetailScreen> {
     return port;
   }
 
-  void _startPractice(BuildContext context, int? filterType) {
-    if (_batch) {
-      final command = widget.practiceCommands?.batch;
-      if (command == null) return;
-      Navigator.of(context).push(MaterialPageRoute<void>(
-          builder: (_) => BatchPracticePage(
-              bankName: widget.bankName,
-              filterType: filterType,
-              command: command)));
-      return;
+  Future<void> _startPractice(BuildContext context, int? filterType,
+      {String? resumeId}) async {
+    if (_practiceOpen) return;
+    final bank = widget.bankName;
+    final commands = widget.practiceCommands;
+    final batch = _batch || resumeId != null;
+    if (batch && commands?.batch == null) return;
+    _practiceOpen = true;
+    try {
+      if (batch) {
+        final result = await Navigator.of(context).push<bool>(MaterialPageRoute(
+            builder: (_) => BatchPracticePage(
+                bankName: bank,
+                filterType: filterType,
+                resumeSessionId: resumeId,
+                command: commands!.batch!)));
+        if (result == false && context.mounted && widget.bankName == bank) {
+          ScaffoldMessenger.of(context)
+              .showSnackBar(const SnackBar(content: Text('该轮练习已结束、被替换或清除。')));
+        }
+      } else {
+        await Navigator.of(context).push<void>(MaterialPageRoute(
+            builder: (_) => PracticePage(
+                  bankImmediatePractice: true,
+                  studyActivity: StudyActivityRouteDescriptor(
+                      scene: StudyActivityScene.ordinaryPractice,
+                      context: StudyActivityContext(bankName: bank)),
+                  bankName: bank,
+                  filterType: filterType,
+                  practiceCommands: commands,
+                )));
+      }
+    } finally {
+      _practiceOpen = false;
+      if (mounted) await _queryUnfinished();
     }
-    Navigator.push(
-      context,
-      MaterialPageRoute(
-        builder: (context) => PracticePage(
-          bankImmediatePractice: true,
-          studyActivity: StudyActivityRouteDescriptor(
-              scene: StudyActivityScene.ordinaryPractice,
-              context: StudyActivityContext(bankName: widget.bankName)),
-          bankName: widget.bankName,
-          filterType: filterType,
-          practiceCommands: widget.practiceCommands,
-        ),
-      ),
-    );
+  }
+
+  Widget _resumeCard(BuildContext context, BatchPracticeSummary round) {
+    final filter = switch (round.filterType) {
+      -1 => '全类型',
+      0 => '选择题',
+      1 => '多选题',
+      2 => '填空题',
+      3 => '简答题',
+      _ => throw StateError('未知练习题型'),
+    };
+    final reviewing = round.phase == BatchPracticePhase.review;
+    final valid = round.total - round.invalid;
+    final progress = switch (round.phase) {
+      BatchPracticePhase.answering when valid == 0 => '没有有效题目',
+      BatchPracticePhase.answering => '已保存作答 ${round.answered} / $valid 题',
+      _ when round.pending == 0 => '待处理 0 题，可确认结算',
+      _ => '待处理 ${round.pending} 题',
+    };
+    return _BankDetailActionCard(
+        key: ValueKey('bank-resume-${round.id}'),
+        icon: reviewing ? Icons.fact_check_outlined : Icons.edit_note,
+        title: '$filter · ${reviewing ? '继续审阅' : '继续作答'}',
+        subtitle: round.invalid == 0
+            ? progress
+            : '$progress · 已失效 ${round.invalid} 题',
+        onTap: () => _startPractice(
+            context, round.filterType == -1 ? null : round.filterType,
+            resumeId: round.id));
   }
 
   void _confirmDelete(BuildContext context) {
@@ -158,6 +256,19 @@ class _BankDetailScreenState extends State<BankDetailScreen> {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           _BankDetailHeader(bankName: widget.bankName),
+                          if (_summaryFailed)
+                            TextButton.icon(
+                                onPressed: _queryUnfinished,
+                                icon: const Icon(Icons.refresh),
+                                label: const Text('重新读取未完成练习')),
+                          if (_unfinished.isNotEmpty) ...[
+                            Text('未完成的集中答题',
+                                style: Theme.of(context).textTheme.titleLarge),
+                            const SizedBox(height: 12),
+                            for (final round in _unfinished)
+                              _resumeCard(context, round),
+                            const SizedBox(height: DesignTokens.sectionGap),
+                          ],
                           const _BankDetailSection(
                               title: '开始练习', subtitle: '智能规划，高效提升'),
                           if (widget.practiceCommands?.batch != null)

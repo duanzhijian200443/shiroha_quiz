@@ -99,6 +99,19 @@ the answers. Reopening a session restores its phase and position. Starting a
 new round explicitly replaces a completed session. Profile’s explicit global
 question-data purge clears sessions and answers in its guarded transaction.
 
+Bank detail lists its unfinished concentrated rounds above the practice launch
+controls, in filter order. An answering round shows saved answers among valid
+positions; persisted invalid positions are counted separately. A review round
+shows how many valid answered positions still need a final decision or required
+manual grade. A round ready for confirmation remains available until settlement.
+The summary reads stored session metadata and aggregate item counts only.
+
+Selecting a round verifies its ID, bank, filter and unfinished phase together,
+then resumes its latest position, answers, settings and judging state. A
+completed, replaced or removed round returns to a refreshed bank detail.
+Entering the detail, returning from practice and resuming the app refresh the
+list. Only the latest query for the displayed bank supplies its entries.
+
 When saving an edit encounters a newer session revision or an unavailable
 source question, the screen keeps its latest local input, including a cleared
 answer or changed selections. The user can select and copy this input and
