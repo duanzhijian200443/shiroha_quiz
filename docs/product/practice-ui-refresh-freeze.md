@@ -59,8 +59,12 @@ Opening a page, opening the answer card and changing position do not generate
 variants. Only the explicit More action starts one request; another request is
 blocked while it is pending. Missing dependencies, failed generation and
 rejected results leave the practice list unchanged. A result arriving after the
-page closes is ignored. The legacy immediate surface may append a successful
-preview to its in-memory queue. The formal immediate mode in `BatchPracticePage`
+page closes is ignored, including an accepted route exit while its reverse
+transition still keeps the page mounted. Neither successful nor failed late
+results may publish feedback or change the queue. Cancelling an exit keeps the
+page active and preserves normal result handling. The legacy immediate surface
+may append a successful preview to its in-memory queue. The formal immediate
+mode in `BatchPracticePage`
 opens a separate preview route and retains its saved item list. The existing
 mode-specific action availability is unchanged. Generation and discard do not
 write questions, attempts, review logs or scheduling; only explicit 收入题库

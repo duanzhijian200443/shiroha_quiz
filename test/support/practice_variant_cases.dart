@@ -11,6 +11,7 @@ import 'package:shiroha_quiz/application/answers/ai_answer_entry_guard.dart';
 import 'package:shiroha_quiz/application/answers/ai_answer_generation.dart';
 import 'package:shiroha_quiz/application/answers/ai_answer_provider.dart';
 import 'package:shiroha_quiz/application/exam/exam_mutation_command.dart';
+import 'package:shiroha_quiz/application/practice/immediate_practice.dart';
 import 'package:shiroha_quiz/application/practice/practice_session_mutation_command.dart';
 import 'package:shiroha_quiz/application/practice/practice_variant_preview.dart';
 import 'package:shiroha_quiz/application/practice/record_answer_attempt_command.dart';
@@ -119,6 +120,7 @@ class _Writes extends Fake
         AnswerAttemptPersistencePort {
   final saved = <Map<String, dynamic>>[];
   final attempts = <AnswerAttempt>[];
+  ImmediatePracticeCommand? immediate;
   @override
   Future<void> savePreviewQuestion(Map<String, dynamic> question) async =>
       saved.add(Map.of(question));
@@ -127,10 +129,32 @@ class _Writes extends Fake
       attempts.add(attempt);
 
   PracticeCommandDependencies get commands => PracticeCommandDependencies(
+      immediate: immediate,
       questionMutation: QuestionMutationCommand(this),
       questionWriteMutation: QuestionWriteMutationCommand(this),
       practiceSessionMutation: PracticeSessionMutationCommand(this),
       recordAttempt: RecordAnswerAttemptCommand(this));
+}
+
+class _FailingDraftStore extends Fake implements PracticeConfirmationStore {
+  int saveAttempts = 0;
+  @override
+  Future<PracticePreferences> preferences() async =>
+      (strategy: PracticeStrategy.self, manualRating: false);
+  @override
+  Future<PendingPracticeAnswer?> pending(String bank, int filterType) async =>
+      null;
+  @override
+  Future<void> save(PendingPracticeAnswer answer) async {
+    saveAttempts++;
+    throw StateError('synthetic draft save failure');
+  }
+}
+
+class _VariantTestRoute extends MaterialPageRoute<void> {
+  _VariantTestRoute({required super.builder});
+  @override
+  Duration get reverseTransitionDuration => const Duration(seconds: 1);
 }
 
 TypedPersistedQuestion _typed({bool empty = false}) => TypedPersistedQuestion(
@@ -323,6 +347,102 @@ void practiceVariantCases() {
         expect(ReviewEngineService().popNextQuestion(), isNull);
         expect(tester.takeException(), isNull);
       });
+    }
+
+    for (final lifecycle in ['active', 'exiting', 'cancelled-exit']) {
+      for (final succeeds in [true, false]) {
+        testWidgets(
+            'immediate variant route lifecycle $lifecycle ${succeeds ? 'success' : 'failure'}',
+            (tester) async {
+          final reply = Completer<Question?>();
+          final llm = OfflineVariantLlm()..respond = (_) => reply.future;
+          final draftStore = _FailingDraftStore();
+          final writes = _Writes();
+          if (lifecycle == 'cancelled-exit') {
+            writes.immediate = ImmediatePracticeCommand(draftStore);
+          }
+          ReviewEngineService().initPreparedStudySession([_typed()]);
+          late _VariantTestRoute route;
+          await tester.pumpWidget(variantDependencies(
+              llm: llm,
+              child: MaterialApp(
+                  home: Builder(
+                      builder: (context) => Scaffold(
+                          body: TextButton(
+                              onPressed: () {
+                                route = _VariantTestRoute(
+                                    builder: (_) => PracticePage(
+                                        bankName: '实际来源题库',
+                                        bankImmediatePractice:
+                                            lifecycle == 'cancelled-exit',
+                                        usePreparedStudySession: true,
+                                        practiceCommands: writes.commands));
+                                Navigator.of(context).push(route);
+                              },
+                              child: const Text('打开旧即时练习')))))));
+          await _tap(tester, find.text('打开旧即时练习'));
+          final state = tester.state(find.byType(PracticePage));
+          expect(route.isActive, isTrue);
+          await _tap(tester, find.byTooltip('更多操作'));
+          await tester.tap(find.text('生成变种题'));
+          await tester.pump(const Duration(milliseconds: 400));
+          expect(llm.sources, hasLength(1));
+
+          if (lifecycle == 'cancelled-exit') {
+            await tester.enterText(find.byType(TextField), '未保存的作答');
+            await tester.pump();
+          }
+          if (lifecycle != 'active') {
+            await tester.tap(find.byTooltip('退出练习'));
+            await tester.pump();
+            await tester.pump(const Duration(milliseconds: 50));
+            if (lifecycle == 'cancelled-exit') {
+              expect(find.text('本次修改尚未保存'), findsOneWidget);
+              await tester.tap(find.text('返回重试'));
+              await tester.pump();
+              await tester.pump(const Duration(milliseconds: 400));
+              expect(draftStore.saveAttempts, 2);
+            }
+          }
+          // A real accepted pop has begun its reverse animation, but dispose
+          // has not happened. Replacing the widget tree cannot prove this case.
+          expect(state.mounted, isTrue);
+          expect(route.isActive, lifecycle != 'exiting');
+          if (succeeds) {
+            reply.complete(variantPreview);
+          } else {
+            reply.completeError(StateError('synthetic provider failure'));
+          }
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 20));
+          expect(state.mounted, isTrue);
+          final queued = ReviewEngineService().popNextQuestion();
+          final snacks = find.byType(SnackBar, skipOffstage: false);
+          if (lifecycle == 'exiting') {
+            expect(queued, isNull);
+            expect(snacks, findsNothing);
+          } else {
+            expect(queued?.storageId, succeeds ? 'preview_new' : null);
+            expect(find.byType(SnackBar), findsOneWidget);
+            expect(find.textContaining(succeeds ? '变种题生成成功' : 'AI 调用失败'),
+                findsOneWidget);
+          }
+          expect(ReviewEngineService().popNextQuestion(), isNull);
+          expect(writes.saved, isEmpty);
+          expect(writes.attempts, isEmpty);
+          expect(llm.sources, hasLength(1));
+          await tester.pumpAndSettle();
+          if (lifecycle == 'exiting') {
+            expect(state.mounted, isFalse);
+            expect(find.text('打开旧即时练习'), findsOneWidget);
+            expect(find.byType(PracticePage), findsNothing);
+            expect(snacks, findsNothing);
+          } else {
+            expect(route.isCurrent, isTrue);
+          }
+          expect(tester.takeException(), isNull);
+        });
+      }
     }
 
     testWidgets('pending immediate request is unique and ignored after close',
