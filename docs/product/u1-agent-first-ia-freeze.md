@@ -140,8 +140,9 @@ These are local layout decisions, not a second appearance or navigation system.
 
 Resizing an active workspace preserves its mounted page and input state. Folding
 the global Sidebar must not discard an unsent Assistant draft or replace an open
-desktop File Library destination with the conversation. A desktop destination
-retained in compact space exposes a return-to-Assistant action; ordinary mobile
+desktop File Library destination with the conversation. Each desktop destination
+exposes a return-to-Assistant action at both widths. Returning restores the
+current conversation, its unsent input and any active turn's stop control. Mobile
 drawer entries continue to use their existing full-screen routes. The registered
 global drawer remains valid while parent and child width observations update.
 
@@ -225,6 +226,9 @@ ConversationScope
 - A send binds its draft or persisted Conversation, scope, attachments and
   per-turn file approval when the user presses Send. From the settings check
   through generation, the header and Sidebar keep that selection fixed.
+  An accepted send supersedes outstanding history opens, including after a
+  configuration failure. For a persisted Conversation, sending waits for the
+  user's attachment edits to finish before accepting another click.
   Browsing the File Library and expanding a Learning Space remain available.
 - Explicit File attachments are separate from conversation scope and from
   Project/Folder membership. Bank attachments remain deferred until stable Bank

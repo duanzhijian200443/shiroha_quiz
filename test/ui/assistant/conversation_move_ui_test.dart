@@ -61,6 +61,8 @@ final class _AgentProfiles implements AgentProfileCatalogPort {
 
 final class _MockConversationRepository extends Fake
     implements ConversationRepositoryPort {
+  final attachableFiles = <ConversationFileRef>[];
+  Completer<void>? attachGate;
   final Map<String, Conversation> conversations = <String, Conversation>{};
   final Map<String, List<ConversationMessage>> messagesByConv =
       <String, List<ConversationMessage>>{};
@@ -134,7 +136,20 @@ final class _MockConversationRepository extends Fake
   @override
   Future<List<ConversationFileRef>> listAttachableFiles(
           {required int limit}) async =>
-      const <ConversationFileRef>[];
+      attachableFiles;
+
+  @override
+  Future<AppendFileResult> attachFile({
+    required String conversationId,
+    required String fileId,
+    required DateTime attachedAt,
+  }) async {
+    if (attachGate != null) await attachGate!.future;
+    return AppendFileResult(
+        conversation: conversations[conversationId]!,
+        file: attachableFiles.singleWhere((file) => file.fileId == fileId),
+        attached: true);
+  }
 
   @override
   Future<List<Conversation>> listRecentConversations(
@@ -262,6 +277,36 @@ void main() {
       ),
     );
   }
+
+  testWidgets(
+      'persisted attachment edit leaves input editable and gates the Send button',
+      (tester) async {
+    final created = await convService.startWithUserMessage(
+        scope: ConversationScope.global(), content: 'history');
+    await convController.openConversation(created.conversation.conversationId);
+    convRepo.attachableFiles.add(const ConversationFileRef(
+        fileId: 'notes',
+        displayName: 'Notes',
+        mimeType: 'text/plain',
+        sizeBytes: 1));
+    convRepo.attachGate = Completer<void>();
+    await tester.pumpWidget(buildApp());
+    await tester.tap(find.byKey(const ValueKey('u1-ux0-add-context')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('c0-context-file-notes')));
+    await tester.pumpAndSettle();
+    final send = find.byKey(const ValueKey('u1-ux0-send'));
+    expect(tester.widget<IconButton>(send).onPressed, isNull);
+    final composer = find.byKey(const ValueKey('u1-ux0-composer'));
+    await tester.enterText(composer, 'wait for notes');
+    convRepo.attachGate!.complete();
+    await tester.pumpAndSettle();
+    expect(tester.widget<IconButton>(send).onPressed, isNotNull);
+    expect(
+        tester.widget<TextField>(composer).controller!.text, 'wait for notes');
+    expect(convController.selectedFiles.single.fileId, 'notes');
+    expect(convController.retrievalApprovedForNextTurn, isFalse);
+  });
 
   testWidgets(
       'pending send keeps the composer and disables conversation switches in the drawer',

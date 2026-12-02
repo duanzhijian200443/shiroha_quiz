@@ -142,6 +142,10 @@ class _AssistantWorkspaceShellState extends State<AssistantWorkspaceShell> {
       ..showSnackBar(SnackBar(content: Text(message)));
   }
 
+  void _returnToAssistant() {
+    setState(() => _destination = _WorkspaceDestination.conversation);
+  }
+
   Future<void> _openSpaceHome(String projectId) async {
     await _spacesController.select(projectId);
     if (!mounted) return;
@@ -257,6 +261,10 @@ class _AssistantWorkspaceShellState extends State<AssistantWorkspaceShell> {
                   child: GlobalSidebar(
                     controller: _spacesController,
                     conversationController: _conversationController,
+                    onReturnToAssistant:
+                        _destination == _WorkspaceDestination.conversation
+                            ? null
+                            : _returnToAssistant,
                     onNewConversation: () {
                       if (_conversationController.startNew()) {
                         setState(() =>
@@ -294,8 +302,7 @@ class _AssistantWorkspaceShellState extends State<AssistantWorkspaceShell> {
                           child: TextButton.icon(
                             key: const ValueKey<String>(
                                 'u1-workspace-return-assistant'),
-                            onPressed: () => setState(() => _destination =
-                                _WorkspaceDestination.conversation),
+                            onPressed: _returnToAssistant,
                             icon: const Icon(Icons.arrow_back),
                             label: const Text('返回助手'),
                           ),

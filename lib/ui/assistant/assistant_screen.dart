@@ -103,7 +103,8 @@ class _AssistantScreenState extends State<AssistantScreen> {
   static const double _nearBottomThreshold = 120;
   static const String _manageSpacesSelection = '__manage_spaces__';
 
-  final TextEditingController _composerController = TextEditingController();
+  TextEditingController get _composerController =>
+      widget.conversationController.composer;
   final ScrollController _messageScrollController = ScrollController();
   bool _followLatest = true;
   bool _scrollScheduled = false;
@@ -194,7 +195,6 @@ class _AssistantScreenState extends State<AssistantScreen> {
     }
     widget.conversationController.removeListener(_handleConversationChanged);
     _messageScrollController.dispose();
-    _composerController.dispose();
     super.dispose();
   }
 
@@ -231,7 +231,6 @@ class _AssistantScreenState extends State<AssistantScreen> {
   void _startNewConversation() {
     if (!widget.conversationController.startNew()) return;
     if (widget.showGlobalMenu) Navigator.maybePop(context);
-    _composerController.clear();
   }
 
   Future<void> _openConversation(String conversationId) async {
@@ -463,11 +462,7 @@ class _AssistantScreenState extends State<AssistantScreen> {
     }
     final controller = widget.conversationController;
     final saved = await controller.send(content);
-    if (mounted &&
-        saved &&
-        controller == widget.conversationController &&
-        _composerController.text == content) {
-      _composerController.clear();
+    if (mounted && saved && controller == widget.conversationController) {
       _scheduleScrollToLatest(force: true);
     }
   }
@@ -632,6 +627,7 @@ class _AssistantScreenState extends State<AssistantScreen> {
                     isSending: conversations.isSending ||
                         conversations.isMovingConversation,
                     hasActiveTurn: conversations.hasActiveTurn,
+                    updatingAttachments: conversations.isUpdatingAttachments,
                     retrievalApproved:
                         conversations.retrievalApprovedForNextTurn,
                     onRetrievalApprovalChanged:
@@ -1165,6 +1161,7 @@ class _Composer extends StatelessWidget {
     required this.selectedFiles,
     required this.isSending,
     required this.hasActiveTurn,
+    required this.updatingAttachments,
     required this.retrievalApproved,
     required this.onRetrievalApprovalChanged,
     required this.onAddContext,
@@ -1177,6 +1174,7 @@ class _Composer extends StatelessWidget {
   final List<ConversationFileRef> selectedFiles;
   final bool isSending;
   final bool hasActiveTurn;
+  final bool updatingAttachments;
   final bool retrievalApproved;
   final ValueChanged<bool> onRetrievalApprovalChanged;
   final VoidCallback onAddContext;
@@ -1223,8 +1221,9 @@ class _Composer extends StatelessWidget {
                           label: Text(file.displayName),
                           avatar:
                               const Icon(Icons.description_outlined, size: 17),
-                          onDeleted:
-                              isSending ? null : () => onRemoveContext(file),
+                          onDeleted: isSending || updatingAttachments
+                              ? null
+                              : () => onRemoveContext(file),
                         ),
                     ],
                   ),
@@ -1243,7 +1242,7 @@ class _Composer extends StatelessWidget {
                 dense: true,
                 contentPadding: const EdgeInsets.symmetric(horizontal: 4),
                 value: retrievalApproved,
-                onChanged: isSending
+                onChanged: isSending || updatingAttachments
                     ? null
                     : (value) => onRetrievalApprovalChanged(value ?? false),
                 title: const Text('允许 Shiroha 在本轮读取所选文件内容'),
@@ -1255,7 +1254,8 @@ class _Composer extends StatelessWidget {
                 IconButton(
                   key: const ValueKey<String>('u1-ux0-add-context'),
                   tooltip: '添加上下文',
-                  onPressed: isSending ? null : onAddContext,
+                  onPressed:
+                      isSending || updatingAttachments ? null : onAddContext,
                   icon: const Icon(Icons.add_circle_outline_rounded),
                 ),
                 Expanded(
@@ -1284,7 +1284,7 @@ class _Composer extends StatelessWidget {
                   tooltip: hasActiveTurn ? '停止' : '发送',
                   onPressed: hasActiveTurn
                       ? onCancel
-                      : isSending
+                      : isSending || updatingAttachments
                           ? null
                           : onSend,
                   icon: hasActiveTurn

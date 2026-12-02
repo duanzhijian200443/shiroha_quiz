@@ -1,6 +1,6 @@
 import 'dart:async';
 
-import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart';
 
 import '../../application/agent/agent_config.dart';
 import '../../application/agent/agent_config_service.dart';
@@ -78,11 +78,15 @@ final class ConversationController extends ChangeNotifier {
       <String, List<Conversation>>{};
   final Set<String> loadingProjectIds = <String>{};
   final Set<String> draftFileIds = <String>{};
+  final TextEditingController composer = TextEditingController();
+  final Set<String> _pendingAttachmentWrites = <String>{};
   bool retrievalApprovedForNextTurn = false;
 
   ConversationThreadSlice? activeThread;
   ConversationScope draftScope = ConversationScope.global();
-  bool isLoading = false;
+  bool _loadingLists = false;
+  ({String conversationId, Object token})? _pendingOpen;
+  bool get isLoading => _loadingLists || _pendingOpen != null;
   bool isSending = false;
   bool isLoadingOlder = false;
   bool isRefreshingAttachableFiles = false;
@@ -157,11 +161,14 @@ final class ConversationController extends ChangeNotifier {
 
   bool get isDraft => activeThread == null;
   bool get hasActiveTurn => _activeSession != null;
+  bool get isUpdatingAttachments => _pendingAttachmentWrites
+      .contains(activeThread?.conversation.conversationId);
   bool get canChangeConversation =>
       !isSending && !hasActiveTurn && !isMovingConversation;
   bool get canRetry =>
       !isSending &&
       !hasActiveTurn &&
+      !isUpdatingAttachments &&
       _retryConversationId != null &&
       _retryUserMessageId != null &&
       activeThread?.conversation.conversationId == _retryConversationId;
@@ -201,7 +208,7 @@ final class ConversationController extends ChangeNotifier {
   }
 
   Future<void> load() async {
-    isLoading = true;
+    _loadingLists = true;
     errorMessage = null;
     notifyListeners();
     try {
@@ -214,7 +221,7 @@ final class ConversationController extends ChangeNotifier {
     } catch (_) {
       errorMessage = conversationReadSafeError;
     } finally {
-      isLoading = false;
+      _loadingLists = false;
       notifyListeners();
     }
   }
@@ -244,7 +251,9 @@ final class ConversationController extends ChangeNotifier {
       }
       return false;
     }
+    _pendingOpen = null;
     activeThread = null;
+    composer.clear();
     _threadRevision++;
     draftScope = scope ?? ConversationScope.global();
     draftFileIds.clear();
@@ -377,14 +386,20 @@ final class ConversationController extends ChangeNotifier {
       notifyListeners();
       return false;
     }
-    isLoading = true;
+    if (_pendingAttachmentWrites.contains(conversationId)) {
+      errorMessage = '请等待当前对话的附件更新完成';
+      notifyListeners();
+      return false;
+    }
+    final request = (conversationId: conversationId, token: Object());
+    _pendingOpen = request;
     errorMessage = null;
     notifyListeners();
     try {
       final loaded = await service.loadConversation(
         conversationId: conversationId,
       );
-      if (_disposed || !canChangeConversation) return false;
+      if (_pendingOpen != request || !canChangeConversation) return false;
       activeThread = loaded;
       _threadRevision++;
       draftFileIds.clear();
@@ -394,14 +409,16 @@ final class ConversationController extends ChangeNotifier {
       statusMessage = null;
       return true;
     } on ConversationException catch (error) {
-      errorMessage = _safeReadError(error.failure);
+      if (_pendingOpen == request) errorMessage = _safeReadError(error.failure);
       return false;
     } catch (_) {
-      errorMessage = conversationReadSafeError;
+      if (_pendingOpen == request) errorMessage = conversationReadSafeError;
       return false;
     } finally {
-      isLoading = false;
-      notifyListeners();
+      if (_pendingOpen == request) {
+        _pendingOpen = null;
+        notifyListeners();
+      }
     }
   }
 
@@ -413,6 +430,12 @@ final class ConversationController extends ChangeNotifier {
     }
     if (isMovingConversation) {
       errorMessage = '请等待对话移动完成';
+      notifyListeners();
+      return false;
+    }
+    _pendingOpen = null;
+    if (isUpdatingAttachments) {
+      errorMessage = '请等待当前对话的附件更新完成';
       notifyListeners();
       return false;
     }
@@ -467,6 +490,7 @@ final class ConversationController extends ChangeNotifier {
         );
       }
       _threadRevision++;
+      if (composer.text == content) composer.clear();
       if (currentScope != scope) {
         _clearTurnPresentation(clearRetry: true);
         errorMessage = '消息已保存，对话范围已变更，请确认后再继续';
@@ -524,6 +548,7 @@ final class ConversationController extends ChangeNotifier {
     if (!canRetry || conversationId == null || userMessageId == null) {
       return false;
     }
+    _pendingOpen = null;
     final scope = currentScope;
     isSending = true;
     errorMessage = null;
@@ -775,7 +800,7 @@ final class ConversationController extends ChangeNotifier {
   }
 
   Future<bool> toggleFile(String fileId) async {
-    if (!canChangeConversation) return false;
+    if (!canChangeConversation || isUpdatingAttachments) return false;
     retrievalApprovedForNextTurn = false;
     if (isDraft) {
       if (!draftFileIds.add(fileId)) draftFileIds.remove(fileId);
@@ -787,6 +812,9 @@ final class ConversationController extends ChangeNotifier {
     final conversationId = selected.conversation.conversationId;
     final scope = selected.conversation.scope;
     final exists = selected.files.any((file) => file.fileId == fileId);
+    if (_pendingOpen?.conversationId == conversationId) _pendingOpen = null;
+    _pendingAttachmentWrites.add(conversationId);
+    notifyListeners();
     try {
       final Conversation conversation;
       ConversationFileRef? attachedFile;
@@ -819,21 +847,25 @@ final class ConversationController extends ChangeNotifier {
       _threadRevision++;
       errorMessage = null;
       await _refreshLists();
-      notifyListeners();
       return true;
     } on ConversationException catch (error) {
-      errorMessage = _safeWriteError(error.failure);
-      notifyListeners();
+      if (_isCurrentTarget(conversationId, scope)) {
+        errorMessage = _safeWriteError(error.failure);
+      }
       return false;
     } catch (_) {
-      errorMessage = conversationWriteSafeError;
-      notifyListeners();
+      if (_isCurrentTarget(conversationId, scope)) {
+        errorMessage = conversationWriteSafeError;
+      }
       return false;
+    } finally {
+      _pendingAttachmentWrites.remove(conversationId);
+      notifyListeners();
     }
   }
 
   void setRetrievalApproval(bool approved) {
-    if (!canChangeConversation) return;
+    if (!canChangeConversation || isUpdatingAttachments) return;
     retrievalApprovedForNextTurn = approved && selectedFiles.isNotEmpty;
     notifyListeners();
   }
@@ -947,6 +979,8 @@ final class ConversationController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _pendingOpen = null;
+    composer.dispose();
     artifacts.removeListener(_handleArtifactsChanged);
     artifacts.dispose();
     _turnEpoch++;

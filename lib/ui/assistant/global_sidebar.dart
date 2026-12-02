@@ -20,6 +20,7 @@ class GlobalSidebar extends StatelessWidget {
     required this.onCreateSpace,
     required this.onFeedback,
     this.onClose,
+    this.onReturnToAssistant,
   });
 
   final LearningSpacesController controller;
@@ -33,6 +34,7 @@ class GlobalSidebar extends StatelessWidget {
   final VoidCallback onCreateSpace;
   final ValueChanged<String> onFeedback;
   final VoidCallback? onClose;
+  final VoidCallback? onReturnToAssistant;
 
   Future<void> _confirmDeleteConversation(
     BuildContext context,
@@ -143,6 +145,13 @@ class GlobalSidebar extends StatelessWidget {
                         ),
                       ),
                     ),
+                    if (onReturnToAssistant != null)
+                      IconButton(
+                        key: const ValueKey('u1-workspace-return-assistant'),
+                        tooltip: '返回助手',
+                        onPressed: onReturnToAssistant,
+                        icon: const Icon(Icons.arrow_back),
+                      ),
                     if (onClose != null)
                       IconButton(
                         key: const ValueKey<String>(

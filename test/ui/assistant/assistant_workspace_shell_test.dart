@@ -51,6 +51,7 @@ import 'package:shiroha_quiz/ui/pages/question_list_screen.dart';
 const _sha = 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad';
 
 final class _AgentConfigStore implements AgentConfigStorePort {
+  Completer<void>? readGate;
   String? encoded = const AgentConfigCodec().encode(
     AgentConfig(
       providerKind: AgentProviderKind.deepSeekResponses,
@@ -59,7 +60,10 @@ final class _AgentConfigStore implements AgentConfigStorePort {
   );
 
   @override
-  Future<String?> readAgentConfig() async => encoded;
+  Future<String?> readAgentConfig() async {
+    if (readGate != null) await readGate!.future;
+    return encoded;
+  }
 
   @override
   Future<void> writeAgentConfig(String encodedConfig) async {
@@ -619,6 +623,87 @@ Future<_PreparedAssistantPresentation> _prepareFailurePresentation() async {
 }
 
 void main() {
+  group('wide desktop return to Assistant', () {
+    final composer = find.byKey(const ValueKey('u1-ux0-composer'));
+    final library = find.byKey(const ValueKey('u1-ux01-open-file-library'));
+    final returnToAssistant =
+        find.byKey(const ValueKey('u1-workspace-return-assistant'));
+
+    Future<void> sendFromDesktop(WidgetTester tester, _MemoryConversations repo,
+        _UiTurnHarness turn, _AgentConfigStore settings) async {
+      await tester.binding.setSurfaceSize(const Size(1300, 800));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(MaterialApp(
+          home: AssistantWorkspaceShell(
+        facade: _facade(),
+        conversationService: _conversationService(repo: repo),
+        agentSettingsService: AgentSettingsService(
+            configStore: settings, profileCatalog: _AgentProfiles()),
+        startAgentTurn: turn.start,
+      )));
+      await tester.pumpAndSettle();
+      await tester.enterText(composer, '  keep my input  ');
+      await tester.tap(find.byKey(const ValueKey('u1-ux0-send')));
+      await tester.pump();
+    }
+
+    testWidgets('browse Library and return to stop the active turn',
+        (tester) async {
+      final turn = _UiTurnHarness();
+      final repo = _MemoryConversations();
+      await sendFromDesktop(tester, repo, turn, _AgentConfigStore());
+      final stop = find.byKey(const ValueKey('a0-agent-cancel'));
+      await tester.pump();
+      expect(stop.hitTestable(), findsOneWidget);
+      await tester.tap(library);
+      await tester.pumpAndSettle();
+      expect(find.byType(FileLibraryWorkspace), findsOneWidget);
+      final history = find.descendant(
+        of: find.byKey(const ValueKey('c0-recent-conversation-test')),
+        matching: find.byType(ListTile),
+      );
+      expect(tester.widget<ListTile>(history).onTap, isNull);
+      await tester.tap(returnToAssistant);
+      await tester.pump();
+      expect(tester.widget<TextField>(composer).controller!.text, isEmpty);
+      await tester.tap(stop);
+      await tester.pump();
+      // Stream subscription cancellation may finish on the outer event loop.
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+      await tester.pumpAndSettle();
+      expect(turn.cancelled, isTrue);
+      expect(repo.messages.single.content, 'keep my input');
+      final controller = tester
+          .widget<AssistantScreen>(find.byType(AssistantScreen))
+          .conversationController;
+      expect(controller.turnPhase, AssistantTurnPhase.cancelled);
+      expect(stop, findsNothing);
+    });
+
+    testWidgets(
+        'settings failure while in Library preserves exact unsent input',
+        (tester) async {
+      final settings = _AgentConfigStore()..readGate = Completer<void>();
+      final repo = _MemoryConversations();
+      await sendFromDesktop(tester, repo, _UiTurnHarness(), settings);
+      await tester.tap(library);
+      await tester.pump();
+      expect(find.byType(FileLibraryWorkspace), findsOneWidget);
+      settings.encoded = null;
+      settings.readGate!.complete();
+      await tester.pumpAndSettle();
+      await tester.tap(returnToAssistant);
+      await tester.pumpAndSettle();
+      expect(tester.widget<TextField>(composer).controller!.text,
+          '  keep my input  ');
+      expect(find.textContaining('请先在“我的”中配置'), findsWidgets);
+      expect(repo.messages, isEmpty);
+      await tester.tap(find.byKey(const ValueKey('u1-ux01-new-conversation')));
+      await tester.pumpAndSettle();
+      expect(tester.widget<TextField>(composer).controller!.text, isEmpty);
+    });
+  });
+
   testWidgets('RWD Assistant keeps its draft across the sidebar breakpoint',
       (tester) async {
     await tester.binding.setSurfaceSize(const Size(1024, 768));
