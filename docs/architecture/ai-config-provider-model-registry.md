@@ -133,6 +133,11 @@ written for new user selections. Resource-package, quota, entitlement,
 authentication, and rate-limit failures are runtime invocation errors and
 never produce capability claims or `unsupported` evidence.
 
+The production Zhipu document-recognition transport sends only the exact
+`glm-ocr` model through `layout_parsing`. A binding to a different model
+cannot authorize file transmission through that transport. Import and
+parsed-artifact generation check this before invoking OCR.
+
 ## 4. Credentials and Provider mutation
 
 S0 remains the credential authority. Its key is unchanged:
@@ -197,7 +202,15 @@ Gemini catalog names such as `models/Gemini-X` and manually entered bare IDs
 retain their exact stored spelling and independent model refs. Only when
 building a Gemini `generateContent` request does the adapter supply the
 `models/` resource prefix for a bare ID. Refresh and binding continue to
-match the exact stored ID.
+match the exact stored ID. Gemini text and vision failures expose only a
+fixed failure category and, for HTTP rejection, the numeric status code.
+The request URI, credentials and provider response body stay inside the
+adapter on failure.
+
+For `openai_compatible`, both catalog discovery and Chat Completions use
+the configured path as the API root, with trailing slashes removed. A bare
+host defaults to `/v1`. The catalog appends `/models`, and text, vision,
+P7 and LaTeX append `/chat/completions`.
 
 A successful sync transactionally owns only `providerCatalog` rows: it
 upserts the returned exact model ids (stamping `origin = providerCatalog`,

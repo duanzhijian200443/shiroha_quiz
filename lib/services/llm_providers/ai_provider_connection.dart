@@ -4,6 +4,7 @@ import 'package:http/http.dart' as http;
 
 import '../../application/ai_config/ai_config_ports.dart';
 import '../../domain/ai_config/ai_config_contracts.dart';
+import 'openai_compatible_endpoint.dart';
 
 final class HttpAiProviderConnection implements AiProviderConnectionPort {
   const HttpAiProviderConnection({required http.Client client})
@@ -93,20 +94,23 @@ final class HttpAiProviderConnection implements AiProviderConnectionPort {
 
   static Uri _modelEndpoint(AiProviderKind kind, String baseUrl) {
     final normalized = baseUrl.trim().replaceFirst(RegExp(r'/+$'), '');
-    final base = Uri.tryParse(normalized);
+    final base = Uri.tryParse(baseUrl.trim());
     if (base == null ||
         !base.hasScheme ||
         (base.scheme != 'https' && base.scheme != 'http') ||
         base.host.isEmpty) {
       throw const AiConfigException(AiConfigFailure.invalidInput);
     }
-    final suffix = switch (kind) {
-      AiProviderKind.gemini => '/models',
-      AiProviderKind.zhipu when normalized.endsWith('/v4') => '/models',
-      AiProviderKind.zhipu => '/v4/models',
-      AiProviderKind.deepseek || AiProviderKind.openAiCompatible => '/models',
+    return switch (kind) {
+      AiProviderKind.openAiCompatible =>
+        openAiCompatibleEndpoint(base, 'models'),
+      AiProviderKind.zhipu when !normalized.endsWith('/v4') =>
+        Uri.parse('$normalized/v4/models'),
+      AiProviderKind.zhipu ||
+      AiProviderKind.deepseek ||
+      AiProviderKind.gemini =>
+        Uri.parse('$normalized/models'),
     };
-    return Uri.parse('$normalized$suffix');
   }
 
   static Map<AiModelCapability, AiCapabilitySupport> _officialCapabilities(

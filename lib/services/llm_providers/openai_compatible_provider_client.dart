@@ -4,6 +4,7 @@ import 'package:http/http.dart' as http;
 
 import '../../core/observability/app_logger.dart';
 import 'llm_provider_client.dart';
+import 'openai_compatible_endpoint.dart';
 
 enum OpenAiCompatibleResponseClassification {
   contentPresent,
@@ -83,9 +84,8 @@ class OpenAiCompatibleProviderClient extends LlmProviderClient {
   const OpenAiCompatibleProviderClient();
 
   static String buildChatUrl(String baseUrl) {
-    return baseUrl.endsWith('/v1')
-        ? '$baseUrl/chat/completions'
-        : '$baseUrl/v1/chat/completions';
+    return openAiCompatibleEndpoint(Uri.parse(baseUrl), 'chat/completions')
+        .toString();
   }
 
   String buildChatUrlFor(String baseUrl) => buildChatUrl(baseUrl);

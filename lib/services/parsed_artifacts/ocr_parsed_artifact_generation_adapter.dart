@@ -16,7 +16,6 @@ import '../import_pipeline/ocr_document_client.dart';
 import '../import_pipeline/ocr_request_scheduler.dart';
 import '../import_pipeline/ocr_request_executor.dart';
 import '../../application/import/import_advanced_preferences.dart';
-import '../llm_providers/llm_provider_registry.dart';
 import '../llm_providers/zhipu_ocr_client.dart';
 
 /// Loads the currently active OCR engine profile, or null when none exists.
@@ -300,7 +299,7 @@ final class OcrParsedArtifactGenerationAdapter
     if (profile == null ||
         !profile.isComplete ||
         profile.engineType != AiEngineType.ocr ||
-        LlmProviderRegistry.kindForProfile(profile) != LlmProviderKind.zhipu) {
+        !ZhipuOcrClient.supportsProfile(profile)) {
       throw const ParsedArtifactGenerationException(
         ParsedArtifactGenerationFailure.temporarilyUnavailable,
       );

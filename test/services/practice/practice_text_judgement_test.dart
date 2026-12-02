@@ -1,7 +1,12 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:shiroha_quiz/domain/ai_config/ai_config_contracts.dart';
+import 'package:shiroha_quiz/services/llm_service.dart';
 import 'package:shiroha_quiz/application/practice/immediate_practice.dart';
 import 'package:shiroha_quiz/data/models/ai_engine_profile.dart';
 import 'package:shiroha_quiz/data/repositories/ai_engine_repository.dart';
@@ -29,6 +34,9 @@ const _safeFailure =
 class _TextEngine extends Fake implements AiEngineRepository {
   AiEngineProfile? profile = _profile;
   int lookups = 0;
+
+  @override
+  Future<AiEngineProfile?> getActiveVisionEngine() async => profile;
 
   @override
   Future<AiEngineProfile?> getActiveTextEngine() async {
@@ -79,6 +87,79 @@ void main() {
     service =
         AiTextGenerationService(apiClient: client, engineRepository: engine);
   });
+
+  for (final (failure, safeMessage) in const [
+    ('connection', 'Gemini 请求未能完成'),
+    ('timeout', 'Gemini 请求超时'),
+    ('rejected', 'Gemini 请求失败（HTTP 403）'),
+    ('malformed', 'Gemini 响应格式无效'),
+    ('invalid shape', 'Gemini 响应格式无效'),
+  ]) {
+    test(
+        'Gemini $failure is safe in practice text and PDF vision errors and logs',
+        () async {
+      const secret = 'fixture-key-sentinel';
+      const privateText = 'fixture-private-response';
+      const host = 'private-endpoint.invalid';
+      engine.profile = const AiEngineProfile(
+        id: 'fixture',
+        engineType: AiEngineType.text,
+        name: 'Gemini',
+        apiKey: secret,
+        baseUrl: 'https://$host/v1beta',
+        providerKind: AiProviderKind.gemini,
+        modelName: 'models/Fixture',
+        temperature: 0.7,
+        reasoningEffort: '',
+        isActive: true,
+      );
+      final logs = <String>[];
+      final surfacedErrors = <String>[];
+      final originalPrint = debugPrint;
+      debugPrint = (message, {wrapWidth}) {
+        if (message != null) logs.add(message);
+      };
+      addTearDown(() => debugPrint = originalPrint);
+      final llm = LLMService(engineRepository: engine);
+      var calls = 0;
+      await http.runWithClient(() async {
+        for (final call in [
+          () => llm.evaluateSubjectiveAnswer(privateText, 'answer', 'attempt'),
+          () => llm.parsePdfToJSON('AA=='),
+        ]) {
+          try {
+            await call();
+            fail('Expected the model request to fail');
+          } on Exception catch (error) {
+            surfacedErrors.add(error.toString());
+          }
+        }
+      },
+          () => MockClient((request) async {
+                calls++;
+                expect(request.url.queryParameters['key'], secret);
+                return switch (failure) {
+                  'connection' =>
+                    throw http.ClientException(privateText, request.url),
+                  'timeout' =>
+                    throw TimeoutException('$privateText ${request.url}'),
+                  'rejected' => http.Response('$privateText $secret', 403),
+                  'malformed' => http.Response('$privateText $secret', 200),
+                  _ =>
+                    http.Response('{"candidates":"$privateText $secret"}', 200),
+                };
+              }));
+      expect(calls, 2);
+      expect(logs, hasLength(2));
+      expect(logs, everyElement(contains(safeMessage)));
+      expect(surfacedErrors, hasLength(2));
+      expect(surfacedErrors.first, contains(safeMessage));
+      final messages = [...logs, ...surfacedErrors].join('\n');
+      for (final sentinel in [secret, privateText, host, 'key=']) {
+        expect(messages, isNot(contains(sentinel)));
+      }
+    });
+  }
 
   Future<PracticeJudgement> judge() =>
       service.judgePracticeText(_question, _reference, _answer);

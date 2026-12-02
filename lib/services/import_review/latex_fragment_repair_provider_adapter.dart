@@ -12,6 +12,7 @@ import '../../data/repositories/ai_engine_repository.dart';
 import '../../domain/ai_config/ai_config_contracts.dart';
 import '../llm_providers/gemini_generate_content_uri.dart';
 import '../llm_providers/llm_provider_registry.dart';
+import '../llm_providers/openai_compatible_endpoint.dart';
 
 /// Dedicated bounded transport for one LaTeX fragment repair.
 ///
@@ -231,11 +232,8 @@ final class LatexFragmentRepairProviderAdapter
               ? '$base/chat/completions'
               : '$base/v4/chat/completions',
         ),
-      LlmProviderKind.openAiCompatible => Uri.parse(
-          base.endsWith('/v1')
-              ? '$base/chat/completions'
-              : '$base/v1/chat/completions',
-        ),
+      LlmProviderKind.openAiCompatible =>
+        openAiCompatibleEndpoint(Uri.parse(base), 'chat/completions'),
     };
   }
 

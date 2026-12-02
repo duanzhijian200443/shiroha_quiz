@@ -15,6 +15,7 @@ import '../../domain/content/rich_content.dart';
 import '../../domain/question/question_draft_v2.dart';
 import '../llm_providers/gemini_generate_content_uri.dart';
 import '../llm_providers/llm_provider_registry.dart';
+import '../llm_providers/openai_compatible_endpoint.dart';
 
 /// Bounded production HTTP adapter for the P7 AI answer provider port.
 ///
@@ -289,11 +290,8 @@ final class AiAnswerProviderAdapter implements AiAnswerProviderPort {
               ? '$base/chat/completions'
               : '$base/v4/chat/completions',
         ),
-      LlmProviderKind.openAiCompatible => Uri.parse(
-          base.endsWith('/v1')
-              ? '$base/chat/completions'
-              : '$base/v1/chat/completions',
-        ),
+      LlmProviderKind.openAiCompatible =>
+        openAiCompatibleEndpoint(Uri.parse(base), 'chat/completions'),
     };
   }
 

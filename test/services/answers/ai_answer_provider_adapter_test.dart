@@ -23,6 +23,12 @@ import 'package:shiroha_quiz/domain/content/rich_content.dart';
 import 'package:shiroha_quiz/domain/question/question_draft_v2.dart';
 import 'package:shiroha_quiz/domain/source/source_ref.dart';
 import 'package:shiroha_quiz/services/answers/ai_answer_provider_adapter.dart';
+import 'package:shiroha_quiz/application/import_review/latex_fragment_repair.dart';
+import 'package:shiroha_quiz/application/import_review/latex_fragment_repair_provider.dart';
+import 'package:shiroha_quiz/services/import_review/latex_fragment_repair_provider_adapter.dart';
+import 'package:shiroha_quiz/services/llm_api_client.dart';
+import 'package:shiroha_quiz/services/llm_providers/ai_provider_connection.dart';
+import 'package:shiroha_quiz/services/llm_providers/llm_provider_client.dart';
 
 const _apiKey = 'SENTINEL_API_KEY_9f8e7d';
 const _openAiBase = 'https://api.openai.com/v1';
@@ -1025,6 +1031,83 @@ void main() {
   });
 
   group('provider kinds', () {
+    for (final (baseUrl, apiRoot) in const [
+      ('https://fixture.invalid', '/v1'),
+      ('https://fixture.invalid/', '/v1'),
+      ('https://fixture.invalid/v1/', '/v1'),
+      ('https://fixture.invalid/gateway/v1/', '/gateway/v1'),
+      (
+        'https://generativelanguage.googleapis.com/v1beta/openai/',
+        '/v1beta/openai'
+      ),
+      ('https://fixture.invalid/custom/gateway', '/custom/gateway'),
+    ]) {
+      test('compatible catalog, text, vision, P7 and fragment use $baseUrl',
+          () async {
+        final profile = _profile(
+            baseUrl: baseUrl,
+            providerKind: AiProviderKind.openAiCompatible,
+            model: 'Case-Sensitive');
+        final repository = AiEngineRepository(
+            store: _FakeEngineStore(profile),
+            credentialStore: _FakeCredentialStore());
+        final active = (await repository.getActiveTextEngine())!;
+        final requests = <http.Request>[];
+        MockClient returning(http.Response response) =>
+            MockClient((request) async {
+              requests.add(request);
+              return response;
+            });
+        final catalog = HttpAiProviderConnection(
+            client: returning(
+                http.Response('{"data":[{"id":"Case-Sensitive"}]}', 200)));
+        final found = await catalog.discoverModels(
+            providerKind: active.providerKind!,
+            baseUrl: active.baseUrl,
+            credential: active.apiKey);
+        expect(found.models.single.canonicalModelId, active.modelName);
+        await http.runWithClient(() async {
+          const llm = LlmApiClient();
+          expect(await llm.callText(profile: active, prompt: 'text'), 'ok');
+          expect(
+              await llm.callVision(profile: active, prompt: 'vision', assets: [
+                LlmVisionAsset.inline(
+                    mimeType: 'image/png', base64Data: 'AA=='),
+              ]),
+              'ok');
+        }, () => returning(_okChat('ok')));
+        final answer = await AiAnswerProviderAdapter(
+                engineRepository: repository,
+                httpClient: returning(_okChat(_contentEnvelope())))
+            .generateAnswer(_contentRequest());
+        expect(answer.answer, isA<ContentAnswer>());
+        final fragment = await LatexFragmentRepairProviderAdapter(
+                engineRepository: repository,
+                httpClient: returning(_okChat('x')))
+            .repair(
+          LatexFragmentProviderRequest(
+              nodeKind: LatexFragmentNodeKind.inlineMath,
+              originalLatex: 'x',
+              precedingContext: '',
+              followingContext: ''),
+        );
+        expect(fragment.correctedLatex, 'x');
+        expect(requests, hasLength(5));
+        expect(requests.first.method, 'GET');
+        expect(requests.first.url.path, '$apiRoot/models');
+        for (final request in requests.skip(1)) {
+          expect(request.method, 'POST');
+          expect(request.url.path, '$apiRoot/chat/completions');
+          expect(jsonDecode(request.body)['model'], active.modelName);
+        }
+        for (final request in requests) {
+          expect(request.url.host, Uri.parse(baseUrl).host);
+          expect(request.url.hasQuery, isFalse);
+          expect(request.headers['Authorization'], 'Bearer $_apiKey');
+        }
+      });
+    }
+
     test('explicit OpenAI-compatible profile on a Google host uses chat',
         () async {
       final requests = <http.Request>[];

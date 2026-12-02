@@ -328,8 +328,19 @@ void main() {
 
       final sourceId = '11111111-1111-4111-8111-111111111111';
       final store = ManagedContentAssetStore(managedRoot: managedRoot);
+      const cropId = 'p001_b0001';
+      final undeclared = OcrSourceDocumentAdapter(assetStore: store)
+          .convert(jpegDocument, sourceId: sourceId);
+      expect(undeclared.parts.single, isA<UnsupportedSourcePart>());
+      expect(await store.assetExists(sourceId: sourceId, localAssetId: cropId),
+          isFalse);
+
+      final declared = OcrSourceDocumentAdapter.assetIdsRequiringPredeclaration(
+          jpegDocument);
+      expect(declared, {cropId});
       final storedDocument = OcrSourceDocumentAdapter(
         assetStore: store,
+        predeclaredAssetIds: declared,
       ).convert(
         jpegDocument,
         sourceId: sourceId,
@@ -338,6 +349,7 @@ void main() {
       final assetPart = storedDocument.parts.single;
       expect(assetPart, isA<SourceAssetPart>());
       final storedAsset = (assetPart as SourceAssetPart).asset;
+      expect(storedAsset.assetId, cropId);
       expect(storedAsset.mimeType, 'image/jpeg');
       expect(
         store.readAssetBytes(

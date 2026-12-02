@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:shiroha_quiz/application/import_review/typed_review_snapshot.dart';
 import 'package:shiroha_quiz/application/import/import_advanced_preferences.dart';
 import 'package:shiroha_quiz/data/models/ai_engine_profile.dart';
+import 'package:shiroha_quiz/domain/ai_config/ai_config_contracts.dart';
 import 'package:shiroha_quiz/data/models/question_draft.dart';
 import 'package:shiroha_quiz/services/import_pipeline/local_question_assembler.dart';
 import 'package:shiroha_quiz/services/import_pipeline/single_question_repair_service.dart';
@@ -174,14 +175,18 @@ OcrDocument objectiveExplanationDocument({
   );
 }
 
-AiEngineProfile ocrTestProfile() {
+AiEngineProfile ocrTestProfile(
+    {AiProviderKind? providerKind,
+    String baseUrl = 'https://open.bigmodel.cn/api/paas',
+    String modelName = 'glm-ocr'}) {
   return AiEngineProfile(
     id: 'ocr-1',
     engineType: AiEngineType.ocr,
     name: 'zhipu-ocr',
     apiKey: 'test-key',
-    baseUrl: 'https://open.bigmodel.cn/api/paas',
-    modelName: 'glm-ocr',
+    providerKind: providerKind,
+    baseUrl: baseUrl,
+    modelName: modelName,
     temperature: 0.1,
     reasoningEffort: '',
     isActive: true,
@@ -1728,6 +1733,36 @@ void main() {
       expect(result.diagnostics['status'], 'failed_empty_ocr_blocks');
       expect(result.warnings.join(), isNot(contains('视觉')));
     });
+
+    for (final model in ['glm-ocr', 'GLM-OCR', 'other-model']) {
+      test('custom Zhipu import admits only the exact layout model ($model)',
+          () async {
+        final profile = ocrTestProfile(
+          providerKind: AiProviderKind.zhipu,
+          baseUrl: 'https://custom.invalid/ocr',
+          modelName: model,
+        );
+        final client = FakeOcrDocumentClient(
+            objectiveExplanationDocument(explanation: '解释'),
+            model: 'glm-ocr');
+        final service = OcrImportService(
+            engineRepository: FakeAiEngineRepository(profile),
+            ocrClient: client);
+        final result = (await service.tryParse(
+          filePath: 'synthetic.png',
+          sourceName: 'synthetic.png',
+          format: ImportFormat.image,
+          explanationRetentionMode: ExplanationRetentionMode.subjectiveOnly,
+        ))!;
+        if (model == 'glm-ocr') {
+          expect(client.callCount, 1);
+          expect(result.usedOcr, isTrue);
+        } else {
+          expect(client.callCount, 0);
+          expect(result.diagnostics['status'], 'failed_not_configured');
+        }
+      });
+    }
 
     test('fails explicitly when OCR is not configured', () async {
       final service = OcrImportService(
