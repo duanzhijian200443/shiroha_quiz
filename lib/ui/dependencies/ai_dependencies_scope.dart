@@ -10,6 +10,7 @@ import '../../application/answers/ai_answer_generation.dart';
 import '../../application/exam/exam_mutation_command.dart';
 import '../../application/practice/photo_answer_judgement.dart';
 import '../../application/practice/photo_answer_submission.dart';
+import '../../application/practice/practice_variant_preview.dart';
 import '../../data/repositories/ai_engine_repository.dart';
 import '../../services/ai_service.dart';
 import '../../services/import_pipeline/import_pipeline_service.dart';
@@ -33,6 +34,7 @@ class AiDependenciesScope extends InheritedWidget {
     this.photoAnswerJudgement = const _UnavailablePhotoAnswerJudgement(),
     this.photoAnswerSubmission,
     this.photoAnswerHistory,
+    this.practiceVariantPreview,
     required super.child,
   });
 
@@ -65,6 +67,9 @@ class AiDependenciesScope extends InheritedWidget {
   final PhotoAnswerSubmissionCommand? photoAnswerSubmission;
   final PhotoAnswerHistoryQuery? photoAnswerHistory;
 
+  /// Explicit, read-only variant generation; absent dependencies fail closed.
+  final PracticeVariantPreviewService? practiceVariantPreview;
+
   static AiDependenciesScope of(BuildContext context) {
     final scope =
         context.dependOnInheritedWidgetOfExactType<AiDependenciesScope>();
@@ -79,7 +84,9 @@ class AiDependenciesScope extends InheritedWidget {
 
   @override
   bool updateShouldNotify(AiDependenciesScope oldWidget) {
-    return !identical(photoAnswerHistory, oldWidget.photoAnswerHistory) ||
+    return !identical(
+            practiceVariantPreview, oldWidget.practiceVariantPreview) ||
+        !identical(photoAnswerHistory, oldWidget.photoAnswerHistory) ||
         !identical(photoAnswerSubmission, oldWidget.photoAnswerSubmission) ||
         !identical(engineRepository, oldWidget.engineRepository) ||
         !identical(aiConfigService, oldWidget.aiConfigService) ||

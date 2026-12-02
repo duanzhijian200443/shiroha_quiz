@@ -1152,8 +1152,11 @@ class _PracticePageState extends State<PracticePage> {
               itemBuilder: (_) => [
                     PopupMenuItem(
                         value: 'variant',
-                        enabled:
-                            !_isGeneratingVariant && _currentQuestion != null,
+                        enabled: !_isGeneratingVariant &&
+                            _currentQuestion != null &&
+                            AiDependenciesScope.maybeOf(context)
+                                    ?.practiceVariantPreview !=
+                                null,
                         child: const Row(children: [
                           Icon(Icons.auto_awesome_outlined, size: 20),
                           SizedBox(width: 10),

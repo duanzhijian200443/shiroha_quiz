@@ -44,6 +44,31 @@ user initiated; relocating controls does not introduce a provider call.
 This is a presentation pass; unrelated grading/provider defects and broad
 Practice architecture decoupling require separate scope.
 
+### Explicit variant previews
+
+Both practice surfaces request a variant through the injected Application
+preview service. The composition root supplies a compatibility adapter over
+the existing `LLMService.generateVariantQuestion`; its prompt, model routing,
+preview ID rules and automatic review-triggered generation remain unchanged.
+The existing typed-aware interaction projection supplies the seed, including
+explicit-empty content without V1 fallback. Application rejects null/non-preview
+results and binds each accepted preview to the source question's actual bank,
+independent of the launch label or the generator's returned bank.
+
+Opening a page, opening the answer card and changing position do not generate
+variants. Only the explicit More action starts one request; another request is
+blocked while it is pending. Missing dependencies, failed generation and
+rejected results leave the practice list unchanged. A result arriving after the
+page closes is ignored. The legacy immediate surface may append a successful
+preview to its in-memory queue. The formal immediate mode in `BatchPracticePage`
+opens a separate preview route and retains its saved item list. The existing
+mode-specific action availability is unchanged. Generation and discard do not
+write questions, attempts, review logs or scheduling; only explicit 收入题库
+uses the existing preview-save command.
+
+Offline adapter/scope tests establish this wiring and interaction boundary.
+They do not establish real-provider routing or generation quality.
+
 ## Formal practice and the global preference
 
 In 我的 → 设置与数据 → 练习设置, the user chooses 即时答题 or 集中答题,
