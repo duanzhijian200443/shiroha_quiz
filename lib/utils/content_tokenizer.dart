@@ -53,12 +53,17 @@ class ContentTokenizer {
     final result = <({int start, int end, ContentToken token})>[];
     var textStart = 0;
     var i = 0;
+    // delimiter() is called only at increasing offsets. Consume each code
+    // unit once, including skipped delimiters, instead of rescanning a slash
+    // run backwards at every offset. Offsets remain UTF-16 source offsets.
+    var escapeCursor = 0;
+    var oddBackslashes = false;
     bool escaped(int at) {
-      var count = 0;
-      for (var j = at - 1; j >= 0 && input[j] == r'\'; j--) {
-        count++;
+      while (escapeCursor < at) {
+        oddBackslashes =
+            input.codeUnitAt(escapeCursor++) == 0x5c ? !oddBackslashes : false;
       }
-      return count.isOdd;
+      return oddBackslashes;
     }
 
     String? delimiter(int at) {
@@ -136,6 +141,7 @@ class ContentTokenizer {
 
     final tokens = <ContentToken>[];
     final textBuffer = StringBuffer();
+    final images = _MarkdownImageScanner(input);
 
     void flushText() {
       if (textBuffer.isEmpty) return;
@@ -181,7 +187,7 @@ class ContentTokenizer {
         continue;
       }
 
-      final image = _tryParseMarkdownImage(input, i);
+      final image = _startsWith(input, i, '![') ? images.parse(i) : null;
       if (image != null) {
         flushText();
         tokens.add(image.token);
@@ -228,36 +234,6 @@ class ContentTokenizer {
     }
     flush();
     return merged;
-  }
-
-  static _ImageParseResult? _tryParseMarkdownImage(String input, int start) {
-    if (!_startsWith(input, start, '![')) return null;
-
-    final altEnd = input.indexOf(']', start + 2);
-    if (altEnd == -1 ||
-        altEnd + 1 >= input.length ||
-        input[altEnd + 1] != '(') {
-      return null;
-    }
-
-    final urlEnd = input.indexOf(')', altEnd + 2);
-    if (urlEnd == -1) return null;
-
-    final raw = input.substring(start, urlEnd + 1);
-    final urlText = input.substring(altEnd + 2, urlEnd).trim();
-    if (urlText.isEmpty) return null;
-
-    final uri = Uri.tryParse(urlText);
-    if (uri == null || !uri.hasScheme) return null;
-
-    return _ImageParseResult(
-      token: ImageToken(
-        uri: uri,
-        raw: raw,
-        alt: input.substring(start + 2, altEnd),
-      ),
-      end: urlEnd + 1,
-    );
   }
 
   /// Finds the position of [close] in [input] starting at [start], accounting
@@ -320,4 +296,47 @@ class _ImageParseResult {
   final int end;
 
   const _ImageParseResult({required this.token, required this.end});
+}
+
+/// One scan owns these forward-only delimiter cursors. Failed image prefixes
+/// sharing an alt terminator also share URI validation, including failures.
+/// No raw/alt substrings are copied until an image is actually accepted.
+class _MarkdownImageScanner {
+  _MarkdownImageScanner(this.input);
+
+  final String input;
+  int _altEnd = -2;
+  int _urlEnd = -2;
+  Uri? _uri;
+
+  _ImageParseResult? parse(int start) {
+    if (_altEnd == -2 || (_altEnd >= 0 && _altEnd < start + 2)) {
+      _altEnd = input.indexOf(']', start + 2);
+      _uri = null;
+      if (_altEnd >= 0 &&
+          _altEnd + 1 < input.length &&
+          input[_altEnd + 1] == '(') {
+        if (_urlEnd == -2 || (_urlEnd >= 0 && _urlEnd < _altEnd + 2)) {
+          _urlEnd = input.indexOf(')', _altEnd + 2);
+        }
+        if (_urlEnd >= 0) {
+          final urlText = input.substring(_altEnd + 2, _urlEnd).trim();
+          if (urlText.isNotEmpty) {
+            final uri = Uri.tryParse(urlText);
+            if (uri != null && uri.hasScheme) _uri = uri;
+          }
+        }
+      }
+    }
+    final uri = _uri;
+    if (uri == null) return null;
+    return _ImageParseResult(
+      token: ImageToken(
+        uri: uri,
+        raw: input.substring(start, _urlEnd + 1),
+        alt: input.substring(start + 2, _altEnd),
+      ),
+      end: _urlEnd + 1,
+    );
+  }
 }

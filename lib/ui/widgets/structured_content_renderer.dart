@@ -21,7 +21,7 @@ typedef StructuredImageBuilder = Widget Function(
   String? alt,
 );
 
-class StructuredContentRenderer extends StatelessWidget {
+class StructuredContentRenderer extends StatefulWidget {
   final String text;
   final Color? textColor;
   final double fontSize;
@@ -38,28 +38,72 @@ class StructuredContentRenderer extends StatelessWidget {
   });
 
   @override
+  State<StructuredContentRenderer> createState() =>
+      _StructuredContentRendererState();
+}
+
+class _StructuredContentRendererState extends State<StructuredContentRenderer> {
+  late List<ContentToken> _tokens;
+  late bool _structurallyUnsafe;
+  late Set<InlineMathToken> _blockInlineTokens;
+  int _preparationCount = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _prepare();
+  }
+
+  @override
+  void didUpdateWidget(StructuredContentRenderer oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.text != widget.text) _prepare();
+  }
+
+  void _prepare() {
+    assert(() {
+      _preparationCount++;
+      return true;
+    }());
+    final blockNormalized =
+        const LatexBlockEnvironmentNormalizer().normalize(widget.text);
+    _tokens = ContentTokenizer.tokenize(
+      ContentNormalizer.normalizeForRender(blockNormalized.text),
+    );
+    _structurallyUnsafe = !blockNormalized.renderability.isRenderable &&
+        !_canSafelyLocalizeStructuralFailure(_tokens);
+    _blockInlineTokens = {
+      for (final token in _tokens)
+        if (token is InlineMathToken &&
+            LatexComplexityClassifier.shouldRenderAsBlock(token.tex))
+          token,
+    };
+  }
+
+  @override
+  void debugFillProperties(DiagnosticPropertiesBuilder properties) {
+    super.debugFillProperties(properties);
+    properties.add(IntProperty('preparationCount', _preparationCount));
+  }
+
+  @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final color =
-        textColor ?? theme.textTheme.bodyLarge?.color ?? Colors.black87;
+        widget.textColor ?? theme.textTheme.bodyLarge?.color ?? Colors.black87;
     final style = TextStyle(
-      fontSize: fontSize,
+      fontSize: widget.fontSize,
       color: color,
-      fontWeight: fontWeight,
+      fontWeight: widget.fontWeight,
       height: 1.65,
     );
-    final blockNormalized =
-        const LatexBlockEnvironmentNormalizer().normalize(text);
-    final normalized =
-        ContentNormalizer.normalizeForRender(blockNormalized.text);
-    final tokens = ContentTokenizer.tokenize(normalized);
-    if (!blockNormalized.renderability.isRenderable &&
-        !_canSafelyLocalizeStructuralFailure(tokens)) {
+    final tokens = _tokens;
+    if (_structurallyUnsafe) {
       if (kDebugMode) {
         debugPrint('Structured LaTeX render fallback: structurally_unsafe');
       }
       return _LatexErrorChip(
-        tex: text,
+        tex: widget.text,
         style: style,
         inline: false,
       );
@@ -75,7 +119,7 @@ class StructuredContentRenderer extends StatelessWidget {
         tokens: List<ContentToken>.from(inlineTokens),
         style: style,
         color: color,
-        fontSize: fontSize,
+        fontSize: widget.fontSize,
       ));
       inlineTokens.clear();
     }
@@ -87,7 +131,7 @@ class StructuredContentRenderer extends StatelessWidget {
           tex: token.tex,
           style: style,
           color: color,
-          fontSize: fontSize,
+          fontSize: widget.fontSize,
         ));
       } else if (token is ImageToken) {
         flushInline();
@@ -96,13 +140,13 @@ class StructuredContentRenderer extends StatelessWidget {
         flushInline();
         widgets.add(_ParseErrorView(token: token, style: style));
       } else if (token is InlineMathToken &&
-          LatexComplexityClassifier.shouldRenderAsBlock(token.tex)) {
+          _blockInlineTokens.contains(token)) {
         flushInline();
         widgets.add(_BlockMathView(
           tex: token.tex,
           style: style,
           color: color,
-          fontSize: fontSize,
+          fontSize: widget.fontSize,
         ));
       } else if (token is TextToken && token.text.contains('\n')) {
         _appendSplitTextToken(token, inlineTokens, flushInline, widgets);
@@ -119,7 +163,7 @@ class StructuredContentRenderer extends StatelessWidget {
       children: [
         for (var i = 0; i < widgets.length; i++) ...[
           widgets[i],
-          if (i != widgets.length - 1) SizedBox(height: fontSize * 0.35),
+          if (i != widgets.length - 1) SizedBox(height: widget.fontSize * 0.35),
         ],
       ],
     );
@@ -161,7 +205,7 @@ class StructuredContentRenderer extends StatelessWidget {
   }
 
   Widget _buildImage(BuildContext context, ImageToken token) {
-    final builder = imageBuilder;
+    final builder = widget.imageBuilder;
     if (builder != null) {
       return builder(context, token.uri, token.alt);
     }
@@ -182,7 +226,7 @@ class StructuredContentRenderer extends StatelessWidget {
       if (i != parts.length - 1) {
         flushInline();
         if (parts[i].isEmpty) {
-          widgets.add(SizedBox(height: fontSize * 0.35));
+          widgets.add(SizedBox(height: widget.fontSize * 0.35));
         }
       }
     }
@@ -980,7 +1024,7 @@ class _BlockMathView extends StatelessWidget {
   }
 }
 
-class _MathTexView extends StatelessWidget {
+class _MathTexView extends StatefulWidget {
   final String tex;
   final TextStyle style;
   final Color color;
@@ -996,27 +1040,64 @@ class _MathTexView extends StatelessWidget {
   });
 
   @override
+  State<_MathTexView> createState() => _MathTexViewState();
+}
+
+class _MathTexViewState extends State<_MathTexView> {
+  late String _safeTex;
+  late bool _isRenderable;
+  int _preparationCount = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _prepare();
+  }
+
+  @override
+  void didUpdateWidget(_MathTexView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.tex != widget.tex) _prepare();
+  }
+
+  void _prepare() {
+    assert(() {
+      _preparationCount++;
+      return true;
+    }());
+    _safeTex = _MathTexSanitizer.sanitize(widget.tex);
+    _isRenderable = const LatexRenderabilityChecker()
+        .check(
+          _safeTex,
+          requireMathContext: false,
+          assumeMathContext: true,
+        )
+        .isRenderable;
+  }
+
+  @override
+  void debugFillProperties(DiagnosticPropertiesBuilder properties) {
+    super.debugFillProperties(properties);
+    properties.add(IntProperty('preparationCount', _preparationCount));
+  }
+
+  @override
   Widget build(BuildContext context) {
-    final safeTex = _MathTexSanitizer.sanitize(tex);
-    final renderability = const LatexRenderabilityChecker().check(
-      safeTex,
-      requireMathContext: false,
-      assumeMathContext: true,
-    );
-    if (!renderability.isRenderable) {
+    if (!_isRenderable) {
       if (kDebugMode) {
         debugPrint('Structured LaTeX render fallback: structurally_unsafe');
       }
       return _LatexErrorChip(
-        tex: tex,
-        style: style,
-        inline: inline,
+        tex: widget.tex,
+        style: widget.style,
+        inline: widget.inline,
       );
     }
     return Math.tex(
-      safeTex,
-      textStyle: style.copyWith(color: color, fontSize: fontSize),
-      mathStyle: inline ? MathStyle.text : MathStyle.display,
+      _safeTex,
+      textStyle:
+          widget.style.copyWith(color: widget.color, fontSize: widget.fontSize),
+      mathStyle: widget.inline ? MathStyle.text : MathStyle.display,
       textScaleFactor: 1.0,
       settings: const TexParserSettings(strict: Strict.ignore),
       onErrorFallback: (err) {
@@ -1024,9 +1105,9 @@ class _MathTexView extends StatelessWidget {
           debugPrint('Structured LaTeX render fallback: parse_error');
         }
         return _LatexErrorChip(
-          tex: tex,
-          style: style,
-          inline: inline,
+          tex: widget.tex,
+          style: widget.style,
+          inline: widget.inline,
         );
       },
     );

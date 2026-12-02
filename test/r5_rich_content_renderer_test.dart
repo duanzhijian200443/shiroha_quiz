@@ -1,3 +1,6 @@
+import 'dart:math' as random;
+
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart' hide TableCell, TableRow;
 import 'package:flutter_math_fork/flutter_math.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -5,6 +8,10 @@ import 'package:shiroha_quiz/domain/content/content_node.dart';
 import 'package:shiroha_quiz/domain/content/rich_content.dart';
 import 'package:shiroha_quiz/domain/question/question_draft_v2.dart';
 import 'package:shiroha_quiz/ui/widgets/structured_content_renderer.dart';
+
+import 'package:shiroha_quiz/utils/content_tokenizer.dart';
+
+import 'support/content_tokenizer_baseline.dart';
 
 void main() {
   Widget host(Widget child) {
@@ -14,6 +21,236 @@ void main() {
       ),
     );
   }
+
+  group('preprocessing equivalence and lifetime', () {
+    test('scanners match frozen outputs and math spans cover source losslessly',
+        () {
+      final rng = random.Random(5931);
+      const pieces = [
+        '中😀',
+        r'\',
+        r'\\',
+        r'$',
+        r'$$',
+        r'\(',
+        r'\)',
+        r'\[',
+        r'\]',
+        '![',
+        ']',
+        '(',
+        ')',
+        '___',
+        'x',
+        '5',
+        '\n',
+        '\r',
+        ' ',
+        'https://example.test/a',
+        'bad%xx',
+        ':',
+      ];
+      final cases = [
+        '',
+        r'\(\( x \)\)',
+        r'$a \(b\)$',
+        r'\$5 and $10',
+        r'\\$x$ \\\$y$',
+        r'$$ $$ tail',
+        r'\) $x$',
+        r'$x$2',
+        r'$x$ ___ ![a](https://example.test)',
+        '![![![alt](https://example.test/a)',
+        '![![bad](relative)![ok](https://example.test)',
+        '![a](bad%xx)![b]()![c](https://example.test)',
+        for (final n in [1, 2, 31, 128, 2048]) ...[
+          '${r'\' * n}' r'$x$ suffix',
+          r'\(a ' + (r'\' * n) + r' b\)',
+          '![${'![' * n}',
+          '${'![' * n}]broken',
+          '${'![' * n}](unclosed',
+          '${'![' * n}](relative)',
+          '${'![' * n}](https://example.test)',
+        ],
+        for (var n = 0; n < 3000; n++)
+          List.generate(1 + rng.nextInt(60),
+              (_) => pieces[rng.nextInt(pieces.length)]).join(),
+      ];
+      for (var caseIndex = 0; caseIndex < cases.length; caseIndex++) {
+        final input = cases[caseIndex];
+        expect(tokenSnapshot(ContentTokenizer.tokenize(input)),
+            tokenSnapshot(BaselineContentTokenizer.tokenize(input)),
+            reason: 'legacy case $caseIndex');
+        final spans = ContentTokenizer.tokenizeMathSpans(input);
+        expect(spanSnapshot(spans),
+            spanSnapshot(BaselineContentTokenizer.tokenizeMathSpans(input)),
+            reason: 'math case $caseIndex');
+        var end = 0;
+        final restored = StringBuffer();
+        for (final span in spans) {
+          expect(span.start, end);
+          expect(span.end, greaterThan(span.start));
+          final raw = switch (span.token) {
+            TextToken(:final text) => text,
+            InlineMathToken(:final raw) => raw,
+            BlockMathToken(:final raw) => raw,
+            _ => throw StateError('Unexpected math span token'),
+          };
+          expect(raw, input.substring(span.start, span.end));
+          restored.write(raw);
+          end = span.end;
+        }
+        expect(end, input.length);
+        expect(restored.toString(), input);
+      }
+    });
+
+    testWidgets(
+        'unchanged legacy content prepares once across parent and theme rebuilds',
+        (tester) async {
+      var text = r'Before \(x^2\) after';
+      var size = 16.0;
+      var color = Colors.blue;
+      var weight = FontWeight.normal;
+      var dark = false;
+      late StateSetter rebuild;
+      await tester.pumpWidget(StatefulBuilder(builder: (context, setState) {
+        rebuild = setState;
+        return MaterialApp(
+          theme: ThemeData(
+              brightness: dark ? Brightness.dark : Brightness.light,
+              textTheme: TextTheme(bodyLarge: TextStyle(color: color))),
+          home: Scaffold(
+              body: StructuredContentRenderer(
+                  text: text, fontSize: size, fontWeight: weight)),
+        );
+      }));
+      final initialStates = preprocessingStates(tester);
+      expect(preparationCounts(tester), [1, 1]);
+      for (var i = 0; i < 20; i++) {
+        rebuild(() {
+          // Recreate the String as well: equality, not identity, owns reuse.
+          text = String.fromCharCodes(text.codeUnits);
+          size = i.isEven ? 18 : 22;
+          color = i.isEven ? Colors.red : Colors.green;
+          weight = FontWeight.bold;
+          dark = !dark;
+        });
+        await tester.pumpAndSettle();
+        expect(preprocessingStates(tester), initialStates);
+        expect(preparationCounts(tester), [1, 1]);
+        final math = tester.widget<Math>(find.byType(Math));
+        expect(math.textStyle!.fontSize, size);
+        expect(math.textStyle!.color, color);
+        expect(math.textStyle!.fontWeight, weight);
+      }
+      rebuild(() {
+        text = r'Before \(y+1\) after';
+      });
+      await tester.pumpAndSettle();
+      expect(preparationCounts(tester), [2, 2]);
+      // Text-only changes invalidate tokenization but retain the same formula.
+      rebuild(() {
+        text = r'Changed \(y+1\) after';
+      });
+      await tester.pumpAndSettle();
+      expect(preparationCounts(tester), [3, 2]);
+      expect(
+          find.textContaining('Changed', findRichText: true), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets(
+        'typed math caches unsafe and parser-error formulas and recovers',
+        (tester) async {
+      var tex = r'x^2';
+      var size = 16.0;
+      late StateSetter rebuild;
+      await tester
+          .pumpWidget(host(StatefulBuilder(builder: (context, setState) {
+        rebuild = setState;
+        return RichContentRenderer(
+            fontSize: size,
+            content: RichContent(nodes: [
+              const TextNode(r'Literal $x$ \(y\) **z** ![a](sandbox://asset) '),
+              InlineMathNode(tex),
+            ]));
+      })));
+      final state = preprocessingStates(tester).single;
+      var expectedCount = 1;
+      for (final next in [r'\left(x', r'\unsupportedcommand{x}', r'y+1']) {
+        rebuild(() {
+          tex = next;
+        });
+        await tester.pumpAndSettle();
+        expectedCount++;
+        expect(preprocessingStates(tester).single, same(state));
+        expect(preparationCounts(tester), [expectedCount]);
+        for (var i = 0; i < 5; i++) {
+          rebuild(() {
+            size = 18 + i.toDouble();
+          });
+          await tester.pumpAndSettle();
+          expect(preparationCounts(tester), [expectedCount]);
+        }
+        if (next != r'y+1') {
+          expect(find.text(next), findsOneWidget);
+          expect(tester.widget<Text>(find.text(next)).style!.fontSize,
+              closeTo(size * .86, .001));
+        }
+        expect(
+            find.textContaining(
+                r'Literal $x$ \(y\) **z** ![a](sandbox://asset)',
+                findRichText: true),
+            findsOneWidget);
+        expect(tester.takeException(), isNull);
+      }
+      expect(find.byType(Math), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pumpWidget(host(RichContentRenderer(
+          content: RichContent(nodes: [InlineMathNode(tex)]))));
+      expect(preparationCounts(tester), [1]);
+      expect(preprocessingStates(tester).single, isNot(same(state)));
+    });
+
+    testWidgets(
+        'legacy whole-content failure, empty and replacement image builder update',
+        (tester) async {
+      var text = r'\begin{array}{c}x';
+      var imageLabel = 'first';
+      late StateSetter rebuild;
+      await tester
+          .pumpWidget(host(StatefulBuilder(builder: (context, setState) {
+        rebuild = setState;
+        return StructuredContentRenderer(
+            text: text, imageBuilder: (_, __, ___) => Text(imageLabel));
+      })));
+      expect(preparationCounts(tester), [1]);
+      expect(find.text(text), findsOneWidget);
+      rebuild(() {});
+      await tester.pump();
+      expect(preparationCounts(tester), [1]);
+      rebuild(() {
+        text = '';
+      });
+      await tester.pump();
+      expect(preparationCounts(tester), [2]);
+      expect(tester.getSize(find.byType(StructuredContentRenderer)), Size.zero);
+      rebuild(() {
+        text = '![a](https://example.test)';
+      });
+      await tester.pump();
+      expect(preparationCounts(tester), [3]);
+      expect(find.text('first'), findsOneWidget);
+      rebuild(() {
+        imageLabel = 'second';
+      });
+      await tester.pump();
+      expect(preparationCounts(tester), [3]);
+      expect(find.text('second'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+  });
 
   group('RichContentRenderer', () {
     testWidgets('A: empty RichContent renders an empty widget', (tester) async {
@@ -625,3 +862,20 @@ void main() {
     });
   });
 }
+
+List<State> preprocessingStates(WidgetTester tester) =>
+    tester.allStates.where((state) {
+      final properties = DiagnosticPropertiesBuilder();
+      state.debugFillProperties(properties);
+      return properties.properties
+          .any((property) => property.name == 'preparationCount');
+    }).toList();
+
+List<int> preparationCounts(WidgetTester tester) =>
+    preprocessingStates(tester).map((state) {
+      final properties = DiagnosticPropertiesBuilder();
+      state.debugFillProperties(properties);
+      return properties.properties
+          .singleWhere((property) => property.name == 'preparationCount')
+          .value as int;
+    }).toList();
