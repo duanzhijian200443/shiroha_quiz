@@ -1152,8 +1152,11 @@ class _PracticePageState extends State<PracticePage> {
               itemBuilder: (_) => [
                     PopupMenuItem(
                         value: 'variant',
-                        enabled:
-                            !_isGeneratingVariant && _currentQuestion != null,
+                        enabled: !_isGeneratingVariant &&
+                            _currentQuestion != null &&
+                            AiDependenciesScope.maybeOf(context)
+                                    ?.practiceVariantPreview !=
+                                null,
                         child: const Row(children: [
                           Icon(Icons.auto_awesome_outlined, size: 20),
                           SizedBox(width: 10),
@@ -1868,6 +1871,7 @@ class _PracticePageState extends State<PracticePage> {
   void _generateVariant() async {
     final view = _currentQuestion;
     if (view == null || _isGeneratingVariant) return;
+    final route = ModalRoute.of(context);
 
     setState(() {
       _isGeneratingVariant = true;
@@ -1875,7 +1879,8 @@ class _PracticePageState extends State<PracticePage> {
 
     try {
       final newQuestion = await generatePracticeVariant(context, view);
-      if (!mounted) return;
+      // A popped route stays mounted until its reverse transition finishes.
+      if (!mounted || route?.isActive == false) return;
 
       // Enqueue the preview without writing it into the source bank.
       _queue?.requeueQuestion(LegacyPersistedQuestion(question: newQuestion));
@@ -1884,7 +1889,7 @@ class _PracticePageState extends State<PracticePage> {
         const SnackBar(content: Text('✨ 变种题生成成功！已加入队列。')),
       );
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || route?.isActive == false) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text('❌ AI 调用失败: $e'),

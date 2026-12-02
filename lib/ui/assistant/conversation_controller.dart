@@ -96,6 +96,11 @@ final class ConversationController extends ChangeNotifier {
 
   AssistantTurnPhase turnPhase = AssistantTurnPhase.idle;
   String transientAssistantText = '';
+
+  // Pure text updates have no effect on history, actions or the composer.
+  // The first delta still publishes the phase change through this controller.
+  final ChangeNotifier _streamingTextChanges = ChangeNotifier();
+  Listenable get streamingTextChanges => _streamingTextChanges;
   AgentTurnFailure? turnFailure;
   String? activeToolName;
   late final AssistantArtifactController artifacts;
@@ -644,8 +649,14 @@ final class ConversationController extends ChangeNotifier {
     if (_activeSession != session || _turnEpoch != epoch || _disposed) return;
     switch (event) {
       case AgentTurnTextDelta(:final text):
+        final wasStreaming = turnPhase == AssistantTurnPhase.streaming;
+        final hadText = transientAssistantText.isNotEmpty;
         transientAssistantText += text;
         turnPhase = AssistantTurnPhase.streaming;
+        if (wasStreaming && hadText) {
+          _streamingTextChanges.notifyListeners();
+          return;
+        }
       case AgentTurnWebSearchEvent(:final isSearching):
         turnPhase = isSearching
             ? AssistantTurnPhase.searchingWeb
@@ -1053,6 +1064,7 @@ final class ConversationController extends ChangeNotifier {
     composer.dispose();
     artifacts.removeListener(_handleArtifactsChanged);
     artifacts.dispose();
+    _streamingTextChanges.dispose();
     _turnEpoch++;
     _activeSession?.cancel();
     _activeSession = null;

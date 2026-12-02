@@ -147,6 +147,16 @@ final class _EmptyConversations extends Fake
 final class _MemoryConversations extends Fake
     implements ConversationRepositoryPort {
   bool failListReads = false;
+  ConversationThreadSlice? olderPage;
+
+  @override
+  Future<ConversationThreadSlice> loadConversation({
+    required String conversationId,
+    required int limit,
+    int? beforeSequence,
+  }) async =>
+      olderPage!;
+
   final List<Conversation> conversations = <Conversation>[];
   final List<ConversationMessage> messages = <ConversationMessage>[];
   final List<ConversationFileRef> candidates = <ConversationFileRef>[
@@ -622,6 +632,84 @@ Future<_PreparedAssistantPresentation> _prepareFailurePresentation() async {
   );
 }
 
+ConversationThreadSlice _syntheticHistory(
+  int count, {
+  int firstSequence = 1,
+  bool hasMoreBefore = false,
+}) =>
+    ConversationThreadSlice(
+      conversation: Conversation(
+        conversationId: 'conversation-test',
+        scope: ConversationScope.global(),
+        title: 'Synthetic history',
+        createdAt: DateTime.utc(2026),
+        updatedAt: DateTime.utc(2026),
+      ),
+      messages: List.generate(count, (index) {
+        final sequence = firstSequence + index;
+        return ConversationMessage(
+          messageId: 'history-$sequence',
+          conversationId: 'conversation-test',
+          sequence: sequence,
+          role: ConversationMessageRole.assistant,
+          content:
+              'synthetic $sequence${List.filled(sequence % 4, "\nvariable height").join()}',
+          createdAt: DateTime.utc(2026),
+        );
+      }),
+      files: const [],
+      hasMoreBefore: hasMoreBefore,
+      nextBeforeSequence: hasMoreBefore ? firstSequence : null,
+    );
+
+Finder get _timeline =>
+    find.byKey(const ValueKey<String>('u1-ux0-assistant-content'));
+
+ScrollPosition _timelinePosition(WidgetTester tester) => tester
+    .state<ScrollableState>(
+      find.descendant(of: _timeline, matching: find.byType(Scrollable)),
+    )
+    .position;
+
+Finder _visibleHistory(WidgetTester tester) {
+  final viewport = tester.getRect(_timeline);
+  return find.byWidgetPredicate((widget) {
+    final key = widget.key;
+    if (key is! ValueKey<String> ||
+        !key.value.startsWith('c0-message-history-')) {
+      return false;
+    }
+    final rect = tester.getRect(find.byKey(key));
+    return rect.top >= viewport.top && rect.bottom <= viewport.bottom;
+  }).first;
+}
+
+Future<void> _pumpProjectedSuccess(
+  WidgetTester tester,
+  ConversationController controller, {
+  required int count,
+  required String lastMessageId,
+}) async {
+  for (var frame = 0; frame < 8; frame++) {
+    // Result projection awaits stream cancellation, not just a scheduled frame.
+    await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+    await tester.pump();
+    if (controller.turnPhase == AssistantTurnPhase.idle &&
+        controller.activeThread!.messages.length == count) {
+      break;
+    }
+  }
+  await tester.pumpAndSettle();
+  expect(controller.turnPhase, AssistantTurnPhase.idle);
+  expect(controller.hasActiveTurn, isFalse);
+  expect(controller.isSending, isFalse);
+  expect(controller.transientAssistantText, isEmpty);
+  expect(controller.activeThread!.messages, hasLength(count));
+  expect(controller.activeThread!.messages.last.messageId, lastMessageId);
+  expect(find.byKey(const ValueKey<String>('a0-transient-assistant')),
+      findsNothing);
+}
+
 void main() {
   group('wide desktop return to Assistant', () {
     final composer = find.byKey(const ValueKey('u1-ux0-composer'));
@@ -702,6 +790,353 @@ void main() {
       await tester.pumpAndSettle();
       expect(tester.widget<TextField>(composer).controller!.text, isEmpty);
     });
+  });
+
+  for (final historyCount in [1, 30]) {
+    for (final followLatest in [false, true]) {
+      testWidgets(
+          'long transient terminal: history=$historyCount follow=$followLatest',
+          (tester) async {
+        await tester.binding.setSurfaceSize(const Size(1300, 800));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        final facade = _facade();
+        final turn = _UiTurnHarness();
+        final controller = ConversationController(
+            _conversationService(repo: _MemoryConversations()),
+            agentSettingsService: _agentSettingsService(),
+            startAgentTurn: turn.start);
+        final spaces = LearningSpacesController(facade);
+        final files = FileLibraryController(facade);
+        addTearDown(controller.dispose);
+        addTearDown(spaces.dispose);
+        addTearDown(files.dispose);
+        await controller.send('synthetic');
+        controller.activeThread = _syntheticHistory(historyCount);
+        await tester.pumpWidget(MaterialApp(
+            home: AssistantScreen(
+                spacesController: spaces,
+                fileController: files,
+                conversationController: controller,
+                showGlobalMenu: false)));
+        final text = List.generate(100, (i) => 'Synthetic line $i').join('\n');
+        turn.events.add(AgentTurnTextDelta(text));
+        await tester.pumpAndSettle();
+        if (!followLatest) {
+          await tester.drag(_timeline, const Offset(0, 440));
+          await tester.pumpAndSettle();
+        }
+        final transient =
+            find.byKey(const ValueKey<String>('a0-transient-assistant'));
+        final before = tester
+            .getTopLeft(find.descendant(
+                of: transient, matching: find.byType(AssistantContentRenderer)))
+            .dy;
+        final pixels = _timelinePosition(tester).pixels;
+        expect(pixels, followLatest ? 0 : greaterThan(120));
+        turn.complete(AgentTurnSuccess(
+            assistantMessage: ConversationMessage(
+                messageId: 'history-${historyCount + 1}',
+                conversationId: 'conversation-test',
+                sequence: historyCount + 1,
+                role: ConversationMessageRole.assistant,
+                content: text,
+                createdAt: DateTime.utc(2026))));
+        await _pumpProjectedSuccess(tester, controller,
+            count: historyCount + 1,
+            lastMessageId: 'history-${historyCount + 1}');
+        debugPrint(
+            'TERMINAL_ANCHOR beforeY=$before beforePixels=$pixels afterPixels=${_timelinePosition(tester).pixels} phase=${controller.turnPhase} count=${controller.activeThread!.messages.length}');
+        final persisted = find
+            .byKey(ValueKey<String>('c0-message-history-${historyCount + 1}'));
+        final after = tester
+            .getTopLeft(find.descendant(
+                of: persisted, matching: find.byType(AssistantContentRenderer)))
+            .dy;
+        debugPrint(
+            'TERMINAL_ANCHOR beforeY=$before afterY=$after beforePixels=$pixels afterPixels=${_timelinePosition(tester).pixels}');
+        expect(controller.activeThread!.messages.last.content, text);
+        if (followLatest) {
+          expect(_timelinePosition(tester).extentBefore, 0);
+        } else {
+          expect(after, closeTo(before, 1));
+          expect(_timelinePosition(tester).extentBefore, greaterThan(120));
+        }
+        await tester.pumpWidget(const SizedBox.shrink());
+      });
+    }
+  }
+  testWidgets('1000 histories build lazily and pure deltas rebuild no history',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1300, 800));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final facade = _facade();
+    final turn = _UiTurnHarness();
+    final controller = ConversationController(
+      _conversationService(repo: _MemoryConversations()),
+      agentSettingsService: _agentSettingsService(),
+      startAgentTurn: turn.start,
+    );
+    final prepared = _PreparedAssistantPresentation(
+      spacesController: LearningSpacesController(facade),
+      fileController: FileLibraryController(facade),
+      conversationController: controller,
+    );
+    addTearDown(prepared.dispose);
+    await controller.send('synthetic');
+    controller.activeThread = _syntheticHistory(1000);
+    var created = 0;
+    var historyBuilds = 0;
+    AssistantScreen.debugOnMessageItemCreated = () => created++;
+    final oldRebuildHook = debugOnRebuildDirtyWidget;
+    debugOnRebuildDirtyWidget = (element, builtOnce) {
+      if (element.widget.runtimeType.toString() == '_MessageBubble') {
+        historyBuilds++;
+      }
+      oldRebuildHook?.call(element, builtOnce);
+    };
+    addTearDown(() {
+      AssistantScreen.debugOnMessageItemCreated = null;
+      debugOnRebuildDirtyWidget = oldRebuildHook;
+    });
+    await tester.pumpWidget(MaterialApp(
+        home: AssistantScreen(
+      spacesController: prepared.spacesController,
+      fileController: prepared.fileController,
+      conversationController: controller,
+      showGlobalMenu: false,
+    )));
+    await tester.pumpAndSettle();
+    final initialCreated = created;
+    final initialRendered =
+        find.byType(AssistantContentRenderer).evaluate().length;
+    final viewport = tester.getRect(_timeline);
+    final initialVisible = find
+        .byType(AssistantContentRenderer)
+        .evaluate()
+        .where(
+          (element) =>
+              tester.getRect(find.byWidget(element.widget)).overlaps(viewport),
+        )
+        .length;
+    expect(initialCreated, inInclusiveRange(1, 40));
+    expect(initialRendered, inInclusiveRange(1, 40));
+    expect(find.byKey(const ValueKey<String>('c0-message-history-1000')),
+        findsOneWidget);
+    expect(find.byKey(const ValueKey<String>('c0-message-history-1')),
+        findsNothing);
+    turn.events.add(const AgentTurnTextDelta('start;'));
+    await tester.pumpAndSettle();
+    final beforeCreated = created;
+    final beforeBuilds = historyBuilds;
+    final chunks = List.generate(1000, (i) => '$i;');
+    for (var batch = 0; batch < 10; batch++) {
+      for (final chunk in chunks.skip(batch * 100).take(100)) {
+        turn.events.add(AgentTurnTextDelta(chunk));
+      }
+      await tester.pump();
+    }
+    expect(controller.transientAssistantText, 'start;${chunks.join()}');
+    expect(find.text('start;${chunks.join()}'), findsOneWidget);
+    expect(created - beforeCreated, 0);
+    expect(historyBuilds - beforeBuilds, 0);
+    debugPrint('ASSISTANT_METRICS history=1000 initialCreated=$initialCreated '
+        'initialRendered=$initialRendered initialVisible=$initialVisible deltas=1000 frames=10 '
+        'deltaHistoryCreated=${created - beforeCreated} deltaHistoryBuilds=${historyBuilds - beforeBuilds}');
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('short history stays top aligned in chronological order',
+      (tester) async {
+    final facade = _facade();
+    final controller = ConversationController(_conversationService(),
+        agentSettingsService: _agentSettingsService(),
+        startAgentTurn: _failedAgentTurn)
+      ..activeThread = _syntheticHistory(2, hasMoreBefore: true);
+    final spaces = LearningSpacesController(facade);
+    final files = FileLibraryController(facade);
+    addTearDown(controller.dispose);
+    addTearDown(spaces.dispose);
+    addTearDown(files.dispose);
+    await tester.pumpWidget(MaterialApp(
+        home: AssistantScreen(
+      spacesController: spaces,
+      fileController: files,
+      conversationController: controller,
+      showGlobalMenu: false,
+    )));
+    await tester.pumpAndSettle();
+    final title = tester.getTopLeft(find.text('Synthetic history')).dy;
+    expect(title, closeTo(76 + 28, 1));
+    final older = tester
+        .getTopLeft(
+            find.byKey(const ValueKey<String>('c0-load-older-messages')))
+        .dy;
+    final first = tester
+        .getTopLeft(find.byKey(const ValueKey<String>('c0-message-history-1')))
+        .dy;
+    final second = tester
+        .getTopLeft(find.byKey(const ValueKey<String>('c0-message-history-2')))
+        .dy;
+    expect(title, lessThan(older));
+    expect(older, lessThan(first));
+    expect(first, lessThan(second));
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets(
+      'older-message button preserves the first visible message after prepend',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1300, 800));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final facade = _facade();
+    final repository = _MemoryConversations()
+      ..olderPage = _syntheticHistory(50);
+    final controller = ConversationController(
+        _conversationService(repo: repository),
+        agentSettingsService: _agentSettingsService(),
+        startAgentTurn: _failedAgentTurn)
+      ..activeThread =
+          _syntheticHistory(30, firstSequence: 51, hasMoreBefore: true);
+    final spaces = LearningSpacesController(facade);
+    final files = FileLibraryController(facade);
+    addTearDown(controller.dispose);
+    addTearDown(spaces.dispose);
+    addTearDown(files.dispose);
+    await tester.pumpWidget(MaterialApp(
+        home: AssistantScreen(
+      spacesController: spaces,
+      fileController: files,
+      conversationController: controller,
+      showGlobalMenu: false,
+    )));
+    await tester.pumpAndSettle();
+    final older = find.byKey(const ValueKey<String>('c0-load-older-messages'));
+    await tester.scrollUntilVisible(older, 500,
+        scrollable:
+            find.descendant(of: _timeline, matching: find.byType(Scrollable)));
+    await tester.pumpAndSettle();
+    final anchor = find.byKey(const ValueKey<String>('c0-message-history-51'));
+    final before = tester.getTopLeft(anchor).dy;
+    await tester.tap(older);
+    await tester.pumpAndSettle();
+    expect(controller.activeThread!.messages, hasLength(80));
+    expect(tester.getTopLeft(anchor).dy, closeTo(before, 1));
+    expect(find.byKey(const ValueKey<String>('c0-message-history-80')),
+        findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets(
+      'queued old-controller text and scroll callbacks cannot alter replacement screen',
+      (tester) async {
+    final facade = _facade();
+    final turn = _UiTurnHarness();
+    final oldController = ConversationController(
+        _conversationService(repo: _MemoryConversations()),
+        agentSettingsService: _agentSettingsService(),
+        startAgentTurn: turn.start);
+    final replacement = ConversationController(_conversationService(),
+        agentSettingsService: _agentSettingsService(),
+        startAgentTurn: _failedAgentTurn)
+      ..activeThread = _syntheticHistory(2);
+    final spaces = LearningSpacesController(facade);
+    final files = FileLibraryController(facade);
+    addTearDown(oldController.dispose);
+    addTearDown(replacement.dispose);
+    addTearDown(spaces.dispose);
+    addTearDown(files.dispose);
+    Widget screen(ConversationController controller) => MaterialApp(
+            home: AssistantScreen(
+          spacesController: spaces,
+          fileController: files,
+          conversationController: controller,
+          showGlobalMenu: false,
+        ));
+    await oldController.send('old question');
+    oldController.activeThread = _syntheticHistory(1000);
+    await tester.pumpWidget(screen(oldController));
+    turn.events.add(const AgentTurnTextDelta('old queued text'));
+    await tester.pumpWidget(screen(replacement));
+    await tester.pumpAndSettle();
+    expect(find.text('old queued text'), findsNothing);
+    expect(find.text('Synthetic history'), findsOneWidget);
+    expect(_timelinePosition(tester).pixels, 0);
+    turn.events.add(const AgentTurnTextDelta('more old text'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('old text'), findsNothing);
+    expect(
+        tester.getTopLeft(find.text('Synthetic history')).dy, closeTo(104, 1));
+    await tester.pumpWidget(const SizedBox.shrink());
+    turn.events.add(const AgentTurnTextDelta('after screen disposal'));
+    await tester.pump();
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('reading anchor survives streaming growth and older-page prepend',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1300, 800));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final facade = _facade();
+    final repository = _MemoryConversations();
+    final turn = _UiTurnHarness();
+    final controller = ConversationController(
+        _conversationService(repo: repository),
+        agentSettingsService: _agentSettingsService(),
+        startAgentTurn: turn.start);
+    final spaces = LearningSpacesController(facade);
+    final files = FileLibraryController(facade);
+    addTearDown(controller.dispose);
+    addTearDown(spaces.dispose);
+    addTearDown(files.dispose);
+    await controller.send('synthetic');
+    controller.activeThread =
+        _syntheticHistory(30, firstSequence: 51, hasMoreBefore: true);
+    await tester.pumpWidget(MaterialApp(
+        home: AssistantScreen(
+      spacesController: spaces,
+      fileController: files,
+      conversationController: controller,
+      showGlobalMenu: false,
+    )));
+    turn.events.add(const AgentTurnTextDelta('first'));
+    await tester.pumpAndSettle();
+    await tester.drag(_timeline, const Offset(0, 440));
+    await tester.pumpAndSettle();
+    final anchorKey = tester.widget(_visibleHistory(tester)).key!;
+    final anchor = find.byKey(anchorKey);
+    final originalY = tester.getTopLeft(anchor).dy;
+    expect(_timelinePosition(tester).extentBefore, greaterThan(120));
+    turn.events
+        .add(AgentTurnTextDelta(List.filled(8, '\ngrowing reply').join()));
+    await tester.pumpAndSettle();
+    expect(tester.getTopLeft(anchor).dy, closeTo(originalY, 1));
+    repository.olderPage = _syntheticHistory(50);
+    await controller.loadOlderMessages();
+    await tester.pumpAndSettle();
+    expect(tester.getTopLeft(anchor).dy, closeTo(originalY, 1));
+    expect(controller.activeThread!.messages, hasLength(80));
+    expect(_timelinePosition(tester).extentBefore, greaterThan(120));
+    final finalText = controller.transientAssistantText;
+    turn.complete(AgentTurnSuccess(
+        assistantMessage: ConversationMessage(
+      messageId: 'history-81',
+      conversationId: 'conversation-test',
+      sequence: 81,
+      role: ConversationMessageRole.assistant,
+      content: finalText,
+      createdAt: DateTime.utc(2026),
+    )));
+    await _pumpProjectedSuccess(tester, controller,
+        count: 81, lastMessageId: 'history-81');
+    debugPrint(
+        'TERMINAL_HISTORY_ANCHOR beforeY=$originalY afterY=${tester.getTopLeft(anchor).dy}');
+    expect(tester.getTopLeft(anchor).dy, closeTo(originalY, 1));
+    await tester.scrollUntilVisible(find.text('Synthetic history'), 600,
+        scrollable:
+            find.descendant(of: _timeline, matching: find.byType(Scrollable)));
+    await tester.pumpAndSettle();
+    expect(find.text('Synthetic history'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
   });
 
   testWidgets('RWD Assistant keeps its draft across the sidebar breakpoint',
@@ -1218,12 +1653,12 @@ void main() {
       matching: find.byType(Scrollable),
     );
     final position = tester.state<ScrollableState>(scrollable).position;
-    expect(position.extentAfter, lessThanOrEqualTo(1));
+    expect(position.extentBefore, lessThanOrEqualTo(1));
 
     await tester.drag(content, const Offset(0, 360));
     await tester.pump();
     final userPosition = position.pixels;
-    expect(position.extentAfter, greaterThan(120));
+    expect(position.extentBefore, greaterThan(120));
 
     turn.events.add(const AgentTurnTextDelta(' tail'));
     await tester.pump();

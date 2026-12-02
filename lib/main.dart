@@ -1,4 +1,7 @@
 import 'application/practice/batch_practice.dart';
+import 'application/practice/practice_variant_preview.dart';
+import 'services/llm_service.dart';
+import 'services/practice/llm_practice_variant_generator.dart';
 import 'data/repositories/batch_practice_repository.dart';
 import 'application/practice/immediate_practice.dart';
 import 'data/repositories/practice_confirmation_repository.dart';
@@ -449,6 +452,10 @@ void runShirohaQuiz({
           ),
           idFactory: uuid.v4,
           clock: () => DateTime.now().toUtc(),
+        );
+        final practiceVariantPreview = PracticeVariantPreviewService(
+          LlmPracticeVariantGenerator(
+              LLMService(engineRepository: engineRepository)),
         );
         final answerCommitCommand = AiAnswerCommitCommand(
           persistencePort: AiAnswerCommitRepository(
@@ -962,6 +969,7 @@ void runShirohaQuiz({
           importTargetCatalogService: importTargetCatalog,
           importCommitService: importCommitService,
           answerGenerationService: answerGenerationService,
+          practiceVariantPreview: practiceVariantPreview,
           answerCommitCommand: answerCommitCommand,
           answerEntryGuard: answerEntryGuard,
           examMutationCommand: examMutationCommand,
@@ -1069,6 +1077,7 @@ class ShirohaQuizApp extends StatelessWidget {
     this.importTargetCatalogService,
     this.importCommitService,
     required this.answerGenerationService,
+    this.practiceVariantPreview,
     required this.answerCommitCommand,
     required this.answerEntryGuard,
     required this.examMutationCommand,
@@ -1124,6 +1133,7 @@ class ShirohaQuizApp extends StatelessWidget {
 
   /// P7 Application seams for the AI answer review UI.
   final AiAnswerGenerationService answerGenerationService;
+  final PracticeVariantPreviewService? practiceVariantPreview;
   final AiAnswerCommitCommand answerCommitCommand;
 
   /// ANSWER-ENTRY-GUARD routing seam for the legacy editor AI entry.
@@ -1278,6 +1288,7 @@ class ShirohaQuizApp extends StatelessWidget {
           importPreferencesSaver: importPreferencesSaver,
           importTargetCatalogService: importTargetCatalogService,
           answerGenerationService: answerGenerationService,
+          practiceVariantPreview: practiceVariantPreview,
           answerCommitCommand: answerCommitCommand,
           answerEntryGuard: answerEntryGuard,
           examMutationCommand: examMutationCommand,

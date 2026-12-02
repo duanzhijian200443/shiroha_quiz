@@ -20,6 +20,8 @@ import 'package:shiroha_quiz/ui/pages/bank_detail_screen.dart';
 import 'package:shiroha_quiz/ui/pages/batch_practice_page.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import '../../support/practice_variant_cases.dart';
+
 class _OtherPracticePorts extends Fake
     implements
         QuestionMutationPersistencePort,
@@ -113,6 +115,7 @@ Future<void> _tap(WidgetTester tester, Finder target) async {
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  practiceVariantCases();
   late Database db;
   late _ObservedBatchCommand command;
   final filters = <int?>[];
@@ -685,7 +688,7 @@ void main() {
       const sourceBank = '实际来源题库';
       late BatchPracticeSession initial;
       final ports = _ActionPracticePorts(db);
-      var generations = 0;
+      final llm = OfflineVariantLlm();
       await tester.runAsync(() async {
         await db.update('questions', {'bank_name': sourceBank},
             where: 'id=?', whereArgs: ['q1']);
@@ -698,38 +701,40 @@ void main() {
                         LegacyPersistedQuestion(question: Question.fromMap(row))
                     ]));
       });
-      await tester.pumpWidget(MaterialApp(
-          home: BatchPracticePage(
-              bankName: '混合训练展示名',
-              initialSession: initial,
-              command: command,
-              practiceCommands: actionCommands(ports),
-              variantGenerator: (source) async {
-                generations++;
-                expect(source.bankName, sourceBank);
-                expect(source.content, '题目甲');
-                return const Question(
-                    id: 'preview_new',
-                    type: 0,
-                    content: '生成的变种',
-                    options: '["A. One","B. Two"]',
-                    answer: 'A',
-                    createdAt: 3,
-                    bankName: '不应采纳的展示题库');
-              })));
+      await tester.pumpWidget(variantDependencies(
+          llm: llm,
+          child: MaterialApp(
+              home: BatchPracticePage(
+                  bankName: '混合训练展示名',
+                  initialSession: initial,
+                  command: command,
+                  practiceCommands: actionCommands(ports)))));
       await _wait(
           tester, () => find.byType(TextFormField).evaluate().isNotEmpty);
-      expect(generations, 0);
+      expect(llm.sources, isEmpty);
+      await _tap(tester, find.byTooltip('答题卡'));
+      await tester.pumpAndSettle();
+      await _tap(tester, find.text('2 · 未答'));
+      await _wait(tester, () => find.text('题目乙').evaluate().isNotEmpty);
       await _tap(tester, find.byTooltip('答题卡'));
       await tester.pumpAndSettle();
       await _tap(tester, find.text('1 · 未答'));
-      await tester.pumpAndSettle();
-      expect(generations, 0);
+      await _wait(
+          tester,
+          () =>
+              find.text('题目甲').evaluate().isNotEmpty &&
+              tester
+                  .widget<PopupMenuButton<String>>(
+                      find.byKey(const ValueKey('formal-practice-more')))
+                  .enabled);
+      expect(llm.sources, isEmpty);
       await _tap(tester, find.byTooltip('更多'));
       await tester.pumpAndSettle();
       await _tap(tester, find.text('生成变种题'));
       await _wait(tester, () => find.text('生成的变种').evaluate().isNotEmpty);
-      expect(generations, 1);
+      expect(llm.sources, hasLength(1));
+      expect(llm.sources.single.bankName, sourceBank);
+      expect(llm.sources.single.content, '题目甲');
       expect(ports.savedPreviews, isEmpty);
       await _tap(tester, find.text('One'));
       await tester.pumpAndSettle();
@@ -758,6 +763,151 @@ void main() {
       expect(tester.takeException(), isNull);
     });
   }
+
+  for (final failure in ['null', 'non-preview', 'exception']) {
+    testWidgets('formal variant $failure preserves the saved list and answers',
+        (tester) async {
+      mode = PracticeMode.immediate;
+      final llm = OfflineVariantLlm()
+        ..respond = (_) async => switch (failure) {
+              'null' => null,
+              'non-preview' => variantPreview.copyWith(id: 'persisted'),
+              _ => throw StateError('synthetic-private-provider-body'),
+            };
+      final ports = _ActionPracticePorts(db);
+      late BatchPracticeSession initial;
+      await tester.runAsync(() async {
+        initial = await command.openFormal(PracticeOrigin.bank(_bank, null),
+            bank: _bank);
+        initial =
+            await command.edit(initial, initial.items.first.id, answer('已有作答'));
+      });
+      await tester.pumpWidget(variantDependencies(
+          llm: llm,
+          child: MaterialApp(
+              home: BatchPracticePage(
+                  bankName: _bank,
+                  initialSession: initial,
+                  command: command,
+                  practiceCommands: actionCommands(ports)))));
+      await _wait(
+          tester, () => find.byType(TextFormField).evaluate().isNotEmpty);
+      await _tap(tester, find.byTooltip('更多'));
+      await tester.pumpAndSettle();
+      await _tap(tester, find.text('生成变种题'));
+      await _wait(
+          tester, () => find.text('操作未完成，请重新载入已保存的进度').evaluate().isNotEmpty);
+      expect(llm.sources, hasLength(1));
+      expect(find.text('生成的变种'), findsNothing);
+      expect(
+          find.textContaining('synthetic-private-provider-body'), findsNothing);
+      expect(ports.savedPreviews, isEmpty);
+      await tester.runAsync(() async {
+        final round = await command.loadExisting(initial);
+        expect(round!.revision, initial.revision);
+        expect(round.items.map((item) => item.questionId), ['q1', 'q2']);
+        expect(round.items.first.payload, initial.items.first.payload);
+        expect(await db.query('answer_attempts'), isEmpty);
+        expect(await db.query('review_logs'), isEmpty);
+      });
+      expect(sends, isEmpty);
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  for (final withScope in [false, true]) {
+    testWidgets('formal variant missing dependency with scope=$withScope',
+        (tester) async {
+      mode = PracticeMode.immediate;
+      final ports = _ActionPracticePorts(db);
+      late BatchPracticeSession initial;
+      await tester.runAsync(() async => initial = await command
+          .openFormal(PracticeOrigin.bank(_bank, null), bank: _bank));
+      final page = MaterialApp(
+          home: BatchPracticePage(
+              bankName: _bank,
+              command: command,
+              initialSession: initial,
+              practiceCommands: actionCommands(ports)));
+      await tester
+          .pumpWidget(withScope ? variantDependencies(child: page) : page);
+      await _wait(
+          tester, () => find.byType(TextFormField).evaluate().isNotEmpty);
+      await _tap(tester, find.byTooltip('更多'));
+      await tester.pumpAndSettle();
+      expect(
+          tester
+              .widget<PopupMenuItem<String>>(find.ancestor(
+                  of: find.text('生成变种题'),
+                  matching: find.byType(PopupMenuItem<String>)))
+              .enabled,
+          isFalse);
+      await tester.runAsync(() async {
+        final round = await command.loadExisting(initial);
+        expect(round!.revision, initial.revision);
+        expect(round.items.map((item) => item.questionId), ['q1', 'q2']);
+        expect(await db.query('answer_attempts'), isEmpty);
+        expect(await db.query('review_logs'), isEmpty);
+      });
+      expect(sends, isEmpty);
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  testWidgets('formal variant is unique and cannot navigate after route exit',
+      (tester) async {
+    mode = PracticeMode.immediate;
+    final reply = Completer<Question?>();
+    final llm = OfflineVariantLlm()..respond = (_) => reply.future;
+    final ports = _ActionPracticePorts(db);
+    late BatchPracticeSession initial;
+    await tester.runAsync(() async => initial = await command
+        .openFormal(PracticeOrigin.bank(_bank, null), bank: _bank));
+    await tester.pumpWidget(variantDependencies(
+        llm: llm,
+        child: MaterialApp(
+            home: Builder(
+                builder: (context) => Scaffold(
+                    body: TextButton(
+                        onPressed: () => Navigator.of(context).push<void>(
+                            MaterialPageRoute(
+                                builder: (_) => BatchPracticePage(
+                                    bankName: _bank,
+                                    command: command,
+                                    initialSession: initial,
+                                    practiceCommands: actionCommands(ports)))),
+                        child: const Text('打开练习')))))));
+    await _tap(tester, find.text('打开练习'));
+    await _wait(tester, () => find.byType(TextFormField).evaluate().isNotEmpty);
+    await tester.pumpAndSettle();
+    await _tap(tester, find.byTooltip('更多'));
+    await tester.pumpAndSettle();
+    await _tap(tester, find.text('生成变种题'));
+    await _wait(tester, () => llm.sources.isNotEmpty);
+    expect(
+        tester
+            .widget<PopupMenuButton<String>>(
+                find.byKey(const ValueKey('formal-practice-more')))
+            .enabled,
+        isFalse);
+    await _tap(tester, find.byType(BackButton));
+    await _wait(tester, () => find.text('打开练习').evaluate().isNotEmpty);
+    reply.complete(variantPreview);
+    await tester.pumpAndSettle();
+    expect(find.text('打开练习'), findsOneWidget);
+    expect(find.text('生成的变种'), findsNothing);
+    expect(llm.sources, hasLength(1));
+    expect(ports.savedPreviews, isEmpty);
+    await tester.runAsync(() async {
+      final round = await command.loadExisting(initial);
+      expect(round!.revision, initial.revision);
+      expect(round.items.map((item) => item.questionId), ['q1', 'q2']);
+      expect(await db.query('answer_attempts'), isEmpty);
+      expect(await db.query('review_logs'), isEmpty);
+    });
+    expect(sends, isEmpty);
+    expect(tester.takeException(), isNull);
+  });
 
   testWidgets(
       'bank resumes the selected unfinished round and refreshes after settlement',

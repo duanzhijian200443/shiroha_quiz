@@ -1,29 +1,23 @@
 import 'package:flutter/material.dart';
 
+import '../../application/practice/practice_variant_preview.dart';
+import '../../data/models/practice_variant_question_adapter.dart';
 import '../../data/models/question.dart';
-import '../../services/llm_service.dart';
 import '../dependencies/ai_dependencies_scope.dart';
 import '../models/practice_question_view.dart';
 
-typedef PracticeVariantGenerator = Future<Question?> Function(Question source);
-
-/// Reuses the existing text-model variant operation and its typed-aware seed.
-/// The result stays a preview belonging to the source question's actual bank.
+/// Sends the existing typed-aware seed through the injected Application entry.
 Future<Question> generatePracticeVariant(
-    BuildContext context, PracticeQuestionView view,
-    {PracticeVariantGenerator? generate}) async {
+    BuildContext context, PracticeQuestionView view) async {
   final source = view.interactionQuestion;
   if (source == null) throw StateError('题目无法用于生成变种题');
-  final operation = generate ??
-      LLMService(
-              engineRepository:
-                  AiDependenciesScope.of(context).engineRepository)
-          .generateVariantQuestion;
-  final result = await operation(source);
-  if (result == null || !(result.id?.startsWith('preview_') ?? false)) {
-    throw StateError('未取得可预览的变种题');
+  final service = AiDependenciesScope.maybeOf(context)?.practiceVariantPreview;
+  if (service == null) {
+    throw const PracticeVariantPreviewException('变种题生成服务不可用');
   }
-  return result.copyWith(bankName: view.bankName);
+  return PracticeVariantQuestionAdapter.toQuestion(await service.generate(
+    PracticeVariantQuestionAdapter.fromQuestion(source),
+  ));
 }
 
 Future<bool> confirmPracticeQuestionDeletion(BuildContext context) async =>
