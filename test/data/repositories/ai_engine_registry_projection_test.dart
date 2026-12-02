@@ -1,10 +1,18 @@
+import 'dart:convert';
+
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:shiroha_quiz/application/ai_config/ai_config_service.dart';
 import 'package:shiroha_quiz/core/database/database_helper.dart';
 import 'package:shiroha_quiz/data/models/ai_engine_profile.dart';
 import 'package:shiroha_quiz/data/repositories/ai_config_store.dart';
 import 'package:shiroha_quiz/data/repositories/ai_config_repository.dart';
 import 'package:shiroha_quiz/data/repositories/ai_engine_repository.dart';
 import 'package:shiroha_quiz/domain/ai_config/ai_config_contracts.dart';
+import 'package:shiroha_quiz/services/llm_api_client.dart';
+import 'package:shiroha_quiz/services/llm_providers/ai_provider_connection.dart';
+import 'package:shiroha_quiz/services/llm_providers/llm_provider_client.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import '../../support/memory_engine_credential_store.dart';
@@ -18,6 +26,100 @@ void main() {
   });
   setUp(() => DatabaseHelper.resetRuntimeProfileForTesting());
   tearDown(() => DatabaseHelper.resetRuntimeProfileForTesting());
+
+  test(
+      'Gemini catalog and bare IDs keep their bindings through refresh and invocation',
+      () async {
+    const endpoint = 'https://catalog.invalid/gateway/v1beta/';
+    const bareId = 'Gemini-Foo';
+    const catalogId = 'models/$bareId';
+    const credential = 'fixture+&key';
+    final catalog = MockClient((request) async {
+      expect(request.method, 'GET');
+      expect(request.url.path, '/gateway/v1beta/models');
+      expect(request.url.queryParameters, {'key': credential});
+      return http.Response('{"models":[{"name":"$catalogId"}]}', 200);
+    });
+    final store = SqliteAiConfigStore(databaseHelper: DatabaseHelper.instance);
+    final credentials = MemoryEngineCredentialStore();
+    final repository =
+        AiConfigRepository(store: store, credentialStore: credentials);
+    final engines = AiEngineRepository(
+      store: DatabaseHelper.instance,
+      credentialStore: credentials,
+      configRepository: repository,
+    );
+    var sequence = 0;
+    final config = AiConfigService(
+      repository: repository,
+      providerConnection: HttpAiProviderConnection(client: catalog),
+      modelRefFactory: () => 'ref-${++sequence}',
+      clock: () => 1,
+    );
+    final providerId = await config.createProvider(
+      kind: AiProviderKind.gemini,
+      displayName: 'Fixture',
+      baseUrl: endpoint,
+      credential: credential,
+    );
+    final bareRef = await config.addCustomModel(
+        providerId: providerId, canonicalModelId: bareId);
+    await config.syncModels(providerId);
+    final catalogRef = (await config.listModelsForProvider(providerId))
+        .singleWhere((model) => model.canonicalModelId == catalogId)
+        .modelRef;
+    expect(catalogRef, isNot(bareRef));
+    await config.applyBinding(
+        slot: AiCapabilitySlot.textModel,
+        modelRef: catalogRef,
+        expectedRevision: null);
+    await config.applyBinding(
+        slot: AiCapabilitySlot.imageUnderstanding,
+        modelRef: bareRef,
+        expectedRevision: null);
+    await config.syncModels(providerId);
+
+    final text = (await engines.getActiveTextEngine())!;
+    final vision = (await engines.getActiveVisionEngine())!;
+    expect([text.id, text.modelName, text.providerKind],
+        [catalogRef, catalogId, AiProviderKind.gemini]);
+    expect([vision.id, vision.modelName, vision.providerKind],
+        [bareRef, bareId, AiProviderKind.gemini]);
+    expect(
+        (await engines.getEngines(AiEngineType.text))
+            .map((engine) => engine.providerKind),
+        everyElement(AiProviderKind.gemini));
+
+    final requests = <http.Request>[];
+    await http.runWithClient(() async {
+      const llm = LlmApiClient();
+      expect(await llm.callText(profile: text, prompt: 'text'), 'ok');
+      expect(
+          await llm.callVision(profile: vision, prompt: 'vision', assets: [
+            LlmVisionAsset.inline(mimeType: 'image/png', base64Data: 'AA=='),
+          ]),
+          'ok');
+    },
+        () => MockClient((request) async {
+              requests.add(request);
+              return http.Response(
+                  '{"candidates":[{"content":{"parts":[{"text":"ok"}]}}]}',
+                  200);
+            }));
+    expect(requests, hasLength(2));
+    for (final request in requests) {
+      expect(request.method, 'POST');
+      expect(request.url.host, 'catalog.invalid');
+      expect(
+          request.url.path, '/gateway/v1beta/models/$bareId:generateContent');
+      expect(request.url.queryParameters, {'key': credential});
+      expect(request.headers.containsKey('Authorization'), isFalse);
+      expect(jsonDecode(request.body), contains('contents'));
+    }
+    final visionParts =
+        jsonDecode(requests.last.body)['contents'][0]['parts'] as List;
+    expect(visionParts.last, contains('inline_data'));
+  });
 
   test('active legacy projection reads v24 authority and secure credential',
       () async {

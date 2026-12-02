@@ -170,7 +170,7 @@ $userAnswer
       throw Exception('请先前往“我的”页面配置多模态视觉引擎');
     }
 
-    final providerKind = LlmProviderRegistry.kindForBaseUrl(profile.baseUrl);
+    final providerKind = LlmProviderRegistry.kindForProfile(profile);
     if (providerKind != LlmProviderKind.gemini) {
       throw Exception('PDF Base64 解析目前仅支持 Gemini 视觉引擎，请切换视觉引擎后重试。');
     }

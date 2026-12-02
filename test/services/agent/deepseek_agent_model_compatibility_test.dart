@@ -108,14 +108,17 @@ void main() {
   });
 
   test('wrong provider transport is rejected', () {
-    final wrongProvider = compatibility.evaluate(
-      transportProviderKind: 'deepseek_responses',
-      modelProviderKind: AiProviderKind.openAiCompatible,
-      canonicalModelId: 'deepseek-flash',
-      capabilities: agentClaims(),
-    );
-    expect(wrongProvider.compatible, isFalse);
-    expect(wrongProvider.reasonCode, 'transportUnsupportedProvider');
+    for (final kind in AiProviderKind.values
+        .where((kind) => kind != AiProviderKind.deepseek)) {
+      final wrongProvider = compatibility.evaluate(
+        transportProviderKind: 'deepseek_responses',
+        modelProviderKind: kind,
+        canonicalModelId: 'deepseek-flash',
+        capabilities: agentClaims(),
+      );
+      expect(wrongProvider.compatible, isFalse, reason: kind.name);
+      expect(wrongProvider.reasonCode, 'transportUnsupportedProvider');
+    }
   });
 
   test('settings expose incompatible model before runtime and reject save',

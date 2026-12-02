@@ -1,6 +1,12 @@
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:shiroha_quiz/data/models/ai_engine_profile.dart';
+import 'package:shiroha_quiz/domain/ai_config/ai_config_contracts.dart';
+import 'package:shiroha_quiz/services/llm_api_client.dart';
+import 'package:shiroha_quiz/services/llm_providers/llm_provider_client.dart';
 import 'package:shiroha_quiz/services/llm_providers/openai_compatible_provider_client.dart';
 
 Map<String, Object?> _envelope({
@@ -22,6 +28,44 @@ Map<String, Object?> _envelope({
 }
 
 void main() {
+  test('explicit compatible profile sends the exact model ID on a Google host',
+      () async {
+    const profile = AiEngineProfile(
+      id: 'fixture',
+      engineType: AiEngineType.text,
+      name: 'fixture',
+      apiKey: 'fixture-key',
+      baseUrl: 'https://generativelanguage.googleapis.com/v1',
+      providerKind: AiProviderKind.openAiCompatible,
+      modelName: 'models/Gemini-X',
+      temperature: 0.7,
+      reasoningEffort: '',
+      isActive: true,
+    );
+    final requests = <http.Request>[];
+    await http.runWithClient(() async {
+      const llm = LlmApiClient();
+      expect(await llm.callText(profile: profile, prompt: 'text'), 'ok');
+      expect(
+          await llm.callVision(profile: profile, prompt: 'vision', assets: [
+            LlmVisionAsset.inline(mimeType: 'image/png', base64Data: 'AA=='),
+          ]),
+          'ok');
+    },
+        () => MockClient((request) async {
+              requests.add(request);
+              return http.Response(jsonEncode(_envelope(content: 'ok')), 200);
+            }));
+    expect(requests, hasLength(2));
+    for (final request in requests) {
+      expect(request.url.toString(), '${profile.baseUrl}/chat/completions');
+      expect(request.headers['Authorization'], 'Bearer ${profile.apiKey}');
+      final body = jsonDecode(request.body) as Map<String, dynamic>;
+      expect(body['model'], profile.modelName);
+      expect(body, contains('messages'));
+    }
+  });
+
   group('OpenAI-compatible response inspection', () {
     test('preserves normal JSON content and reports bounded shape', () {
       const content = '{"question_number":21}';

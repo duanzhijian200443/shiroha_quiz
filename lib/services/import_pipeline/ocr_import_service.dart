@@ -107,8 +107,7 @@ class OcrImportService {
 
     final profile = await _engineRepository.getActiveOcrEngine();
     if (profile == null ||
-        LlmProviderRegistry.kindForBaseUrl(profile.baseUrl) !=
-            LlmProviderKind.zhipu) {
+        LlmProviderRegistry.kindForProfile(profile) != LlmProviderKind.zhipu) {
       return const OcrImportResult(
         usedOcr: false,
         questions: <Map<String, dynamic>>[],

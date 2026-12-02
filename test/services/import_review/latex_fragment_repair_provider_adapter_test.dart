@@ -9,6 +9,7 @@ import 'package:shiroha_quiz/core/observability/app_logger.dart';
 import 'package:shiroha_quiz/core/observability/log_record.dart';
 import 'package:shiroha_quiz/data/models/ai_engine_profile.dart';
 import 'package:shiroha_quiz/data/repositories/ai_engine_repository.dart';
+import 'package:shiroha_quiz/domain/ai_config/ai_config_contracts.dart';
 import 'package:shiroha_quiz/services/import_review/latex_fragment_repair_provider_adapter.dart';
 
 import '../../support/unsupported_ai_engine_store.dart';
@@ -42,6 +43,7 @@ class _MemoryLogSink implements LogSink {
 }
 
 AiEngineProfile _profile({
+  AiProviderKind? providerKind,
   String baseUrl = 'https://provider.invalid/v1',
   String modelName = 'model-safe-id',
 }) {
@@ -49,6 +51,7 @@ AiEngineProfile _profile({
     id: 'engine_1',
     engineType: AiEngineType.text,
     name: 'test',
+    providerKind: providerKind,
     apiKey: _secret,
     baseUrl: baseUrl,
     modelName: modelName,
@@ -186,9 +189,30 @@ void main() {
     expect(body.containsKey('response_format'), isFalse);
   });
 
-  test('Gemini final text succeeds and thought text is never selected',
+  test(
+      'explicit OpenAI-compatible profile on a DeepSeek endpoint uses ordinary chat',
       () async {
     final client = MockClient((request) async {
+      expect(request.url.path, '/v1/chat/completions');
+      expect(request.headers['Authorization'], 'Bearer $_secret');
+      final body = jsonDecode(request.body) as Map<String, dynamic>;
+      expect(body.containsKey('thinking'), isFalse);
+      return http.Response('{"choices":[{"message":{"content":"x"}}]}', 200);
+    });
+    final result = await _adapter(
+      client: client,
+      profile: _profile(
+          providerKind: AiProviderKind.openAiCompatible,
+          baseUrl: 'https://api.deepseek.com'),
+    ).repair(_request());
+    expect(result.correctedLatex, 'x');
+  });
+
+  test('custom Gemini accepts catalog ID and returns only final text',
+      () async {
+    final client = MockClient((request) async {
+      expect(request.url.path, '/v1beta/models/Gemini-X:generateContent');
+      expect(request.headers.containsKey('Authorization'), isFalse);
       expect(request.url.queryParameters['key'], _secret);
       return http.Response(
         jsonEncode(<String, Object?>{
@@ -211,7 +235,9 @@ void main() {
     final result = await _adapter(
       client: client,
       profile: _profile(
-        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+        providerKind: AiProviderKind.gemini,
+        baseUrl: 'https://fixture.invalid/v1beta',
+        modelName: 'models/Gemini-X',
       ),
     ).repair(_request());
 

@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:http/http.dart' as http;
 
+import 'gemini_generate_content_uri.dart';
 import 'llm_provider_client.dart';
 
 class GeminiProviderClient extends LlmProviderClient {
@@ -9,8 +10,11 @@ class GeminiProviderClient extends LlmProviderClient {
 
   @override
   Future<String> callText(LlmTextRequest request) async {
-    final url =
-        '${request.baseUrl}/models/${request.model}:generateContent?key=${request.apiKey}';
+    final uri = buildGeminiGenerateContentUri(
+      baseUrl: request.baseUrl,
+      model: request.model,
+      apiKey: request.apiKey,
+    );
     final generationConfig = <String, dynamic>{
       'temperature': request.temperature,
       'maxOutputTokens': request.maxTokens,
@@ -21,7 +25,7 @@ class GeminiProviderClient extends LlmProviderClient {
 
     final res = await http
         .post(
-          Uri.parse(url),
+          uri,
           headers: {'Content-Type': 'application/json'},
           body: jsonEncode({
             'contents': [
@@ -46,8 +50,11 @@ class GeminiProviderClient extends LlmProviderClient {
 
   @override
   Future<String> callVision(LlmVisionRequest request) async {
-    final url =
-        '${request.baseUrl}/models/${request.model}:generateContent?key=${request.apiKey}';
+    final uri = buildGeminiGenerateContentUri(
+      baseUrl: request.baseUrl,
+      model: request.model,
+      apiKey: request.apiKey,
+    );
     final parts = <Map<String, dynamic>>[
       {'text': request.prompt},
       ...request.assets.map(_assetToPart),
@@ -55,7 +62,7 @@ class GeminiProviderClient extends LlmProviderClient {
 
     final res = await http
         .post(
-          Uri.parse(url),
+          uri,
           headers: {'Content-Type': 'application/json'},
           body: jsonEncode({
             'contents': [

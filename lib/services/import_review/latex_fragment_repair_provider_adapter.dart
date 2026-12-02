@@ -9,6 +9,8 @@ import '../../core/observability/app_logger.dart';
 import '../../data/models/ai_engine_profile.dart';
 import '../../data/persistence/engine_credential_store.dart';
 import '../../data/repositories/ai_engine_repository.dart';
+import '../../domain/ai_config/ai_config_contracts.dart';
+import '../llm_providers/gemini_generate_content_uri.dart';
 import '../llm_providers/llm_provider_registry.dart';
 
 /// Dedicated bounded transport for one LaTeX fragment repair.
@@ -42,7 +44,7 @@ final class LatexFragmentRepairProviderAdapter
         timeout.compareTo(_maximumTimeout) > 0 ? _maximumTimeout : timeout;
     int? httpStatus;
     try {
-      final kind = LlmProviderRegistry.kindForBaseUrl(profile.baseUrl);
+      final kind = LlmProviderRegistry.kindForProfile(profile);
       final uri = _buildUri(kind, profile);
       final streamed = await _send(
         uri,
@@ -192,14 +194,16 @@ final class LatexFragmentRepairProviderAdapter
       'max_tokens': maxOutputTokens,
       'temperature': 0,
     };
-    if (_isOfficialDeepSeek(profile.baseUrl)) {
+    if (_isOfficialDeepSeek(profile)) {
       body['thinking'] = <String, Object?>{'type': 'disabled'};
     }
     return body;
   }
 
-  bool _isOfficialDeepSeek(String baseUrl) {
-    return Uri.tryParse(baseUrl)?.host.toLowerCase() == 'api.deepseek.com';
+  bool _isOfficialDeepSeek(AiEngineProfile profile) {
+    return (profile.providerKind == null ||
+            profile.providerKind == AiProviderKind.deepseek) &&
+        Uri.tryParse(profile.baseUrl)?.host.toLowerCase() == 'api.deepseek.com';
   }
 
   String _buildPrompt(LatexFragmentProviderRequest request) {
@@ -217,8 +221,10 @@ final class LatexFragmentRepairProviderAdapter
   Uri _buildUri(LlmProviderKind kind, AiEngineProfile profile) {
     final base = profile.baseUrl;
     return switch (kind) {
-      LlmProviderKind.gemini => Uri.parse(
-          '$base/models/${profile.modelName}:generateContent?key=${profile.apiKey}',
+      LlmProviderKind.gemini => buildGeminiGenerateContentUri(
+          baseUrl: base,
+          model: profile.modelName,
+          apiKey: profile.apiKey,
         ),
       LlmProviderKind.zhipu => Uri.parse(
           base.endsWith('/v4')
@@ -507,7 +513,7 @@ final class LatexFragmentRepairProviderAdapter
   ) {
     _record(
       profile: profile,
-      kind: LlmProviderRegistry.kindForBaseUrl(profile.baseUrl),
+      kind: LlmProviderRegistry.kindForProfile(profile),
       httpStatus: httpStatus,
       inspection: _FragmentInspection.failure(failure),
     );

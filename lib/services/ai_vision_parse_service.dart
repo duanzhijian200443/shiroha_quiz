@@ -73,7 +73,7 @@ class AiVisionParseService {
       throw Exception("视觉引擎配置不完整: ${profile.missingFields.join(', ')}");
     }
 
-    final providerKind = LlmProviderRegistry.kindForBaseUrl(profile.baseUrl);
+    final providerKind = LlmProviderRegistry.kindForProfile(profile);
     final isGemini = providerKind == LlmProviderKind.gemini;
     final isZhipu = providerKind == LlmProviderKind.zhipu;
     final lowerPath = filePath.toLowerCase();

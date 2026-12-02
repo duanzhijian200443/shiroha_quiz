@@ -17,6 +17,7 @@ import 'package:shiroha_quiz/data/models/ai_engine_profile.dart';
 import 'package:shiroha_quiz/data/persistence/ai_engine_store.dart';
 import 'package:shiroha_quiz/data/persistence/engine_credential_store.dart';
 import 'package:shiroha_quiz/data/repositories/ai_engine_repository.dart';
+import 'package:shiroha_quiz/domain/ai_config/ai_config_contracts.dart';
 import 'package:shiroha_quiz/domain/content/content_node.dart';
 import 'package:shiroha_quiz/domain/content/rich_content.dart';
 import 'package:shiroha_quiz/domain/question/question_draft_v2.dart';
@@ -1024,10 +1025,13 @@ void main() {
   });
 
   group('provider kinds', () {
-    test('OpenAI-compatible bounded fixture works', () async {
+    test('explicit OpenAI-compatible profile on a Google host uses chat',
+        () async {
       final requests = <http.Request>[];
       final adapter = _adapter(
-        profile: _profile(),
+        profile: _profile(
+            providerKind: AiProviderKind.openAiCompatible,
+            baseUrl: '$_geminiBase/v1'),
         client: _recordingClient((request) async {
           requests.add(request);
           return _okChat(_contentEnvelope());
@@ -1035,7 +1039,9 @@ void main() {
       );
       final result = await adapter.generateAnswer(_contentRequest());
       expect(result.answer, isA<ContentAnswer>());
-      expect(requests.single.url.toString(), '$_openAiBase/chat/completions');
+      expect(
+          requests.single.url.toString(), '$_geminiBase/v1/chat/completions');
+      expect(requests.single.headers['Authorization'], 'Bearer $_apiKey');
       final body = jsonDecode(requests.single.body) as Map<String, dynamic>;
       expect(body['max_tokens'], 2048);
       expect(body['response_format'], {'type': 'json_object'});
@@ -1062,10 +1068,14 @@ void main() {
       expect(body.containsKey('reasoning_effort'), isFalse);
     });
 
-    test('Gemini generateContent fixture works with JSON MIME', () async {
+    test('custom Gemini endpoint receives one model prefix and JSON MIME',
+        () async {
       final requests = <http.Request>[];
       final adapter = _adapter(
-        profile: _profile(baseUrl: _geminiBase, model: 'gemini-x'),
+        profile: _profile(
+            providerKind: AiProviderKind.gemini,
+            baseUrl: 'https://fixture.invalid/v1beta',
+            model: 'models/Gemini-X'),
         client: _recordingClient((request) async {
           requests.add(request);
           return http.Response(
@@ -1087,7 +1097,8 @@ void main() {
       final result = await adapter.generateAnswer(_contentRequest());
       expect(result.answer, isA<ContentAnswer>());
       final url = requests.single.url.toString();
-      expect(url, contains(':generateContent'));
+      expect(
+          requests.single.url.path, '/v1beta/models/Gemini-X:generateContent');
       expect(url, contains('key=$_apiKey'));
       expect(requests.single.headers.containsKey('Authorization'), isFalse);
       final body = jsonDecode(requests.single.body) as Map<String, dynamic>;
@@ -1219,6 +1230,7 @@ http.Response _telemetryChat({
         200);
 
 AiEngineProfile _profile({
+  AiProviderKind? providerKind,
   String baseUrl = _openAiBase,
   String model = 'gpt-x',
 }) {
@@ -1226,6 +1238,7 @@ AiEngineProfile _profile({
     id: 'engine_001',
     engineType: AiEngineType.text,
     name: 'fixture engine',
+    providerKind: providerKind,
     apiKey: '', // scrubbed metadata; the secret comes from the credential store
     baseUrl: baseUrl,
     modelName: model,

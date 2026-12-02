@@ -300,8 +300,7 @@ final class OcrParsedArtifactGenerationAdapter
     if (profile == null ||
         !profile.isComplete ||
         profile.engineType != AiEngineType.ocr ||
-        LlmProviderRegistry.kindForBaseUrl(profile.baseUrl) !=
-            LlmProviderKind.zhipu) {
+        LlmProviderRegistry.kindForProfile(profile) != LlmProviderKind.zhipu) {
       throw const ParsedArtifactGenerationException(
         ParsedArtifactGenerationFailure.temporarilyUnavailable,
       );
