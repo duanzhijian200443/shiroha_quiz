@@ -44,6 +44,7 @@ final class PracticeQuestionView extends PracticeQuestionContent {
   final PersistedQuestion? source;
   final String storageId;
   final bool isPreview;
+  @override
   final String bankName;
 
   /// Typed `ChoiceAnswer` option identities (structural mapping).

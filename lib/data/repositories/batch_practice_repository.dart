@@ -895,7 +895,7 @@ final class BatchPracticeRepository
           final attempt = AnswerAttempt(
               attemptId: item.id,
               questionId: item.questionId,
-              sessionKind: AnswerAttemptSessionKind.normal,
+              sessionKind: current.origin!.sessionKind,
               modality: item.modality,
               answerPayloadJson: item.payload!,
               correctness: correct,

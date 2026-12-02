@@ -191,7 +191,8 @@ void main() {
     });
   }
 
-  test('v40 portable roundtrip retains both source modes and focused receipts',
+  test(
+      'v40 portable roundtrip retains immediate and batch settlement attribution',
       () async {
     final db = await helper.database;
     for (final id in ['formal-one', 'formal-two']) {
@@ -231,6 +232,22 @@ void main() {
     immediate = await repo.revealItem(immediate, answered,
         (verdict: PracticeVerdict.correct, feedback: 'local'));
     immediate = await repo.confirmItem(immediate, answered, true, 3);
+    final attributions = {answered: 'focused'};
+    for (final (origin, kind) in [
+      (PracticeOrigin.plan('B', 'batch-plan'), 'focused'),
+      (PracticeOrigin.bank('B', 2), 'normal'),
+    ]) {
+      var completed = await repo.startFormal(
+          origin, 'B', [candidates.last], prefs, PracticeMode.batch);
+      final itemId = completed.items.single.id;
+      completed = await repo.edit(
+          completed, itemId, AnswerAttemptPayload.text(text: '2'));
+      completed = await repo.freeze(completed);
+      completed = (await repo.loadById(completed.id))!;
+      completed = await repo.confirm(completed);
+      expect(completed.phase, BatchPracticePhase.completed);
+      attributions[itemId] = kind;
+    }
     await db
         .insert('app_settings', {'key': 'practice_mode_v1', 'value': 'batch'});
     final before = {
@@ -258,6 +275,8 @@ void main() {
     await db.delete('review_states');
     final restoring = runtime();
     await restoring.prepareRestore(archive);
+    expect(await db.query('batch_practice_sessions'), isEmpty);
+    expect(await db.query('answer_attempts'), isEmpty);
     await restoring.commitPreparedRestore();
     final restored = await helper.database;
     for (final entry in before.entries) {
@@ -277,8 +296,10 @@ void main() {
     expect(resumed.origin!.key, immediate.origin!.key);
     expect(resumed.currentIndex, 1);
     expect(resumed.items.first.settled, isTrue);
-    expect((await restored.query('answer_attempts')).single['session_kind'],
-        'focused');
+    expect({
+      for (final row in await restored.query('answer_attempts'))
+        row['attempt_id'] as String: row['session_kind'] as String,
+    }, attributions);
     expect(
         (await restored.query('app_settings',
                 where: 'key=?', whereArgs: ['practice_mode_v1']))

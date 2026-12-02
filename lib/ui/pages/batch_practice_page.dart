@@ -712,6 +712,7 @@ class _BatchPracticePageState extends State<BatchPracticePage>
         comparison == null &&
         s.phase != BatchPracticePhase.completed &&
         s.items.isNotEmpty;
+    final question = active ? _question(s) : null;
     return PopScope(
         canPop: false,
         onPopInvokedWithResult: (didPop, _) {
@@ -751,66 +752,107 @@ class _BatchPracticePageState extends State<BatchPracticePage>
                     child: ConstrainedBox(
                         constraints: const BoxConstraints(
                             maxWidth: DesignTokens.contentMaxWidth),
-                        child: ListView(
-                            key: ValueKey((s?.id, s?.currentIndex, s?.phase)),
-                            padding: const EdgeInsets.all(16),
-                            children: [
-                              if (_error != null && comparison == null)
-                                ListTile(
-                                    title: Text(_error!),
-                                    trailing: TextButton(
-                                        onPressed: _busy
-                                            ? null
-                                            : (s?.phase ==
-                                                    BatchPracticePhase.completed
-                                                ? () => _refreshResult(s!)
-                                                : (_dirty ? _save : _open)),
-                                        child: Text(_dirty ? '重试保存' : '重新载入'))),
-                              if (s == null && _busy)
-                                const Center(
-                                    child: CircularProgressIndicator()),
-                              if (s != null && comparison != null)
-                                ..._compareDraft(s, comparison)
-                              else if (_completedUnavailable) ...[
-                                const Text(batchPracticeRoundUnavailable),
-                                TextButton(
-                                    onPressed: _exit,
-                                    child: Text(_returnLabel)),
-                              ] else if (s != null &&
-                                  s.phase == BatchPracticePhase.completed) ...[
-                                Text('本次练习已结算',
-                                    style: Theme.of(context)
-                                        .textTheme
-                                        .headlineSmall),
-                                Wrap(spacing: 16, runSpacing: 4, children: [
-                                  for (final outcome
-                                      in BatchPracticeOutcome.values)
-                                    Text(
-                                        '${outcome.label} ${s.items.where((item) => s.settledOutcome(item) == outcome).length} 题'),
-                                ]),
-                                Wrap(spacing: 8, children: [
-                                  FilledButton(
-                                      onPressed: _busy ? null : () => _recap(s),
-                                      child: const Text('查看本轮复盘')),
-                                  if (s.origin?.isBank ?? true)
-                                    OutlinedButton(
-                                        onPressed: _busy
-                                            ? null
-                                            : () =>
-                                                _act(widget.command.restart),
-                                        child: const Text('开始下一轮')),
-                                  TextButton(
-                                      onPressed: _exit,
-                                      child: Text(_returnLabel)),
-                                ]),
-                              ] else if (s != null && s.items.isEmpty) ...[
-                                const Text('当前没有可练习的题目'),
-                                TextButton(
-                                    onPressed: _exit,
-                                    child: Text(_returnLabel)),
-                              ] else if (active)
-                                ..._question(s),
-                            ]))))));
+                        child: _questionLayout(
+                            s,
+                            question?.actions,
+                            ListView(
+                                key: ValueKey(
+                                    (s?.id, s?.currentIndex, s?.phase)),
+                                padding: const EdgeInsets.all(16),
+                                children: [
+                                  if (_error != null && comparison == null)
+                                    ListTile(
+                                        title: Text(_error!),
+                                        trailing: TextButton(
+                                            onPressed: _busy
+                                                ? null
+                                                : (s?.phase ==
+                                                        BatchPracticePhase
+                                                            .completed
+                                                    ? () => _refreshResult(s!)
+                                                    : (_dirty ? _save : _open)),
+                                            child: Text(
+                                                _dirty ? '重试保存' : '重新载入'))),
+                                  if (s == null && _busy)
+                                    const Center(
+                                        child: CircularProgressIndicator()),
+                                  if (s != null && comparison != null)
+                                    ..._compareDraft(s, comparison)
+                                  else if (_completedUnavailable) ...[
+                                    const Text(batchPracticeRoundUnavailable),
+                                    TextButton(
+                                        onPressed: _exit,
+                                        child: Text(_returnLabel)),
+                                  ] else if (s != null &&
+                                      s.phase ==
+                                          BatchPracticePhase.completed) ...[
+                                    Text('本次练习已结算',
+                                        style: Theme.of(context)
+                                            .textTheme
+                                            .headlineSmall),
+                                    Wrap(spacing: 16, runSpacing: 4, children: [
+                                      for (final outcome
+                                          in BatchPracticeOutcome.values)
+                                        Text(
+                                            '${outcome.label} ${s.items.where((item) => s.settledOutcome(item) == outcome).length} 题'),
+                                    ]),
+                                    Wrap(spacing: 8, children: [
+                                      FilledButton(
+                                          onPressed:
+                                              _busy ? null : () => _recap(s),
+                                          child: const Text('查看本轮复盘')),
+                                      if (s.origin?.isBank ?? true)
+                                        OutlinedButton(
+                                            onPressed: _busy
+                                                ? null
+                                                : () => _act(
+                                                    widget.command.restart),
+                                            child: const Text('开始下一轮')),
+                                      TextButton(
+                                          onPressed: _exit,
+                                          child: Text(_returnLabel)),
+                                    ]),
+                                  ] else if (s != null && s.items.isEmpty) ...[
+                                    const Text('当前没有可练习的题目'),
+                                    TextButton(
+                                        onPressed: _exit,
+                                        child: Text(_returnLabel)),
+                                  ] else if (question != null) ...[
+                                    ...question.content,
+                                    if (s?.mode != PracticeMode.immediate)
+                                      ...question.actions,
+                                  ],
+                                ])))))));
+  }
+
+  Widget _questionLayout(
+      BatchPracticeSession? session, List<Widget>? actions, Widget reading) {
+    if (session?.mode != PracticeMode.immediate || actions == null) {
+      return reading;
+    }
+    final item = session!.items[session.currentIndex];
+    return LayoutBuilder(builder: (context, constraints) {
+      return Column(children: [
+        Expanded(
+            key: const ValueKey('immediate-practice-reading'), child: reading),
+        ConstrainedBox(
+            key: const ValueKey('immediate-practice-actions'),
+            // Scaffold already accounts for the keyboard. Keep reading space
+            // available and let large controls scroll within their own area.
+            constraints: BoxConstraints(maxHeight: constraints.maxHeight * .55),
+            child: Material(
+                color: Theme.of(context).colorScheme.surface,
+                child: SingleChildScrollView(
+                    key: ValueKey(
+                        (session.id, item.id, item.revealed, item.settled)),
+                    primary: false,
+                    padding: const EdgeInsets.all(16),
+                    child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: actions)))),
+      ]);
+    });
   }
 
   List<Widget> _compareDraft(BatchPracticeSession source,
@@ -861,7 +903,8 @@ class _BatchPracticePageState extends State<BatchPracticePage>
     ];
   }
 
-  List<Widget> _question(BatchPracticeSession session) {
+  ({List<Widget> content, List<Widget> actions}) _question(
+      BatchPracticeSession session) {
     final index = session.currentIndex;
     final item = session.items[index];
     final view = item.view;
@@ -882,8 +925,9 @@ class _BatchPracticePageState extends State<BatchPracticePage>
     );
     if (answering && !item.invalid && view != null) _renderedEditor = editor;
     void edit(String? payload) => _edit(editor, payload);
-    return [
-      Text(widget.bankName, style: Theme.of(context).textTheme.titleSmall),
+    final content = <Widget>[
+      if (!item.invalid && view != null && view.bankName.isNotEmpty)
+        Text(view.bankName, style: Theme.of(context).textTheme.titleSmall),
       Text(
           '第 ${index + 1} / ${session.items.length} 题 · ${_status(item, session, payload)}',
           style: Theme.of(context).textTheme.titleMedium),
@@ -917,7 +961,10 @@ class _BatchPracticePageState extends State<BatchPracticePage>
               '我的作答：${payload == null ? '未作答' : batchPracticeAnswerText(payload, view)}'),
         if (!answering) ...[
           ...batchPracticeReference(context, view),
-          if (payload != null && !item.settled) ..._decision(session, item),
+          if (payload != null && !item.settled) ...[
+            ..._decisionFeedback(session, item),
+            if (!immediate) ..._decisionControls(session, item),
+          ],
         ],
       ],
       if (immediate &&
@@ -927,6 +974,15 @@ class _BatchPracticePageState extends State<BatchPracticePage>
       if (item.settled)
         Text(item.finalCorrect == null ? '本题已跳过，未写入学习记录。' : '本题已确认，回看不会再次结算。'),
       const SizedBox(height: 16),
+    ];
+    final actions = <Widget>[
+      if (immediate &&
+          !answering &&
+          !item.invalid &&
+          view != null &&
+          !item.settled &&
+          payload != null)
+        ..._decisionControls(session, item),
       Wrap(spacing: 8, children: [
         OutlinedButton(
             onPressed: _busy || index == 0
@@ -1005,6 +1061,7 @@ class _BatchPracticePageState extends State<BatchPracticePage>
             child: const Text('确认全部结果并结算')),
       ],
     ];
+    return (content: content, actions: actions);
   }
 
   Widget _photoHistory(BatchPracticeItem item) {
@@ -1039,7 +1096,8 @@ class _BatchPracticePageState extends State<BatchPracticePage>
         });
   }
 
-  List<Widget> _decision(BatchPracticeSession session, BatchPracticeItem item) {
+  List<Widget> _decisionFeedback(
+      BatchPracticeSession session, BatchPracticeItem item) {
     final label = switch (item.original) {
       PracticeVerdict.none => '请对照标准答案自评',
       PracticeVerdict.partial => '原判：部分正确',
@@ -1053,6 +1111,12 @@ class _BatchPracticePageState extends State<BatchPracticePage>
           ? '本题超出单次 AI 判题预算，请对照标准答案自评。'
           : label),
       if (item.feedback.isNotEmpty) Text(item.feedback),
+    ];
+  }
+
+  List<Widget> _decisionControls(
+      BatchPracticeSession session, BatchPracticeItem item) {
+    return [
       Wrap(spacing: 8, children: [
         for (final value in [true, false])
           ChoiceChip(

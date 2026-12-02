@@ -95,6 +95,33 @@ void main() {
     await validateBatchPracticeData(db);
   });
 
+  for (final (origin, kind) in [
+    (PracticeOrigin.plan('Bank', 'plan'), AnswerAttemptSessionKind.focused),
+    (PracticeOrigin.bank('Bank', null), AnswerAttemptSessionKind.normal),
+  ]) {
+    test('${kind.name} batch confirmation retains persisted attribution',
+        () async {
+      var session = await repo.startFormal(
+          origin, 'Bank', await seed(1), prefs, PracticeMode.batch);
+      final itemId = session.items.single.id;
+      session = await repo.edit(
+          session, itemId, AnswerAttemptPayload.text(text: '2'));
+      session = await repo.freeze(session);
+      repo = BatchPracticeRepository(Future.value(db));
+      session = (await repo.loadById(session.id))!;
+      expect(session.origin!.key, origin.key);
+      session = await repo.confirm(session);
+      expect(session.phase, BatchPracticePhase.completed);
+      final attempt = (await db.query('answer_attempts')).single;
+      expect(attempt['attempt_id'], itemId);
+      expect(attempt['session_kind'], kind.dbValue);
+      expect((await db.query('practice_confirmations')).single['attempt_id'],
+          itemId);
+      expect(await db.query('review_logs'), hasLength(1));
+      await validateBatchPracticeData(db);
+    });
+  }
+
   test('immediate Again appends unique identity and replay never appends twice',
       () async {
     final candidates = await seed(2);

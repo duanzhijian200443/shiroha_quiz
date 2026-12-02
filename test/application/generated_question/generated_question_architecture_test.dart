@@ -116,9 +116,29 @@ void main() {
   test(
       'two exact hash exceptions reject missing/duplicated additions and unrelated old-source edits',
       () {
-    final fixtures = jsonDecode(
-        File('test/application/modules/fixtures/r5a_storage_additions.json')
-            .readAsStringSync()) as Map;
+    const migration = '''    if (oldVersion < snapshotReceiptSchemaVersion) {
+      await createSnapshotReceiptSchema(db);
+    }
+    if (oldVersion < formalPracticeSchemaVersion) {
+      await migrateFormalPracticeToV40(db, oldVersion: oldVersion);
+    }
+''';
+    const amendments = {
+      'lib/core/database/database_helper.dart': {
+        "import 'formal_practice_v40_schema.dart';": 1,
+        '  static const int _dbVersion = formalPracticeSchemaVersion;': 1,
+        '    await validateFormalPracticeSchema(db);': 2,
+        '    await createFormalPracticeSchema(db);': 1,
+        migration: 1,
+      },
+      'lib/data/repositories/backup_snapshot_repository.dart': {
+        "import '../../core/database/formal_practice_v40_schema.dart';": 1,
+        '      await validateFormalPracticeSchema(db);': 1,
+        // The v39 scrub list still has its own retained-source guard.
+        "      snapshotReceiptTable,\n      'import_tasks',\n": 1,
+      },
+    };
+    expect(amendments.keys.toSet(), r5aStorageHashExceptions);
     final entries = jsonDecode(
         File('test/application/modules/fixtures/retained_source_contracts.json')
             .readAsStringSync()) as List;
@@ -132,13 +152,17 @@ void main() {
           hash(retainedR4StorageSource(
               path, '$current\n// unrelated old source change\n')),
           isNot(expected));
-      final addition = (fixtures[path] as List).last['after'] as String;
-      expect(
-          () =>
-              retainedR4StorageSource(path, current.replaceFirst(addition, '')),
-          throwsA(anything));
-      expect(() => retainedR4StorageSource(path, '$current$addition'),
-          throwsA(anything));
+      for (final amendment in amendments[path]!.entries) {
+        final fragment = amendment.key;
+        expect(current.split(fragment).length - 1, amendment.value,
+            reason: 'Mutation must target the current source: $path');
+        for (final replacement in ['', '$fragment$fragment']) {
+          final mutated = current.replaceFirst(fragment, replacement);
+          expect(() => retainedR4StorageSource(path, mutated),
+              throwsA(isA<TestFailure>()),
+              reason: 'Missing or duplicated amendment: $path $fragment');
+        }
+      }
     }
     const source = 'unrelated source';
     expect(retainedR4StorageSource('lib/other.dart', source), source);

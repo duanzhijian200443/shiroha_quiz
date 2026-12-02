@@ -245,6 +245,220 @@ void main() {
     await tester.pumpAndSettle();
   }
 
+  for (final practiceMode in PracticeMode.values) {
+    for (final launch in [
+      (
+        name: 'zero-weight first bank',
+        label: '未入选的首个题库',
+        origin:
+            PracticeOrigin.trainingNew('["uncategorized"]', 'mixed-content'),
+      ),
+      (
+        name: 'category review without current training content',
+        label: '分类复习',
+        origin: PracticeOrigin.categoryReview('["uncategorized"]'),
+      ),
+      (
+        name: 'virtual wrong book',
+        label: '🔥 全局错题本',
+        origin: PracticeOrigin.bank('🔥 全局错题本', null),
+      ),
+    ]) {
+      testWidgets(
+          '${practiceMode.name} title follows the current source bank for ${launch.name}',
+          (tester) async {
+        mode = practiceMode;
+        late BatchPracticeSession initial;
+        await tester.runAsync(() async {
+          await db.update('questions', {'bank_name': '实际题库甲'},
+              where: 'id=?', whereArgs: ['q1']);
+          await db.update('questions', {'bank_name': '实际题库乙'},
+              where: 'id=?', whereArgs: ['q2']);
+          initial = await command.openFormal(launch.origin,
+              bank: launch.label,
+              select: () async => batchPracticeCandidates([
+                    for (final row
+                        in await db.query('questions', orderBy: 'created_at'))
+                      LegacyPersistedQuestion(question: Question.fromMap(row))
+                  ]));
+        });
+        await tester.pumpWidget(MaterialApp(
+            home: BatchPracticePage(
+                bankName: launch.label,
+                initialSession: initial,
+                command: command)));
+        await _wait(tester, () => find.text('题目甲').evaluate().isNotEmpty);
+        expect(find.text('实际题库甲'), findsOneWidget);
+        expect(find.text(launch.label), findsNothing);
+        await _tap(tester, find.text('下一题'));
+        await _wait(tester, () => find.text('题目乙').evaluate().isNotEmpty);
+        expect(find.text('实际题库乙'), findsOneWidget);
+        expect(find.text('实际题库甲'), findsNothing);
+        if (practiceMode == PracticeMode.batch) {
+          expect(find.byKey(const ValueKey('immediate-practice-actions')),
+              findsNothing);
+          expect(find.text('统一提交'), findsOneWidget);
+        }
+        expect(sends, isEmpty);
+        expect(tester.takeException(), isNull);
+      });
+    }
+
+    testWidgets('${practiceMode.name} unavailable source has no invented bank',
+        (tester) async {
+      mode = practiceMode;
+      late BatchPracticeSession initial;
+      await tester.runAsync(() async {
+        initial = await command.openFormal(PracticeOrigin.bank(_bank, null),
+            bank: _bank);
+        await db.delete('questions', where: 'id=?', whereArgs: ['q1']);
+        initial = (await command.loadExisting(initial))!;
+      });
+      await tester.pumpWidget(MaterialApp(
+          home: BatchPracticePage(
+              bankName: '不能充当来源的启动名称',
+              initialSession: initial,
+              command: command)));
+      await _wait(
+          tester, () => find.text('题目已变更或删除，本题跳过结算。').evaluate().isNotEmpty);
+      expect(find.text('不能充当来源的启动名称'), findsNothing);
+      expect(find.text(_bank), findsNothing);
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  for (final layout in [
+    (size: const Size(390, 844), scale: 1.0, keyboard: 0.0),
+    (size: const Size(360, 640), scale: 2.0, keyboard: 280.0),
+    (size: const Size(1024, 768), scale: 1.0, keyboard: 0.0),
+  ]) {
+    testWidgets(
+        'immediate actions stay separate from long content at ${layout.size} scale ${layout.scale}',
+        (tester) async {
+      mode = PracticeMode.immediate;
+      manualRating = true;
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = layout.size;
+      tester.view.viewInsets = FakeViewPadding(bottom: layout.keyboard);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetViewInsets);
+      late BatchPracticeSession initial;
+      await tester.runAsync(() async {
+        await db.update(
+            'questions',
+            {
+              'content': List.filled(40, '长题干必须独立滚动').join('\n'),
+              'explanation': List.filled(40, '长解析必须完整保留').join('\n'),
+            },
+            where: 'id=?',
+            whereArgs: ['q1']);
+        initial = await command.openFormal(PracticeOrigin.bank(_bank, null),
+            bank: _bank);
+        initial =
+            await command.edit(initial, initial.items.first.id, answer('作答'));
+      });
+      await tester.pumpWidget(MaterialApp(
+          builder: (context, child) => MediaQuery(
+              data: MediaQuery.of(context)
+                  .copyWith(textScaler: TextScaler.linear(layout.scale)),
+              child: child!),
+          home: BatchPracticePage(
+              bankName: _bank, initialSession: initial, command: command)));
+      await _wait(tester, () => find.byTooltip('答题卡').evaluate().isNotEmpty);
+      final reveal = find.widgetWithText(FilledButton, '查看答案并判定');
+      // This must be reachable without first traversing the long question.
+      expect(reveal, findsOneWidget);
+      final reading = find.byKey(const ValueKey('immediate-practice-reading'));
+      final actions = find.byKey(const ValueKey('immediate-practice-actions'));
+      final readingScroll =
+          find.descendant(of: reading, matching: find.byType(Scrollable)).first;
+      final actionScroll =
+          find.descendant(of: actions, matching: find.byType(Scrollable)).first;
+      ScrollPosition readingPosition() =>
+          tester.state<ScrollableState>(readingScroll).position;
+      final actionBounds = tester.getRect(actions);
+      expect(actionBounds.width, lessThanOrEqualTo(640));
+      expect(actionBounds.bottom,
+          closeTo(layout.size.height - layout.keyboard, 1));
+      expect(
+          tester.getRect(reading).bottom, lessThanOrEqualTo(actionBounds.top));
+      expect(tester.getSize(reading).height, greaterThan(0));
+      await tester.drag(reading, const Offset(0, -200));
+      await tester.pumpAndSettle();
+      expect(readingPosition().pixels, greaterThan(0));
+      expect(tester.getRect(actions), actionBounds);
+      await tester.scrollUntilVisible(find.byType(TextFormField), 400,
+          scrollable: readingScroll);
+      await tester.enterText(find.byType(TextFormField), '键盘输入的作答');
+      await tester.pumpAndSettle();
+      expect(tester.testTextInput.isVisible, isTrue);
+      expect(tester.getRect(actions), actionBounds);
+      final beforeReveal = readingPosition().pixels;
+      await tester.ensureVisible(reveal);
+      await tester.pumpAndSettle();
+      expect(reveal.hitTestable(), findsOneWidget);
+      expect(readingPosition().pixels, beforeReveal);
+      await tester.tap(reveal);
+      await _wait(tester,
+          () => find.widgetWithText(ChoiceChip, '正确').evaluate().isNotEmpty);
+      final correct = find.widgetWithText(ChoiceChip, '正确');
+      await _tap(tester, correct);
+      await _wait(tester, () => tester.widget<ChoiceChip>(correct).selected);
+      final grade = find.widgetWithText(ChoiceChip, '顺利');
+      await _tap(tester, grade);
+      await _wait(tester, () => tester.widget<ChoiceChip>(grade).selected);
+      // The full reference remains in the reading area; scrolling it must not
+      // move the judgement/rating/confirmation area.
+      final reviewBounds = tester.getRect(actions);
+      readingPosition().jumpTo(0);
+      await tester.pump();
+      await tester.scrollUntilVisible(
+          find.text('解析'), tester.getSize(reading).height / 2,
+          maxScrolls: 100, scrollable: readingScroll);
+      await tester.pumpAndSettle();
+      expect(find.textContaining('长解析必须完整保留'), findsNWidgets(40));
+      expect(tester.getRect(actions), reviewBounds);
+      final beforeConfirm = readingPosition().pixels;
+      final confirm = find.widgetWithText(FilledButton, '确认本题结果并继续');
+      await tester.ensureVisible(confirm);
+      await tester.pumpAndSettle();
+      expect(confirm.hitTestable(), findsOneWidget);
+      expect(readingPosition().pixels, beforeConfirm);
+      if (layout.keyboard > 0) {
+        expect(
+            tester
+                .state<ScrollableState>(actionScroll)
+                .position
+                .maxScrollExtent,
+            greaterThan(0));
+      }
+      expect(tester.takeException(), isNull);
+      await tester.tap(confirm);
+      await _wait(
+          tester, () => find.text('第 2 / 2 题 · 未答').evaluate().isNotEmpty);
+      await tester.scrollUntilVisible(find.text('题目乙'), 100,
+          scrollable: readingScroll);
+      expect(find.text('题目乙').hitTestable(), findsOneWidget);
+      final skip = find.widgetWithText(TextButton, '跳过本题');
+      await tester.ensureVisible(skip);
+      await tester.pumpAndSettle();
+      expect(skip.hitTestable(), findsOneWidget);
+      expect(tester.getRect(skip).bottom,
+          lessThanOrEqualTo(layout.size.height - layout.keyboard));
+      await tester.tap(skip);
+      await _wait(tester, () => find.text('本次练习已结算').evaluate().isNotEmpty);
+      await tester.runAsync(() async {
+        final attempts = await db.query('answer_attempts');
+        expect(attempts, hasLength(1));
+        expect(attempts.single['answer_payload_json'], answer('键盘输入的作答'));
+        expect((await db.query('review_logs')).single['grade'], 3);
+      });
+      expect(sends, isEmpty);
+      expect(tester.takeException(), isNull);
+    });
+  }
+
   testWidgets(
       'prepared round opens at its saved position without selecting again',
       (tester) async {

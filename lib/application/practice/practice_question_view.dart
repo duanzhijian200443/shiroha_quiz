@@ -60,6 +60,9 @@ abstract class PracticeQuestionContent {
   final String stemText;
   final String answerText;
 
+  /// Real source bank of this question, independent of the launch label.
+  String get bankName;
+
   bool get allowsMultipleChoices;
   Set<String> get choiceKey;
   bool get canJudgeShortAnswerAsText;
