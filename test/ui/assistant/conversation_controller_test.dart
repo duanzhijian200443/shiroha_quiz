@@ -26,6 +26,120 @@ import 'package:shiroha_quiz/domain/study_plan/study_plan_values.dart';
 import 'package:shiroha_quiz/ui/assistant/conversation_controller.dart';
 
 void main() {
+  test(
+      'pure text isolates notifications while semantic events remain immediate',
+      () async {
+    final repository = _MemoryRepository();
+    final events = StreamController<AgentTurnEvent>.broadcast(sync: true);
+    final result = Completer<AgentTurnResult>();
+    final controller = _controller(
+      repository,
+      start: ({required conversationId, required userMessageId}) =>
+          AgentTurnSession(
+        events: events.stream,
+        result: result.future,
+        cancel: () {},
+      ),
+    );
+    addTearDown(controller.dispose);
+    addTearDown(events.close);
+    await controller.send('synthetic question');
+    var semanticNotifications = 0;
+    var textNotifications = 0;
+    controller.addListener(() => semanticNotifications++);
+    controller.streamingTextChanges.addListener(() => textNotifications++);
+    events.add(const AgentTurnTextDelta(''));
+    expect(controller.turnPhase, AssistantTurnPhase.streaming);
+    expect(semanticNotifications, 1);
+    semanticNotifications = 0;
+    final chunks = List.generate(1001, (i) => 'chunk-$i;');
+    for (final chunk in chunks) {
+      events.add(AgentTurnTextDelta(chunk));
+    }
+    expect(controller.transientAssistantText, chunks.join());
+    expect(semanticNotifications, 1); // The first delta changes phase.
+    expect(
+        textNotifications, 1000); // Local listeners, never history listeners.
+    events.add(
+        const AgentTurnToolCall(callId: 'synthetic', name: 'search_questions'));
+    expect(controller.turnPhase, AssistantTurnPhase.usingLocalTool);
+    expect(semanticNotifications, 2);
+    events.add(const AgentTurnTextDelta('tail'));
+    expect(semanticNotifications, 3); // Return from tool to streaming.
+    final assistant = repository.persistAssistant('${chunks.join()}tail');
+    result.complete(AgentTurnSuccess(assistantMessage: assistant));
+    await _flush();
+    expect(
+        controller.activeThread!.messages.last.content, '${chunks.join()}tail');
+    expect(controller.transientAssistantText, isEmpty);
+    final settledNotifications = (semanticNotifications, textNotifications);
+    events.add(const AgentTurnTextDelta('late'));
+    expect((semanticNotifications, textNotifications), settledNotifications);
+    expect(controller.transientAssistantText, isEmpty);
+  });
+
+  for (final failure in [
+    AgentTurnFailure.cancelled,
+    AgentTurnFailure.temporarilyUnavailable,
+  ]) {
+    test(
+        'text isolation retains terminal $failure and rejects old session events',
+        () async {
+      final repository = _MemoryRepository();
+      final events = StreamController<AgentTurnEvent>.broadcast(sync: true);
+      final result = Completer<AgentTurnResult>();
+      final next = _TurnHarness();
+      var starts = 0;
+      final controller = _controller(
+        repository,
+        start: ({required conversationId, required userMessageId}) =>
+            starts++ == 0
+                ? AgentTurnSession(
+                    events: events.stream, result: result.future, cancel: () {})
+                : next.session,
+      );
+      addTearDown(controller.dispose);
+      addTearDown(events.close);
+      await controller.send('first');
+      events.add(const AgentTurnTextDelta('first'));
+      events.add(const AgentTurnTextDelta('-last'));
+      result.complete(AgentTurnFailed(failure));
+      await _flush();
+      expect(controller.transientAssistantText, 'first-last');
+      expect(repository.messages, hasLength(1));
+      await controller.retryLastTurn();
+      next.emit(const AgentTurnTextDelta('new epoch'));
+      await _flush();
+      events.add(const AgentTurnTextDelta('old epoch'));
+      expect(controller.transientAssistantText, 'new epoch');
+      next.complete(const AgentTurnFailed(AgentTurnFailure.cancelled));
+      await _flush();
+      controller.startNew();
+      events.add(const AgentTurnTextDelta('old conversation'));
+      expect(controller.transientAssistantText, isEmpty);
+      expect(controller.activeThread, isNull);
+    });
+  }
+
+  test('dispose drops already queued text without notifying either channel',
+      () async {
+    final repository = _MemoryRepository();
+    final turn = _TurnHarness();
+    final controller = _controller(repository, start: turn.start);
+    await controller.send('queued');
+    turn.emit(const AgentTurnTextDelta('accepted'));
+    await _flush();
+    var notifications = 0;
+    controller.addListener(() => notifications++);
+    controller.streamingTextChanges.addListener(() => notifications++);
+    turn.emit(const AgentTurnTextDelta('queued before disposal'));
+    controller.dispose();
+    turn.complete(const AgentTurnFailed(AgentTurnFailure.cancelled));
+    await _flush();
+    expect(controller.transientAssistantText, 'accepted');
+    expect(notifications, 0);
+  });
+
   test('refreshes attachable files after the initial empty snapshot', () async {
     final repository = _MemoryRepository();
     final controller = _controller(

@@ -10,6 +10,7 @@ import '../dependencies/practice_command_dependencies.dart';
 import '../theme/app_theme.dart';
 import '../theme/shiroha_theme_tokens.dart';
 import 'assistant_content_renderer.dart';
+import 'assistant_tail_anchor.dart';
 import 'assistant_artifact_cards.dart';
 import 'conversation_controller.dart';
 import 'global_sidebar.dart';
@@ -85,6 +86,9 @@ class AssistantScreen extends StatefulWidget {
     this.questionListQuery,
   });
 
+  @visibleForTesting
+  static VoidCallback? debugOnMessageItemCreated;
+
   final LearningSpacesController spacesController;
   final FileLibraryController fileController;
   final ConversationController conversationController;
@@ -107,13 +111,19 @@ class _AssistantScreenState extends State<AssistantScreen> {
   final ScrollController _messageScrollController = ScrollController();
   bool _followLatest = true;
   bool _scrollScheduled = false;
+  int _scrollGeneration = 0;
+  String? _scrollConversationId;
   int _lastComposerPrefillEpoch = 0;
   AssistantGlobalDrawerScope? _globalDrawer;
 
   @override
   void initState() {
     super.initState();
+    _scrollConversationId =
+        widget.conversationController.activeThread?.conversation.conversationId;
     widget.conversationController.addListener(_handleConversationChanged);
+    widget.conversationController.streamingTextChanges
+        .addListener(_handleConversationChanged);
     _scheduleScrollToLatest();
   }
 
@@ -132,7 +142,15 @@ class _AssistantScreenState extends State<AssistantScreen> {
     oldWidget.conversationController.removeListener(
       _handleConversationChanged,
     );
+    oldWidget.conversationController.streamingTextChanges
+        .removeListener(_handleConversationChanged);
     widget.conversationController.addListener(_handleConversationChanged);
+    widget.conversationController.streamingTextChanges
+        .addListener(_handleConversationChanged);
+    _scrollConversationId =
+        widget.conversationController.activeThread?.conversation.conversationId;
+    _scrollGeneration++;
+    _scrollScheduled = false;
     _followLatest = true;
     _scheduleScrollToLatest();
   }
@@ -193,17 +211,27 @@ class _AssistantScreenState extends State<AssistantScreen> {
       });
     }
     widget.conversationController.removeListener(_handleConversationChanged);
+    widget.conversationController.streamingTextChanges
+        .removeListener(_handleConversationChanged);
     _messageScrollController.dispose();
     _composerController.dispose();
     super.dispose();
   }
 
   void _handleConversationChanged() {
+    final conversationId =
+        widget.conversationController.activeThread?.conversation.conversationId;
+    if (_scrollConversationId != conversationId) {
+      _scrollConversationId = conversationId;
+      _scrollGeneration++;
+      _scrollScheduled = false;
+      _followLatest = true;
+    }
     if (_followLatest) _scheduleScrollToLatest();
   }
 
   bool _handleUserScroll(UserScrollNotification notification) {
-    _followLatest = notification.metrics.extentAfter <= _nearBottomThreshold;
+    _followLatest = notification.metrics.extentBefore <= _nearBottomThreshold;
     return false;
   }
 
@@ -211,14 +239,23 @@ class _AssistantScreenState extends State<AssistantScreen> {
     if (force) _followLatest = true;
     if (_scrollScheduled) return;
     _scrollScheduled = true;
+    final controller = widget.conversationController;
+    final conversationId = controller.activeThread?.conversation.conversationId;
+    final generation = _scrollGeneration;
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || generation != _scrollGeneration) return;
       _scrollScheduled = false;
-      if (!mounted || !_followLatest || !_messageScrollController.hasClients) {
+      if (!mounted ||
+          widget.conversationController != controller ||
+          controller.activeThread?.conversation.conversationId !=
+              conversationId ||
+          !_followLatest ||
+          !_messageScrollController.hasClients) {
         return;
       }
       final position = _messageScrollController.position;
-      if (position.pixels == position.maxScrollExtent) return;
-      position.jumpTo(position.maxScrollExtent);
+      if (position.pixels == position.minScrollExtent) return;
+      position.jumpTo(position.minScrollExtent);
     });
   }
 
@@ -656,144 +693,214 @@ class _AssistantScreenState extends State<AssistantScreen> {
     if (controller.isLoading && active == null) {
       return const Center(child: CircularProgressIndicator());
     }
-    return NotificationListener<UserScrollNotification>(
-      onNotification: _handleUserScroll,
-      child: ListView(
-        key: const ValueKey<String>('u1-ux0-assistant-content'),
-        controller: _messageScrollController,
-        padding: const EdgeInsets.fromLTRB(20, 28, 20, 20),
-        children: [
-          Text(
-            active?.conversation.title ?? '今天想学什么？',
-            textAlign: TextAlign.center,
-            style: theme.textTheme.headlineSmall?.copyWith(
-              fontWeight: FontWeight.w800,
-            ),
+    final messages = active?.messages ?? const <ConversationMessage>[];
+    // Keep the newest two persisted messages next to the transient reply so its
+    // successful projection is measured together, including replies taller
+    // than the viewport. The rest of the history remains lazy.
+    final historyCount = messages.length > 2 ? messages.length - 2 : 0;
+    final header = Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Text(
+          active?.conversation.title ?? '今天想学什么？',
+          textAlign: TextAlign.center,
+          style: theme.textTheme.headlineSmall?.copyWith(
+            fontWeight: FontWeight.w800,
           ),
-          const SizedBox(height: 8),
-          Text(
-            active == null ? '从一个问题开始，或试试下面的建议' : '消息历史已保存到本地',
-            textAlign: TextAlign.center,
-            style: theme.textTheme.bodyMedium?.copyWith(
-              color: colors.onSurfaceVariant,
-            ),
+        ),
+        const SizedBox(height: 8),
+        Text(
+          active == null ? '从一个问题开始，或试试下面的建议' : '消息历史已保存到本地',
+          textAlign: TextAlign.center,
+          style: theme.textTheme.bodyMedium?.copyWith(
+            color: colors.onSurfaceVariant,
           ),
-          if (controller.currentScope.isUnavailableLearningSpace) ...[
-            const SizedBox(height: 16),
-            const _StatusCard(
-              icon: Icons.warning_amber_rounded,
-              message: '原学习空间已删除；历史仍可查看，但不能继续发送消息。',
-            ),
-          ],
-          if (controller.errorMessage case final error?
-              when controller.turnPhase != AssistantTurnPhase.failed &&
-                  controller.turnPhase != AssistantTurnPhase.cancelled) ...[
-            const SizedBox(height: 16),
-            _StatusCard(icon: Icons.error_outline, message: error),
-          ],
-          if (active == null) ...[
-            const SizedBox(height: 24),
-            _PromptCard(
-              key: const ValueKey<String>('assistant-starter-wrong-questions'),
-              icon: Icons.insights_outlined,
-              text: '分析我最近的错题',
-              description: '定位薄弱点与高频错题',
-              accent: AppTheme.shirohaCyan,
-              onTap: () => _composerController.text = '分析我最近的错题',
-            ),
-            const SizedBox(height: 12),
-            _PromptCard(
-              key: const ValueKey<String>('assistant-starter-review-plan'),
-              icon: Icons.event_note_outlined,
-              text: '帮我规划今天的复习',
-              description: '基于到期复习安排重点',
-              accent: AppTheme.warningAmber,
-              onTap: () => _composerController.text = '帮我规划今天的复习',
-            ),
-          ] else ...[
-            if (active.hasMoreBefore) ...[
-              const SizedBox(height: 20),
-              Center(
-                child: TextButton(
-                  key: const ValueKey<String>('c0-load-older-messages'),
-                  onPressed: controller.isLoadingOlder
-                      ? null
-                      : controller.loadOlderMessages,
-                  child: Text(controller.isLoadingOlder ? '加载中…' : '加载更早消息'),
-                ),
-              ),
-            ],
+        ),
+        if (controller.currentScope.isUnavailableLearningSpace) ...[
+          const SizedBox(height: 16),
+          const _StatusCard(
+            icon: Icons.warning_amber_rounded,
+            message: '原学习空间已删除；历史仍可查看，但不能继续发送消息。',
+          ),
+        ],
+        if (controller.errorMessage case final error?
+            when controller.turnPhase != AssistantTurnPhase.failed &&
+                controller.turnPhase != AssistantTurnPhase.cancelled) ...[
+          const SizedBox(height: 16),
+          _StatusCard(icon: Icons.error_outline, message: error),
+        ],
+        if (active == null) ...[
+          const SizedBox(height: 24),
+          _PromptCard(
+            key: const ValueKey<String>('assistant-starter-wrong-questions'),
+            icon: Icons.insights_outlined,
+            text: '分析我最近的错题',
+            description: '定位薄弱点与高频错题',
+            accent: AppTheme.shirohaCyan,
+            onTap: () => _composerController.text = '分析我最近的错题',
+          ),
+          const SizedBox(height: 12),
+          _PromptCard(
+            key: const ValueKey<String>('assistant-starter-review-plan'),
+            icon: Icons.event_note_outlined,
+            text: '帮我规划今天的复习',
+            description: '基于到期复习安排重点',
+            accent: AppTheme.warningAmber,
+            onTap: () => _composerController.text = '帮我规划今天的复习',
+          ),
+        ] else ...[
+          if (active.hasMoreBefore) ...[
             const SizedBox(height: 20),
-            for (final message in active.messages) ...[
-              _MessageBubble(message: message),
-              const SizedBox(height: 12),
-            ],
+            Center(
+              child: TextButton(
+                key: const ValueKey<String>('c0-load-older-messages'),
+                onPressed: controller.isLoadingOlder
+                    ? null
+                    : controller.loadOlderMessages,
+                child: Text(controller.isLoadingOlder ? '加载中…' : '加载更早消息'),
+              ),
+            ),
           ],
-          if (controller.transientAssistantText.isNotEmpty) ...[
-            _TransientAssistantBubble(
+          const SizedBox(height: 20),
+        ],
+      ],
+    );
+    final tail = Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (controller.transientAssistantText.isNotEmpty) ...[
+          ListenableBuilder(
+            listenable: controller.streamingTextChanges,
+            builder: (context, _) => _TransientAssistantBubble(
               text: controller.transientAssistantText,
               isUnsaved: controller.turnPhase == AssistantTurnPhase.failed ||
                   controller.turnPhase == AssistantTurnPhase.cancelled,
             ),
-            const SizedBox(height: 12),
-          ],
-          AssistantArtifactCards(controller: controller.artifacts),
-          if (controller.turnStatusMessage case final status?) ...[
-            _StatusCard(
-              key: const ValueKey<String>('a0-agent-turn-status'),
-              icon: _turnStatusIcon(controller.turnPhase),
-              message: status,
+          ),
+          const SizedBox(height: 12),
+        ],
+        AssistantArtifactCards(controller: controller.artifacts),
+        if (controller.turnStatusMessage case final status?) ...[
+          _StatusCard(
+            key: const ValueKey<String>('a0-agent-turn-status'),
+            icon: _turnStatusIcon(controller.turnPhase),
+            message: status,
+          ),
+          if (controller.turnPhase == AssistantTurnPhase.failed ||
+              controller.turnPhase == AssistantTurnPhase.cancelled) ...[
+            const SizedBox(height: 10),
+            Wrap(
+              alignment: WrapAlignment.center,
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                if (controller.canRetry)
+                  FilledButton.icon(
+                    key: const ValueKey<String>('a0-agent-retry'),
+                    onPressed: controller.retryLastTurn,
+                    icon: const Icon(Icons.refresh_rounded),
+                    label: const Text('重试'),
+                  ),
+                if (controller.needsAgentSettings)
+                  const Chip(
+                    key: ValueKey<String>('a0-agent-settings-hint'),
+                    avatar: Icon(Icons.settings_outlined, size: 18),
+                    label: Text('请前往“我的 → AI 服务 → Shiroha Agent 设置”'),
+                  ),
+              ],
             ),
-            if (controller.turnPhase == AssistantTurnPhase.failed ||
-                controller.turnPhase == AssistantTurnPhase.cancelled) ...[
-              const SizedBox(height: 10),
-              Wrap(
-                alignment: WrapAlignment.center,
-                spacing: 8,
-                runSpacing: 8,
-                children: [
-                  if (controller.canRetry)
-                    FilledButton.icon(
-                      key: const ValueKey<String>('a0-agent-retry'),
-                      onPressed: controller.retryLastTurn,
-                      icon: const Icon(Icons.refresh_rounded),
-                      label: const Text('重试'),
-                    ),
-                  if (controller.needsAgentSettings)
-                    const Chip(
-                      key: ValueKey<String>('a0-agent-settings-hint'),
-                      avatar: Icon(Icons.settings_outlined, size: 18),
-                      label: Text('请前往“我的 → AI 服务 → Shiroha Agent 设置”'),
-                    ),
-                ],
-              ),
-            ],
-          ],
-          if (controller.turnPhase == AssistantTurnPhase.failed &&
-              failedDiagnosticId != null) ...[
-            const SizedBox(height: 12),
-            Text(
-              '诊断编号：$failedDiagnosticId',
-              key: const ValueKey<String>('a0-agent-diagnostic-id'),
-              textAlign: TextAlign.center,
-              style: const TextStyle(
-                color: Colors.grey,
-                fontSize: 12,
-                fontFamily: 'monospace',
-              ),
-            ),
-            if (diagnosticCopyText != null) ...[
-              const SizedBox(height: 6),
-              OutlinedButton.icon(
-                key: const ValueKey<String>('a0-agent-copy-diagnostic'),
-                onPressed: () => _copyDiagnostic(diagnosticCopyText),
-                icon: const Icon(Icons.copy_rounded, size: 16),
-                label: const Text('复制诊断信息'),
-              ),
-            ],
           ],
         ],
+        if (controller.turnPhase == AssistantTurnPhase.failed &&
+            failedDiagnosticId != null) ...[
+          const SizedBox(height: 12),
+          Text(
+            '诊断编号：$failedDiagnosticId',
+            key: const ValueKey<String>('a0-agent-diagnostic-id'),
+            textAlign: TextAlign.center,
+            style: const TextStyle(
+              color: Colors.grey,
+              fontSize: 12,
+              fontFamily: 'monospace',
+            ),
+          ),
+          if (diagnosticCopyText != null) ...[
+            const SizedBox(height: 6),
+            OutlinedButton.icon(
+              key: const ValueKey<String>('a0-agent-copy-diagnostic'),
+              onPressed: () => _copyDiagnostic(diagnosticCopyText),
+              icon: const Icon(Icons.copy_rounded, size: 16),
+              label: const Text('复制诊断信息'),
+            ),
+          ],
+        ],
+      ],
+    );
+    return LayoutBuilder(
+      builder: (context, constraints) => Align(
+        alignment: Alignment.topCenter,
+        child: NotificationListener<UserScrollNotification>(
+          onNotification: _handleUserScroll,
+          child: CustomScrollView(
+            key: const ValueKey<String>('u1-ux0-assistant-content'),
+            controller: _messageScrollController,
+            reverse: true,
+            // Every message has at least 24px bubble padding + 12px spacing.
+            // Shrink-wrap keeps short conversations top-aligned, but can only
+            // eagerly lay out a viewport-bounded number of history items.
+            shrinkWrap: messages.length * 36 <= constraints.maxHeight,
+            slivers: [
+              SliverPadding(
+                padding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
+                sliver: AssistantTailAnchor(
+                  key: ValueKey(active?.conversation.conversationId),
+                  preserveAnchor: () => !_followLatest,
+                  tail: tail,
+                  recentMessages: [
+                    for (var index = historyCount;
+                        index < messages.length;
+                        index++)
+                      _buildMessageItem(messages[index]),
+                  ],
+                ),
+              ),
+              SliverPadding(
+                padding: const EdgeInsets.symmetric(horizontal: 20),
+                sliver: SliverList.builder(
+                  itemCount: historyCount,
+                  findChildIndexCallback: (key) {
+                    if (key is! ValueKey<String>) return null;
+                    final index = messages.indexWhere(
+                      (message) => message.messageId == key.value,
+                    );
+                    return index < 0 || index >= historyCount
+                        ? null
+                        : historyCount - index - 1;
+                  },
+                  itemBuilder: (context, index) =>
+                      _buildMessageItem(messages[historyCount - index - 1]),
+                ),
+              ),
+              SliverPadding(
+                padding: const EdgeInsets.fromLTRB(20, 28, 20, 0),
+                sliver: SliverToBoxAdapter(child: header),
+              ),
+            ],
+          ),
+        ),
       ),
+    );
+  }
+
+  Widget _buildMessageItem(ConversationMessage message) {
+    assert(() {
+      AssistantScreen.debugOnMessageItemCreated?.call();
+      return true;
+    }());
+    return Padding(
+      key: ValueKey<String>(message.messageId),
+      padding: const EdgeInsets.only(bottom: 12),
+      child: _MessageBubble(message: message),
     );
   }
 
