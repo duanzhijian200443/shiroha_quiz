@@ -322,7 +322,20 @@ final class ParsedArtifactLifecycleService
     var attempts = 0;
     while (true) {
       attempts++;
-      final sourceDocument = await _readVerifiedSidecar(metadata);
+      final SourceDocument? sourceDocument;
+      try {
+        sourceDocument = await _readVerifiedSidecar(metadata);
+      } on ParsedArtifactLifecycleException catch (error) {
+        if (error.failure == ParsedArtifactLifecycleFailure.artifactCorrupt ||
+            error.failure ==
+                ParsedArtifactLifecycleFailure.payloadUnsupported) {
+          throw ParsedArtifactLifecycleException(
+            error.failure,
+            observedRevision: metadata.revision,
+          );
+        }
+        rethrow;
+      }
       if (sourceDocument != null) {
         return (metadata, sourceDocument);
       }
@@ -340,8 +353,9 @@ final class ParsedArtifactLifecycleService
           latest.revision == metadata.revision) {
         // The current generation still points at a missing sidecar: stable
         // corruption, not a replacement race.
-        throw const ParsedArtifactLifecycleException(
+        throw ParsedArtifactLifecycleException(
           ParsedArtifactLifecycleFailure.artifactCorrupt,
+          observedRevision: metadata.revision,
         );
       }
       if (attempts >= 2) {

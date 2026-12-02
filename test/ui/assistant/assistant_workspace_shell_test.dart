@@ -1751,6 +1751,102 @@ void main() {
     await tester.pumpAndSettle();
   });
 
+  for (final filter in ['recent', 'unclassified', 'folder']) {
+    testWidgets('space file picker uses all unattached files from $filter',
+        (tester) async {
+      final files = _Files();
+      final projects = _Projects();
+      final folders = _Folders(files);
+      final facade =
+          _facade(files: files, projects: projects, folders: folders);
+      for (var i = 0; i <= U1WorkspaceFacade.recentFileLimit; i++) {
+        final id = 'candidate-$i';
+        files.values[id] = LibraryFile(
+          fileId: id,
+          displayName: '$id.pdf',
+          mimeType: 'application/pdf',
+          sizeBytes: 1,
+          sha256: _sha,
+          storageKey: 'library/$id',
+          createdAt: DateTime.utc(2025, 1, i + 1),
+        );
+        if (i != 0) projects.files['project-deep']!.add(id);
+      }
+      folders.values['folder-other'] = LibraryFolder(
+          folderId: 'folder-other',
+          displayName: 'Other',
+          createdAt: DateTime.utc(2025));
+      folders.memberships['candidate-0'] = 'folder-other';
+      final library = FileLibraryController(facade);
+      if (filter == 'folder') {
+        await library.selectFolder('folder-papers');
+      } else {
+        await library.load(
+            nextView: filter == 'recent'
+                ? FileLibraryView.recent
+                : FileLibraryView.unclassified);
+      }
+      library.setQuery('no match');
+      final originalView = library.view;
+      final originalFolder = library.selectedFolderId;
+      final originalFiles = library.files;
+      expect(
+          originalFiles.map((f) => f.fileId), isNot(contains('candidate-0')));
+      var libraryUpdates = 0;
+      library.addListener(() => libraryUpdates++);
+      final spaces = LearningSpacesController(facade);
+      await spaces.select('project-deep');
+      await tester.pumpWidget(MaterialApp(
+          home: LearningSpaceHomeWorkspace(
+        projectId: 'project-deep',
+        controller: spaces,
+        fileController: library,
+        onDeleted: () {},
+      )));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('添加').first);
+      await tester.pumpAndSettle();
+      final sheet = find.byType(BottomSheet);
+      expect(find.descendant(of: sheet, matching: find.text('notes.md')),
+          findsNothing);
+      expect(find.descendant(of: sheet, matching: find.byType(ListTile)),
+          findsNWidgets(2));
+      await tester.tap(
+          find.descendant(of: sheet, matching: find.text('candidate-0.pdf')));
+      await tester.pumpAndSettle();
+      expect(projects.files['project-deep'], contains('candidate-0'));
+      await tester.tap(find.text('添加').first);
+      await tester.pumpAndSettle();
+      expect(find.text('没有可添加的文件'), findsOneWidget);
+      expect(libraryUpdates, 0);
+      expect(library.view, originalView);
+      expect(library.selectedFolderId, originalFolder);
+      expect(library.files, same(originalFiles));
+      expect(library.query, 'no match');
+    });
+  }
+
+  testWidgets('space file picker distinguishes read failure from no candidates',
+      (tester) async {
+    final files = _Files();
+    final facade = _facade(files: files);
+    final spaces = LearningSpacesController(facade);
+    await spaces.select('project-deep');
+    await tester.pumpWidget(MaterialApp(
+        home: LearningSpaceHomeWorkspace(
+      projectId: 'project-deep',
+      controller: spaces,
+      fileController: FileLibraryController(facade),
+      onDeleted: () {},
+    )));
+    files.failReads = true;
+    await tester.tap(find.text('添加').first);
+    await tester.pumpAndSettle();
+    expect(find.text('无法读取可添加的文件，请稍后重试'), findsOneWidget);
+    expect(find.text('没有可添加的文件'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('learning-space home shows the failure state and retries',
       (tester) async {
     final projects = _Projects();

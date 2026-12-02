@@ -165,6 +165,8 @@ class FileLibraryController extends ChangeNotifier {
   LibraryFileDetail? selectedDetail;
   LibraryFileDeletionResult? lastDeletionResult;
   LibraryFileArtifactState? artifactState;
+  LibraryFileArtifactState? artifactActionFailure;
+  int _detailRequest = 0;
   bool isArtifactBusy = false;
   bool isLoading = false;
   String query = '';
@@ -328,82 +330,91 @@ class FileLibraryController extends ChangeNotifier {
   }
 
   Future<void> select(String fileId) async {
+    final request = ++_detailRequest;
+    selectedDetail = null;
+    artifactState = null;
+    artifactActionFailure = null;
     try {
-      selectedDetail = await facade.getLibraryFileDetail(fileId);
-      errorMessage = selectedDetail == null ? '文件已不存在' : null;
-      if (selectedDetail != null) {
+      final detail = await facade.getLibraryFileDetail(fileId);
+      if (_disposed || request != _detailRequest) return;
+      selectedDetail = detail;
+      errorMessage = detail == null ? '文件已不存在' : null;
+      if (detail != null) {
         await loadArtifactStatus(fileId);
-      } else {
-        artifactState = null;
+        return;
       }
     } catch (_) {
+      if (_disposed || request != _detailRequest) return;
       errorMessage = '暂时无法读取文件详情，请稍后重试';
-      artifactState = null;
     }
     notifyListeners();
   }
 
   Future<void> loadArtifactStatus(String fileId) async {
+    final request = ++_detailRequest;
+    artifactActionFailure = null;
+    artifactState = null;
+    notifyListeners();
+    LibraryFileArtifactState state;
     try {
-      artifactState = await facade.getLibraryFileArtifactStatus(fileId);
+      state = await facade.getLibraryFileArtifactStatus(fileId);
     } catch (_) {
-      artifactState = const LibraryFileArtifactState(
+      state = const LibraryFileArtifactState(
         status: LibraryFileArtifactStatus.failed,
         errorMessage: '暂时无法读取解析状态，请稍后重试',
       );
     }
+    if (_disposed || request != _detailRequest) return;
+    artifactState = state;
     notifyListeners();
   }
 
-  Future<LibraryFileArtifactState> ensureFileParsed(String fileId) async {
-    if (isArtifactBusy) {
-      return artifactState ??
-          const LibraryFileArtifactState(
-            status: LibraryFileArtifactStatus.none,
-          );
+  Future<LibraryFileArtifactState> parseFile(
+    String fileId, {
+    required int? expectedRevision,
+    bool useOcr = false,
+  }) async {
+    final request = _detailRequest;
+    final current = artifactState;
+    if (isArtifactBusy ||
+        selectedDetail?.file.fileId != fileId ||
+        current == null ||
+        current.revision != expectedRevision ||
+        (expectedRevision == null &&
+            current.status != LibraryFileArtifactStatus.none)) {
+      return const LibraryFileArtifactState(
+          status: LibraryFileArtifactStatus.unavailable);
     }
     isArtifactBusy = true;
+    artifactActionFailure = null;
     notifyListeners();
     try {
-      final state = await facade.ensureLibraryFileParsed(fileId);
-      artifactState = state;
-      return state;
+      final result = expectedRevision != null
+          ? await facade.reparseLibraryFile(fileId,
+              expectedRevision: expectedRevision, useOcr: useOcr)
+          : useOcr
+              ? await facade.ensureLibraryFileOcrPdf(fileId)
+              : await facade.ensureLibraryFileParsed(fileId);
+      if (!_disposed && request == _detailRequest) {
+        if (result.status == LibraryFileArtifactStatus.available) {
+          artifactState = result;
+        } else {
+          artifactActionFailure = result;
+        }
+      }
+      return result;
     } catch (_) {
-      const fallbackState = LibraryFileArtifactState(
+      final result = LibraryFileArtifactState(
         status: LibraryFileArtifactStatus.failed,
-        errorMessage: '文件解析遇到错误，请稍后重试',
+        errorMessage: useOcr ? '文件 OCR 解析失败，请稍后重试。' : '文件解析遇到错误，请稍后重试',
       );
-      artifactState = fallbackState;
-      return fallbackState;
+      if (!_disposed && request == _detailRequest) {
+        artifactActionFailure = result;
+      }
+      return result;
     } finally {
       isArtifactBusy = false;
-      notifyListeners();
-    }
-  }
-
-  Future<LibraryFileArtifactState> ensureFileOcrPdf(String fileId) async {
-    if (isArtifactBusy) {
-      return artifactState ??
-          const LibraryFileArtifactState(
-            status: LibraryFileArtifactStatus.none,
-          );
-    }
-    isArtifactBusy = true;
-    notifyListeners();
-    try {
-      final state = await facade.ensureLibraryFileOcrPdf(fileId);
-      artifactState = state;
-      return state;
-    } catch (_) {
-      const fallbackState = LibraryFileArtifactState(
-        status: LibraryFileArtifactStatus.failed,
-        errorMessage: '文件 OCR 解析失败，请稍后重试',
-      );
-      artifactState = fallbackState;
-      return fallbackState;
-    } finally {
-      isArtifactBusy = false;
-      notifyListeners();
+      if (!_disposed) notifyListeners();
     }
   }
 

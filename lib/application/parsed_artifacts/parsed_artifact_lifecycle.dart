@@ -85,9 +85,12 @@ enum ParsedArtifactLifecycleFailure {
 /// Retains no arbitrary message, raw cause, SQL, path, storage key, or
 /// provider body; [toString] renders one fixed safe message per failure.
 final class ParsedArtifactLifecycleException implements Exception {
-  const ParsedArtifactLifecycleException(this.failure);
+  const ParsedArtifactLifecycleException(this.failure, {this.observedRevision});
 
   final ParsedArtifactLifecycleFailure failure;
+
+  /// Revision of the current metadata whose payload failed verification.
+  final int? observedRevision;
 
   @override
   String toString() {

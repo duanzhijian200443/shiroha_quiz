@@ -315,6 +315,12 @@ display, with no original-file or lazy-parser fallback. Source order and the
 observed revision are explicit. This local view supplies no external egress grant
 and does not establish that an external consumer read the complete document.
 
+A corrupt or unsupported current payload carries the revision of the metadata
+whose verification failed. File Detail can offer explicit reparse of that
+observed revision while withholding the unreadable body. Healthy snapshots
+also support explicit reparse. A conflict requires a fresh observation and a
+new user action before another replacement attempt.
+
 Safe outcomes:
 
 - `cacheHit`

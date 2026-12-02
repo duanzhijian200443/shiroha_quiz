@@ -98,6 +98,9 @@ final class _RecordingLifecycle implements ParsedArtifactLifecyclePort {
       <String, ParsedArtifactSnapshot>{};
   int autoCalls = 0;
   int ocrCalls = 0;
+  int ensureCalls = 0;
+  bool corrupt = false;
+  final reparseRevisions = <int>[];
   Completer<void>? ensureGate;
   Object? deterministicError;
   Object? ocrError;
@@ -110,6 +113,12 @@ final class _RecordingLifecycle implements ParsedArtifactLifecyclePort {
         ParsedArtifactLifecycleFailure.artifactMissing,
       );
     }
+    if (corrupt) {
+      throw ParsedArtifactLifecycleException(
+        ParsedArtifactLifecycleFailure.artifactCorrupt,
+        observedRevision: artifact.artifact.revision,
+      );
+    }
     return artifact;
   }
 
@@ -118,50 +127,14 @@ final class _RecordingLifecycle implements ParsedArtifactLifecyclePort {
     required String fileId,
     required ParsedArtifactParseOptions options,
   }) async {
-    if (ensureGate != null) {
-      await ensureGate!.future;
-    }
-    if (options.routeSelection == ParsedArtifactRouteSelection.ocrPdf) {
-      ocrCalls++;
-      if (ocrError != null) {
-        throw ocrError!;
-      }
-      final created = ParsedArtifactSnapshot(
-        artifact: ParsedArtifact(
-          fileId: fileId,
-          artifactId: 'art-ocr-$fileId',
-          revision: 1,
-          payloadSchemaVersion: 1,
-        ),
-        sourceDocument: SourceDocument(sourceId: 'art-ocr-$fileId'),
-        parserRoute: 'ocr_pdf',
-      );
-      artifacts[fileId] = created;
+    ensureCalls++;
+    if (artifacts.containsKey(fileId)) {
       return ParsedArtifactEnsureResult(
-        outcome: ParsedArtifactLifecycleOutcome.published,
-        snapshot: created,
-      );
-    } else {
-      autoCalls++;
-      if (deterministicError != null) {
-        throw deterministicError!;
-      }
-      final created = ParsedArtifactSnapshot(
-        artifact: ParsedArtifact(
-          fileId: fileId,
-          artifactId: 'art-det-$fileId',
-          revision: 1,
-          payloadSchemaVersion: 1,
-        ),
-        sourceDocument: SourceDocument(sourceId: 'art-det-$fileId'),
-        parserRoute: 'pdf_text',
-      );
-      artifacts[fileId] = created;
-      return ParsedArtifactEnsureResult(
-        outcome: ParsedArtifactLifecycleOutcome.published,
-        snapshot: created,
+        outcome: ParsedArtifactLifecycleOutcome.cacheHit,
+        snapshot: await getCurrentArtifact(fileId),
       );
     }
+    return _generate(fileId, options, 1);
   }
 
   @override
@@ -169,8 +142,47 @@ final class _RecordingLifecycle implements ParsedArtifactLifecyclePort {
     required String fileId,
     required ParsedArtifactParseOptions options,
     required int expectedRevision,
-  }) =>
-      ensureParsedArtifact(fileId: fileId, options: options);
+  }) async {
+    reparseRevisions.add(expectedRevision);
+    if (artifacts[fileId]?.artifact.revision != expectedRevision) {
+      throw const ParsedArtifactLifecycleException(
+          ParsedArtifactLifecycleFailure.publishConflict);
+    }
+    return _generate(fileId, options, expectedRevision + 1);
+  }
+
+  Future<ParsedArtifactEnsureResult> _generate(
+      String fileId, ParsedArtifactParseOptions options, int revision) async {
+    if (ensureGate != null) await ensureGate!.future;
+    final ocr = options.routeSelection == ParsedArtifactRouteSelection.ocrPdf;
+    if (ocr) {
+      ocrCalls++;
+      if (ocrError != null) throw ocrError!;
+    } else {
+      autoCalls++;
+      if (deterministicError != null) throw deterministicError!;
+    }
+    final created = seed(fileId, revision, route: ocr ? 'ocr_pdf' : 'pdf_text');
+    corrupt = false;
+    return ParsedArtifactEnsureResult(
+      outcome: ParsedArtifactLifecycleOutcome.published,
+      snapshot: created,
+    );
+  }
+
+  ParsedArtifactSnapshot seed(String fileId, int revision,
+      {String route = 'pdf_text'}) {
+    final id = 'art-$fileId-$revision';
+    return artifacts[fileId] = ParsedArtifactSnapshot(
+      artifact: ParsedArtifact(
+          fileId: fileId,
+          artifactId: id,
+          revision: revision,
+          payloadSchemaVersion: 1),
+      sourceDocument: SourceDocument(sourceId: id),
+      parserRoute: route,
+    );
+  }
 
   @override
   Future<void> removeCurrentArtifact({
@@ -251,6 +263,98 @@ void main() {
     expect(find.textContaining('PDF 文本'), findsOneWidget);
   });
 
+  Future<void> openExisting(WidgetTester tester, {bool corrupt = false}) async {
+    files.values['scan'] = _pdfFile('scan');
+    lifecycle.seed('scan', 7);
+    lifecycle.corrupt = corrupt;
+    await controller.load();
+    await tester.pumpWidget(buildApp('scan'));
+    await tester.tap(find.byKey(const ValueKey<String>('u1-ux01-file-scan')));
+    await tester.pumpAndSettle();
+    expect(lifecycle.ensureCalls, 0);
+    expect(lifecycle.reparseRevisions, isEmpty);
+    expect(lifecycle.ocrCalls, 0);
+  }
+
+  Future<void> tapLabel(WidgetTester tester, String label) async {
+    final target = find.text(label);
+    await tester.ensureVisible(target);
+    await tester.pumpAndSettle();
+    await tester.tap(target.hitTestable());
+    await tester.pumpAndSettle();
+  }
+
+  testWidgets('corrupt generation is repaired using the observed revision',
+      (tester) async {
+    await openExisting(tester, corrupt: true);
+    expect(find.text('文件内容解析数据已损坏'), findsOneWidget);
+    expect(find.text('查看已解析正文'), findsNothing);
+    await tapLabel(tester, '重新解析');
+    expect(lifecycle.reparseRevisions, [7]);
+    expect(lifecycle.ensureCalls, 0);
+    expect(lifecycle.ocrCalls, 0);
+    expect(find.textContaining('revision 8'), findsOneWidget);
+    expect(find.text('查看已解析正文'), findsOneWidget);
+  });
+
+  testWidgets('healthy reparse failure keeps the readable current generation',
+      (tester) async {
+    await openExisting(tester);
+    final old = lifecycle.artifacts['scan'];
+    lifecycle.deterministicError = const ParsedArtifactLifecycleException(
+        ParsedArtifactLifecycleFailure.parseFailed);
+    await tapLabel(tester, '重新解析');
+    expect(lifecycle.reparseRevisions, [7]);
+    expect(lifecycle.artifacts['scan'], same(old));
+    expect(find.text('文件解析失败，请稍后重试。'), findsOneWidget);
+    expect(find.text('查看已解析正文'), findsOneWidget);
+    expect(find.textContaining('revision 7'), findsOneWidget);
+
+    lifecycle.deterministicError = null;
+    await tapLabel(tester, '重新解析');
+    expect(lifecycle.reparseRevisions, [7, 7]);
+    expect(lifecycle.ensureCalls, 0);
+    expect(find.textContaining('revision 8'), findsOneWidget);
+  });
+
+  testWidgets('explicit OCR confirmation replaces a corrupt PDF generation',
+      (tester) async {
+    await openExisting(tester, corrupt: true);
+    lifecycle.deterministicError = const ParsedArtifactLifecycleException(
+        ParsedArtifactLifecycleFailure.sourceUnavailable);
+    await tapLabel(tester, '重新解析');
+    expect(lifecycle.ocrCalls, 0);
+    await tapLabel(tester, '使用 OCR');
+    expect(lifecycle.ocrCalls, 1);
+    expect(lifecycle.ensureCalls, 0);
+    expect(lifecycle.reparseRevisions, [7, 7]);
+    expect(find.text('内容已通过 OCR 解析'), findsOneWidget);
+    expect(find.textContaining('revision 8'), findsOneWidget);
+  });
+
+  testWidgets('OCR reparse confirmation keeps the originally observed revision',
+      (tester) async {
+    await openExisting(tester, corrupt: true);
+    lifecycle.deterministicError = const ParsedArtifactLifecycleException(
+        ParsedArtifactLifecycleFailure.sourceUnavailable);
+    await tapLabel(tester, '重新解析');
+    await tapLabel(tester, '取消');
+    expect(lifecycle.ocrCalls, 0);
+    expect(lifecycle.reparseRevisions, [7]);
+    await tapLabel(tester, '使用 OCR 识别');
+    lifecycle.seed('scan', 8);
+    lifecycle.corrupt = false;
+    await tapLabel(tester, '使用 OCR');
+    expect(lifecycle.reparseRevisions, [7, 7]);
+    expect(lifecycle.ensureCalls, 0);
+    expect(lifecycle.ocrCalls, 0);
+    expect(find.text('解析版本已更改，请刷新后再操作。'), findsOneWidget);
+    expect(find.text('重新解析'), findsNothing);
+    await tapLabel(tester, '刷新解析状态');
+    expect(find.textContaining('revision 8'), findsOneWidget);
+    expect(lifecycle.reparseRevisions, [7, 7]);
+  });
+
   testWidgets('duplicate tap while busy triggers one command only',
       (tester) async {
     files.values['scan'] = _pdfFile('scan');
@@ -274,7 +378,8 @@ void main() {
     );
 
     // Button should be disabled or ignore clicks while busy
-    controller.ensureFileParsed('scan'); // Duplicate programmatic / rapid tap
+    controller.parseFile('scan',
+        expectedRevision: null); // Duplicate programmatic / rapid tap
     expect(lifecycle.autoCalls, 0); // Still blocked on gate
 
     // Release gate

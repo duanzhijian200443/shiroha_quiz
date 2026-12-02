@@ -32,7 +32,7 @@ OCR-UX v0 is NOT:
 
 ## 2. Deterministic-first parse flow
 
-When a user initiates parsing for a LibraryFile in File Detail ("解析内容"):
+When File Detail has observed no current artifact and the user selects "解析内容":
 
 1. **Auto Route**: The Application calls:
    ```dart
@@ -51,6 +51,10 @@ When a user initiates parsing for a LibraryFile in File Detail ("解析内容"):
    - `auto` NEVER triggers OCR, network requests, or provider egress.
 3. **Success / Cache Hit**: If text extraction succeeds (or existing valid artifact is cached),
    the artifact becomes `available` with safe metadata (parser route, revision).
+
+For a healthy or corrupt current generation, "重新解析" uses the same deterministic
+route selection with `reparseArtifact` and the observed `expectedRevision`.
+Generation failure preserves the current metadata and any readable body.
 
 ---
 
@@ -83,7 +87,7 @@ For a PDF file:
    - Zero artifact mutations;
    - File metadata remains intact and viewable.
 2. **Confirm**:
-   - Application calls:
+   - For an initial parse, Application calls:
      ```dart
      ensureParsedArtifact(
        fileId: fileId,
@@ -92,6 +96,9 @@ For a PDF file:
        ),
      );
      ```
+   - For explicit reparse, confirmation calls `reparseArtifact` with `ocrPdf`
+     and the **same** observed revision as the deterministic attempt. A version
+     conflict stops the action and offers a read-only refresh.
    - On success, artifact is published via F1 lifecycle CAS and becomes `available`.
    - Presentation updates status to "内容已通过 OCR 解析".
 

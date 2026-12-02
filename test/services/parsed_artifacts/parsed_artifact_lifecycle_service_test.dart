@@ -774,10 +774,11 @@ void main() {
         await currentArtifact('file-1');
         fail('expected artifactCorrupt');
       } catch (error) {
-        expectLifecycleFailure(
+        final failure = expectLifecycleFailure(
           error,
           failure: ParsedArtifactLifecycleFailure.artifactCorrupt,
         );
+        expect(failure.observedRevision, 1);
       }
       expect(await artifactRepository.readRevisionHead('file-1'), 1);
       expect(
@@ -844,10 +845,11 @@ void main() {
         await currentArtifact('file-1');
         fail('expected artifactCorrupt');
       } catch (error) {
-        expectLifecycleFailure(
+        final failure = expectLifecycleFailure(
           error,
           failure: ParsedArtifactLifecycleFailure.artifactCorrupt,
         );
+        expect(failure.observedRevision, 1);
       }
     });
 
@@ -957,10 +959,11 @@ void main() {
         await tamperedService.getCurrentArtifact('file-1');
         fail('expected payloadUnsupported');
       } catch (error) {
-        expectLifecycleFailure(
+        final failure = expectLifecycleFailure(
           error,
           failure: ParsedArtifactLifecycleFailure.payloadUnsupported,
         );
+        expect(failure.observedRevision, 1);
       }
     });
 
@@ -1265,22 +1268,37 @@ void main() {
       expect(artifactDirEntries(), hasLength(1));
     });
 
-    test('reparse replaces a corrupt old payload', () async {
+    test('reparse replaces a corrupt old payload using its observed revision',
+        () async {
       await seedLibraryFile();
-      await ensure();
+      final first = await ensure();
+      await service.reparseArtifact(
+        fileId: 'file-1',
+        options: _options,
+        expectedRevision: first.snapshot.artifact.revision,
+      );
       final entry = artifactDirEntries().single;
       await File(p.join(tempDir.path, 'artifacts', entry)).delete();
 
+      final int observedRevision;
+      try {
+        await currentArtifact('file-1');
+        fail('expected artifactCorrupt');
+      } on ParsedArtifactLifecycleException catch (error) {
+        expect(error.failure, ParsedArtifactLifecycleFailure.artifactCorrupt);
+        expect(error.observedRevision, 2);
+        observedRevision = error.observedRevision!;
+      }
       final reparsed = await service.reparseArtifact(
         fileId: 'file-1',
         options: _options,
-        expectedRevision: 1,
+        expectedRevision: observedRevision,
       );
 
       expect(reparsed.outcome, ParsedArtifactLifecycleOutcome.published);
-      expect(reparsed.snapshot.artifact.revision, 2);
+      expect(reparsed.snapshot.artifact.revision, 3);
       final current = await currentArtifact('file-1');
-      expect(current.artifact.revision, 2);
+      expect(current.artifact, reparsed.snapshot.artifact);
     });
   });
 
