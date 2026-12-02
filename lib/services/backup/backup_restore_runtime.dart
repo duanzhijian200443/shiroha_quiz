@@ -350,6 +350,7 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
     if (_staged != null) {
       throw const BackupException(BackupFailure.restoreBusy);
     }
+    await _ensureNoPendingJournal();
     final manifest = await BackupArchiveIo.readManifestOnly(packagePath);
     if (manifest.packageVersion > BackupValues.currentPackageVersion) {
       throw const BackupException(BackupFailure.unsupportedPackageVersion);
@@ -435,8 +436,9 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
       throw const BackupException(BackupFailure.invalidPackage);
     }
 
+    await _ensureNoPendingJournal();
     final operationId = _operationIdFactory();
-    final journalStore = BackupJournalStore(keyRoot: _restoreRoot);
+    final journalStore = _journalStoreOrCreate;
     final stagingKey = _relativeKey(staged.stagingPath);
     final rollbackKey = 'rollback/$operationId';
     final rollbackDbKey = '$rollbackKey/db';
@@ -505,7 +507,7 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
       await _faultInjector.beforeReopenProduction();
       await _database.reopenProduction();
       await _database.validateOpenProduction();
-      await _database.validateOpenProductionScrubInvariants();
+      await _database.validateRestoredData(requirePortableState: true);
       await _verifyLiveLibraryState(staged.manifest);
       await _verifyLiveContentAssets(staged.manifest);
 
@@ -519,7 +521,6 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
       _stagedPackagePath = null;
       await _cleanupBestEffort(
         journalStore,
-        journal,
         stagingPath: staged.stagingPath,
         rollbackDbPath: rollbackDbPath,
         rollbackFilesPath: rollbackFilesPath,
@@ -548,6 +549,9 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
           _staged = null;
           _stagedPackagePath = null;
         case _RestoreCommitPhase.swapping:
+          // This stage is spent. Keep its files under journal ownership.
+          _staged = null;
+          _stagedPackagePath = null;
           await _rollbackFromJournalStore(
             journalStore: journalStore,
             liveDbPath: liveDbPath,
@@ -556,8 +560,6 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
             rollbackFilesPath: rollbackFilesPath,
             stagingPath: staged.stagingPath,
           );
-          _staged = null;
-          _stagedPackagePath = null;
       }
       rethrow;
     }
@@ -583,6 +585,7 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
     await _snapshots.createRawConsistentSnapshot(rollbackDbFile);
     await _database.validateRollbackDatabaseFile(rollbackDbFile);
     await _faultInjector.beforeRollbackManagedFileCopy();
+    await Directory(rollbackFilesPath).create(recursive: true);
     await BackupFilesystem.copyDirectoryContents(
       source: liveManaged,
       target: Directory(rollbackFilesPath),
@@ -591,6 +594,15 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
       source: liveManaged,
       copy: Directory(rollbackFilesPath),
     );
+  }
+
+  Future<void> _ensureNoPendingJournal() async {
+    final journal = await _journalStoreOrCreate.read();
+    if (journal != null) {
+      throw BackupException(journal.state == RestoreJournalState.rollbackFailed
+          ? BackupFailure.rollbackFailed
+          : BackupFailure.restoreBusy);
+    }
   }
 
   Future<RestoreJournal?> _readJournalOrNull(
@@ -762,12 +774,14 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
     required String rollbackFilesPath,
     required String stagingPath,
   }) async {
-    final current = await journalStore.read();
-    final journal = current == null
-        ? throw const BackupException(BackupFailure.rollbackFailed)
-        : current.copyWithState(RestoreJournalState.rollingBack);
-    await journalStore.write(journal);
+    RestoreJournal? current;
     try {
+      current = await journalStore.read();
+      if (current == null) {
+        throw const BackupException(BackupFailure.rollbackFailed);
+      }
+      final journal = current.copyWithState(RestoreJournalState.rollingBack);
+      await journalStore.write(journal);
       await _database.closeProduction();
       await _faultInjector.beforeRollbackDbRestore();
       await BackupFilesystem.copyAndMeasure(
@@ -787,7 +801,6 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
           .write(journal.copyWithState(RestoreJournalState.rolledBack));
       await _cleanupBestEffort(
         journalStore,
-        journal.copyWithState(RestoreJournalState.rolledBack),
         stagingPath: stagingPath,
         rollbackDbPath: rollbackDbPath,
         rollbackFilesPath: rollbackFilesPath,
@@ -795,11 +808,16 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
     } on BackupCrashSimulation {
       rethrow;
     } catch (_) {
-      final failed = current.copyWithState(
-        RestoreJournalState.rollbackFailed,
-      );
-      await journalStore.write(failed);
-      throw const BackupException(BackupFailure.rollbackFailed);
+      try {
+        if (current != null) {
+          await journalStore.write(
+            current.copyWithState(RestoreJournalState.rollbackFailed),
+          );
+        }
+      } catch (_) {
+        // Keep the last durable journal when the terminal write itself fails.
+      }
+      throw BackupException(BackupFailure.rollbackFailed, _diagnosticId());
     }
   }
 
@@ -816,23 +834,25 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
         );
       }
       journal = value;
-    } on BackupException catch (error) {
+    } catch (error) {
       return BackupStartupRecovery(
         blocked: true,
-        diagnosticId: error.diagnosticId ?? _diagnosticId(),
-        failure: error.failure,
+        diagnosticId: error is BackupException
+            ? error.diagnosticId ?? _diagnosticId()
+            : _diagnosticId(),
+        failure: error is BackupException
+            ? error.failure
+            : BackupFailure.journalInvalid,
         recoveredJournalState: RestoreJournalState.rollbackFailed,
       );
     }
-    final liveDbPath = await _database.productionDatabasePath();
-    final liveManaged = _managedFilesRoot;
-    final rollbackDbPath = journalStore.resolveKey(journal.rollbackDbKey);
-    final rollbackFilesPath = journalStore.resolveKey(
-      journal.rollbackFilesKey,
-    );
-    final stagingPath = journalStore.resolveKey(journal.stagingKey);
-
     try {
+      final liveDbPath = await _database.productionDatabasePath();
+      final liveManaged = _managedFilesRoot;
+      final rollbackDbPath = journalStore.resolveKey(journal.rollbackDbKey);
+      final rollbackFilesPath =
+          journalStore.resolveKey(journal.rollbackFilesKey);
+      final stagingPath = journalStore.resolveKey(journal.stagingKey);
       switch (journal.state) {
         case RestoreJournalState.prepared:
           await _deleteIfExists(Directory(stagingPath));
@@ -874,40 +894,41 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
           );
         case RestoreJournalState.committed:
           try {
+            if (!await File(liveDbPath).exists()) {
+              throw const BackupException(BackupFailure.databaseInvalid);
+            }
             await _database.reopenProduction();
             await _database.validateOpenProduction();
-            await _database.validateOpenProductionScrubInvariants();
+            await _database.validateRestoredData(requirePortableState: false);
           } catch (_) {
-            if (Directory(rollbackDbPath).existsSync()) {
-              await _restoreRollbackOnly(
-                journal: journal,
-                journalStore: journalStore,
-                liveDbPath: liveDbPath,
-                liveManaged: liveManaged,
-                rollbackDbPath: rollbackDbPath,
-                rollbackFilesPath: rollbackFilesPath,
-                stagingPath: stagingPath,
-              );
-              return BackupStartupRecovery(
-                blocked: false,
-                diagnosticId: _diagnosticId(),
-                recoveredJournalState: RestoreJournalState.rolledBack,
-              );
+            // Partial cleanup may have removed the verified database copy.
+            final rollbackFile = p.join(rollbackDbPath, 'shiroha_core_v1.db');
+            if (!await Directory(rollbackFilesPath).exists() ||
+                !await File(rollbackFile).exists()) {
+              throw const BackupException(BackupFailure.rollbackFailed);
             }
-            await journalStore.write(
-              journal.copyWithState(RestoreJournalState.rollbackFailed),
+            await _database.validateRollbackDatabaseFile(rollbackFile);
+            await _restoreRollbackOnly(
+              journal: journal,
+              journalStore: journalStore,
+              liveDbPath: liveDbPath,
+              liveManaged: liveManaged,
+              rollbackDbPath: rollbackDbPath,
+              rollbackFilesPath: rollbackFilesPath,
+              stagingPath: stagingPath,
             );
             return BackupStartupRecovery(
-              blocked: true,
+              blocked: false,
               diagnosticId: _diagnosticId(),
-              failure: BackupFailure.rollbackFailed,
-              recoveredJournalState: RestoreJournalState.rollbackFailed,
+              recoveredJournalState: RestoreJournalState.rolledBack,
             );
           }
-          await _deleteIfExists(Directory(stagingPath));
-          await _deleteIfExists(Directory(rollbackDbPath));
-          await _deleteIfExists(Directory(rollbackFilesPath));
-          await journalStore.clear();
+          await _cleanupBestEffort(
+            journalStore,
+            stagingPath: stagingPath,
+            rollbackDbPath: rollbackDbPath,
+            rollbackFilesPath: rollbackFilesPath,
+          );
           return BackupStartupRecovery(
             blocked: false,
             diagnosticId: _diagnosticId(),
@@ -921,7 +942,9 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
             recoveredJournalState: RestoreJournalState.rollbackFailed,
           );
       }
-    } on BackupException catch (error) {
+    } on BackupCrashSimulation {
+      rethrow;
+    } catch (error) {
       if (journal.state != RestoreJournalState.prepared) {
         try {
           await journalStore.write(
@@ -931,8 +954,12 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
       }
       return BackupStartupRecovery(
         blocked: true,
-        diagnosticId: error.diagnosticId ?? _diagnosticId(),
-        failure: error.failure,
+        diagnosticId: error is BackupException
+            ? error.diagnosticId ?? _diagnosticId()
+            : _diagnosticId(),
+        failure: error is BackupException
+            ? error.failure
+            : BackupFailure.rollbackFailed,
         recoveredJournalState: RestoreJournalState.rollbackFailed,
       );
     }
@@ -974,8 +1001,7 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
   }
 
   Future<void> _cleanupBestEffort(
-    BackupJournalStore journalStore,
-    RestoreJournal journal, {
+    BackupJournalStore journalStore, {
     required String stagingPath,
     required String rollbackDbPath,
     required String rollbackFilesPath,

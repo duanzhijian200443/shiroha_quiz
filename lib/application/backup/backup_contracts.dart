@@ -148,7 +148,7 @@ abstract interface class BackupDatabaseAuthority {
   Future<void> validateDatabaseFile(String path);
   Future<void> validateRollbackDatabaseFile(String path);
   Future<void> validateOpenProduction();
-  Future<void> validateOpenProductionScrubInvariants();
+  Future<void> validateRestoredData({required bool requirePortableState});
   Future<List<SnapshotLibraryFile>> readOpenProductionLibraryFiles();
 }
 

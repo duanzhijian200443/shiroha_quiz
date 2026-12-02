@@ -52,9 +52,14 @@ final class SqliteBackupDatabaseAuthority implements BackupDatabaseAuthority {
   }
 
   @override
-  Future<void> validateOpenProductionScrubInvariants() async {
+  Future<void> validateRestoredData(
+      {required bool requirePortableState}) async {
     final db = await _databaseHelper.database;
-    await _snapshots.validateScrubInvariantsOn(db);
+    if (requirePortableState) {
+      await _snapshots.validateScrubInvariantsOn(db);
+    } else {
+      await _snapshots.validateLiveInvariantsOn(db);
+    }
   }
 
   @override

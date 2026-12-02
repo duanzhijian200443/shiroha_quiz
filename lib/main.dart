@@ -290,6 +290,7 @@ void runShirohaQuiz({
       AndroidAccessLifecycle? androidIntegration;
       final backupRestore = BackupRestoreCoordinator(
         compositionReload: () => relaunchApp(),
+        onRollbackFailed: BackupMaintenanceScreen.show,
         operations: BackupRestoreRuntime(
           databaseAuthority: SqliteBackupDatabaseAuthority(
             beforeClose: () async {
@@ -319,9 +320,7 @@ void runShirohaQuiz({
             'failureCode': b0StartupRecovery.failure?.name,
           },
         );
-        runApp(
-          BackupMaintenanceScreen(diagnosticId: b0StartupRecovery.diagnosticId),
-        );
+        BackupMaintenanceScreen.show(b0StartupRecovery.diagnosticId);
         return;
       }
 

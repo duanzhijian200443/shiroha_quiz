@@ -1,0 +1,116 @@
+{
+  "lib/data/repositories/backup_snapshot_repository.dart": [
+    {
+      "before": "      await _scrub(candidate);\n      await _validateInvariants(candidate);\n\n",
+      "after": "      await _scrub(candidate);\n      await validateScrubInvariantsOn(candidate);\n\n",
+      "count": 1
+    },
+    {
+      "before": "\n  Future<void> _validateInvariants(Database db) async {\n    final quick = await db.rawQuery('PRAGMA quick_check');\n",
+      "after": "\n  /// Integrity and durable relationships that must also hold after normal use.\n  Future<void> validateLiveInvariantsOn(Database db) async {\n    final quick = await db.rawQuery('PRAGMA quick_check');\n",
+      "count": 1
+    },
+    {
+      "before": "      await validateStudyActivityV30Data(db);\n      if ((await db.query(studyActivitySessionsTable,\n              where: \"lifecycle_status IN ('active','paused')\", limit: 1))\n          .isNotEmpty) {\n        throw const BackupException(BackupFailure.databaseInvalid);\n      }\n    } catch (_) {\n",
+      "after": "      await validateStudyActivityV30Data(db);\n    } catch (_) {\n",
+      "count": 1
+    },
+    {
+      "before": "    }\n\n    final excludedTables = <String>[\n",
+      "after": "    }\n  }\n\n  /// A portable snapshot or a freshly installed copy has additional exclusions.\n  Future<void> validateScrubInvariantsOn(Database db) async {\n    await validateLiveInvariantsOn(db);\n    if ((await db.query(studyActivitySessionsTable,\n            where: \"lifecycle_status IN ('active','paused')\", limit: 1))\n        .isNotEmpty) {\n      throw const BackupException(BackupFailure.databaseInvalid);\n    }\n    final excludedTables = <String>[\n",
+      "count": 1
+    },
+    {
+      "before": "\n  /// Public scrub-invariant validator. Restore must prove a candidate or\n  /// newly installed DB is credential-scrubbed and derived/transient-free;\n  /// schema validation alone is not sufficient.\n  Future<void> validateScrubInvariantsOn(Database db) {\n    return _validateInvariants(db);\n  }\n\n  Future<void> openRollbackAndValidateSchema(String rollbackDatabasePath) {\n",
+      "after": "\n  Future<void> openRollbackAndValidateSchema(String rollbackDatabasePath) {\n",
+      "count": 1
+    },
+    {
+      "before": "      if (includeScrubInvariants) {\n        await _validateInvariants(migrated);\n      }\n",
+      "after": "      if (includeScrubInvariants) {\n        await validateScrubInvariantsOn(migrated);\n      }\n",
+      "count": 1
+    }
+  ],
+  "lib/services/backup/backup_restore_runtime.dart": [
+    {
+      "before": "      throw const BackupException(BackupFailure.restoreBusy);\n    }\n    final manifest = await BackupArchiveIo.readManifestOnly(packagePath);\n    if (manifest.packageVersion > BackupValues.currentPackageVersion) {\n",
+      "after": "      throw const BackupException(BackupFailure.restoreBusy);\n    }\n    await _ensureNoPendingJournal();\n    final manifest = await BackupArchiveIo.readManifestOnly(packagePath);\n    if (manifest.packageVersion > BackupValues.currentPackageVersion) {\n",
+      "count": 1
+    },
+    {
+      "before": "    }\n\n    final operationId = _operationIdFactory();\n    final journalStore = BackupJournalStore(keyRoot: _restoreRoot);\n    final stagingKey = _relativeKey(staged.stagingPath);\n    final rollbackKey = 'rollback/$operationId';\n",
+      "after": "    }\n\n    await _ensureNoPendingJournal();\n    final operationId = _operationIdFactory();\n    final journalStore = _journalStoreOrCreate;\n    final stagingKey = _relativeKey(staged.stagingPath);\n    final rollbackKey = 'rollback/$operationId';\n",
+      "count": 1
+    },
+    {
+      "before": "      await _database.reopenProduction();\n      await _database.validateOpenProduction();\n      await _database.validateOpenProductionScrubInvariants();\n      await _verifyLiveLibraryState(staged.manifest);\n      await _verifyLiveContentAssets(staged.manifest);\n",
+      "after": "      await _database.reopenProduction();\n      await _database.validateOpenProduction();\n      await _database.validateRestoredData(requirePortableState: true);\n      await _verifyLiveLibraryState(staged.manifest);\n      await _verifyLiveContentAssets(staged.manifest);\n",
+      "count": 1
+    },
+    {
+      "before": "      await _cleanupBestEffort(\n        journalStore,\n        journal,\n        stagingPath: staged.stagingPath,\n        rollbackDbPath: rollbackDbPath,\n",
+      "after": "      await _cleanupBestEffort(\n        journalStore,\n        stagingPath: staged.stagingPath,\n        rollbackDbPath: rollbackDbPath,\n",
+      "count": 1
+    },
+    {
+      "before": "          _stagedPackagePath = null;\n        case _RestoreCommitPhase.swapping:\n          await _rollbackFromJournalStore(\n            journalStore: journalStore,\n",
+      "after": "          _stagedPackagePath = null;\n        case _RestoreCommitPhase.swapping:\n          // This stage is spent. Keep its files under journal ownership.\n          _staged = null;\n          _stagedPackagePath = null;\n          await _rollbackFromJournalStore(\n            journalStore: journalStore,\n",
+      "count": 1
+    },
+    {
+      "before": "            stagingPath: staged.stagingPath,\n          );\n          _staged = null;\n          _stagedPackagePath = null;\n      }\n      rethrow;\n",
+      "after": "            stagingPath: staged.stagingPath,\n          );\n      }\n      rethrow;\n",
+      "count": 1
+    },
+    {
+      "before": "    await _database.validateRollbackDatabaseFile(rollbackDbFile);\n    await _faultInjector.beforeRollbackManagedFileCopy();\n    await BackupFilesystem.copyDirectoryContents(\n      source: liveManaged,\n",
+      "after": "    await _database.validateRollbackDatabaseFile(rollbackDbFile);\n    await _faultInjector.beforeRollbackManagedFileCopy();\n    await Directory(rollbackFilesPath).create(recursive: true);\n    await BackupFilesystem.copyDirectoryContents(\n      source: liveManaged,\n",
+      "count": 1
+    },
+    {
+      "before": "      copy: Directory(rollbackFilesPath),\n    );\n  }\n\n",
+      "after": "      copy: Directory(rollbackFilesPath),\n    );\n  }\n\n  Future<void> _ensureNoPendingJournal() async {\n    final journal = await _journalStoreOrCreate.read();\n    if (journal != null) {\n      throw BackupException(journal.state == RestoreJournalState.rollbackFailed\n          ? BackupFailure.rollbackFailed\n          : BackupFailure.restoreBusy);\n    }\n  }\n\n",
+      "count": 1
+    },
+    {
+      "before": "    required String stagingPath,\n  }) async {\n    final current = await journalStore.read();\n    final journal = current == null\n        ? throw const BackupException(BackupFailure.rollbackFailed)\n        : current.copyWithState(RestoreJournalState.rollingBack);\n    await journalStore.write(journal);\n    try {\n      await _database.closeProduction();\n      await _faultInjector.beforeRollbackDbRestore();\n",
+      "after": "    required String stagingPath,\n  }) async {\n    RestoreJournal? current;\n    try {\n      current = await journalStore.read();\n      if (current == null) {\n        throw const BackupException(BackupFailure.rollbackFailed);\n      }\n      final journal = current.copyWithState(RestoreJournalState.rollingBack);\n      await journalStore.write(journal);\n      await _database.closeProduction();\n      await _faultInjector.beforeRollbackDbRestore();\n",
+      "count": 1
+    },
+    {
+      "before": "      await _cleanupBestEffort(\n        journalStore,\n        journal.copyWithState(RestoreJournalState.rolledBack),\n        stagingPath: stagingPath,\n        rollbackDbPath: rollbackDbPath,\n",
+      "after": "      await _cleanupBestEffort(\n        journalStore,\n        stagingPath: stagingPath,\n        rollbackDbPath: rollbackDbPath,\n",
+      "count": 1
+    },
+    {
+      "before": "      rethrow;\n    } catch (_) {\n      final failed = current.copyWithState(\n        RestoreJournalState.rollbackFailed,\n      );\n      await journalStore.write(failed);\n      throw const BackupException(BackupFailure.rollbackFailed);\n    }\n  }\n",
+      "after": "      rethrow;\n    } catch (_) {\n      try {\n        if (current != null) {\n          await journalStore.write(\n            current.copyWithState(RestoreJournalState.rollbackFailed),\n          );\n        }\n      } catch (_) {\n        // Keep the last durable journal when the terminal write itself fails.\n      }\n      throw BackupException(BackupFailure.rollbackFailed, _diagnosticId());\n    }\n  }\n",
+      "count": 1
+    },
+    {
+      "before": "      }\n      journal = value;\n    } on BackupException catch (error) {\n      return BackupStartupRecovery(\n        blocked: true,\n        diagnosticId: error.diagnosticId ?? _diagnosticId(),\n        failure: error.failure,\n        recoveredJournalState: RestoreJournalState.rollbackFailed,\n      );\n    }\n    final liveDbPath = await _database.productionDatabasePath();\n    final liveManaged = _managedFilesRoot;\n    final rollbackDbPath = journalStore.resolveKey(journal.rollbackDbKey);\n    final rollbackFilesPath = journalStore.resolveKey(\n      journal.rollbackFilesKey,\n    );\n    final stagingPath = journalStore.resolveKey(journal.stagingKey);\n\n    try {\n      switch (journal.state) {\n        case RestoreJournalState.prepared:\n",
+      "after": "      }\n      journal = value;\n    } catch (error) {\n      return BackupStartupRecovery(\n        blocked: true,\n        diagnosticId: error is BackupException\n            ? error.diagnosticId ?? _diagnosticId()\n            : _diagnosticId(),\n        failure: error is BackupException\n            ? error.failure\n            : BackupFailure.journalInvalid,\n        recoveredJournalState: RestoreJournalState.rollbackFailed,\n      );\n    }\n    try {\n      final liveDbPath = await _database.productionDatabasePath();\n      final liveManaged = _managedFilesRoot;\n      final rollbackDbPath = journalStore.resolveKey(journal.rollbackDbKey);\n      final rollbackFilesPath =\n          journalStore.resolveKey(journal.rollbackFilesKey);\n      final stagingPath = journalStore.resolveKey(journal.stagingKey);\n      switch (journal.state) {\n        case RestoreJournalState.prepared:\n",
+      "count": 1
+    },
+    {
+      "before": "        case RestoreJournalState.committed:\n          try {\n            await _database.reopenProduction();\n            await _database.validateOpenProduction();\n            await _database.validateOpenProductionScrubInvariants();\n          } catch (_) {\n            if (Directory(rollbackDbPath).existsSync()) {\n              await _restoreRollbackOnly(\n                journal: journal,\n                journalStore: journalStore,\n                liveDbPath: liveDbPath,\n                liveManaged: liveManaged,\n                rollbackDbPath: rollbackDbPath,\n                rollbackFilesPath: rollbackFilesPath,\n                stagingPath: stagingPath,\n              );\n              return BackupStartupRecovery(\n                blocked: false,\n                diagnosticId: _diagnosticId(),\n                recoveredJournalState: RestoreJournalState.rolledBack,\n              );\n            }\n            await journalStore.write(\n              journal.copyWithState(RestoreJournalState.rollbackFailed),\n            );\n            return BackupStartupRecovery(\n              blocked: true,\n              diagnosticId: _diagnosticId(),\n              failure: BackupFailure.rollbackFailed,\n              recoveredJournalState: RestoreJournalState.rollbackFailed,\n            );\n          }\n          await _deleteIfExists(Directory(stagingPath));\n          await _deleteIfExists(Directory(rollbackDbPath));\n          await _deleteIfExists(Directory(rollbackFilesPath));\n          await journalStore.clear();\n          return BackupStartupRecovery(\n            blocked: false,\n",
+      "after": "        case RestoreJournalState.committed:\n          try {\n            if (!await File(liveDbPath).exists()) {\n              throw const BackupException(BackupFailure.databaseInvalid);\n            }\n            await _database.reopenProduction();\n            await _database.validateOpenProduction();\n            await _database.validateRestoredData(requirePortableState: false);\n          } catch (_) {\n            // Partial cleanup may have removed the verified database copy.\n            final rollbackFile = p.join(rollbackDbPath, 'shiroha_core_v1.db');\n            if (!await Directory(rollbackFilesPath).exists() ||\n                !await File(rollbackFile).exists()) {\n              throw const BackupException(BackupFailure.rollbackFailed);\n            }\n            await _database.validateRollbackDatabaseFile(rollbackFile);\n            await _restoreRollbackOnly(\n              journal: journal,\n              journalStore: journalStore,\n              liveDbPath: liveDbPath,\n              liveManaged: liveManaged,\n              rollbackDbPath: rollbackDbPath,\n              rollbackFilesPath: rollbackFilesPath,\n              stagingPath: stagingPath,\n            );\n            return BackupStartupRecovery(\n              blocked: false,\n              diagnosticId: _diagnosticId(),\n              recoveredJournalState: RestoreJournalState.rolledBack,\n            );\n          }\n          await _cleanupBestEffort(\n            journalStore,\n            stagingPath: stagingPath,\n            rollbackDbPath: rollbackDbPath,\n            rollbackFilesPath: rollbackFilesPath,\n          );\n          return BackupStartupRecovery(\n            blocked: false,\n",
+      "count": 1
+    },
+    {
+      "before": "          );\n      }\n    } on BackupException catch (error) {\n      if (journal.state != RestoreJournalState.prepared) {\n        try {\n",
+      "after": "          );\n      }\n    } on BackupCrashSimulation {\n      rethrow;\n    } catch (error) {\n      if (journal.state != RestoreJournalState.prepared) {\n        try {\n",
+      "count": 1
+    },
+    {
+      "before": "      return BackupStartupRecovery(\n        blocked: true,\n        diagnosticId: error.diagnosticId ?? _diagnosticId(),\n        failure: error.failure,\n        recoveredJournalState: RestoreJournalState.rollbackFailed,\n      );\n",
+      "after": "      return BackupStartupRecovery(\n        blocked: true,\n        diagnosticId: error is BackupException\n            ? error.diagnosticId ?? _diagnosticId()\n            : _diagnosticId(),\n        failure: error is BackupException\n            ? error.failure\n            : BackupFailure.rollbackFailed,\n        recoveredJournalState: RestoreJournalState.rollbackFailed,\n      );\n",
+      "count": 1
+    },
+    {
+      "before": "\n  Future<void> _cleanupBestEffort(\n    BackupJournalStore journalStore,\n    RestoreJournal journal, {\n    required String stagingPath,\n    required String rollbackDbPath,\n",
+      "after": "\n  Future<void> _cleanupBestEffort(\n    BackupJournalStore journalStore, {\n    required String stagingPath,\n    required String rollbackDbPath,\n",
+      "count": 1
+    }
+  ]
+}

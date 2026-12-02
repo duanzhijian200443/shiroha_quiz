@@ -80,11 +80,23 @@ final class BackupJournalStore {
       }
       await _deleteIfPresent(_journalPath);
       await _deleteIfPresent('$_journalPath.bak');
-    } else {
+      await _removeClearMarker();
+      return;
+    }
+    try {
       await _deleteIfMatches(_journalPath, marker.journalSha256);
       await _deleteIfMatches('$_journalPath.bak', marker.backupSha256);
+      await _removeClearMarker();
+    } on FileSystemException {
+      // A generation-bound clear marker can safely outlive its cleanup.
+      // Only continue when there is no work left or a readable committed
+      // owner whose validation and cleanup will run again at startup.
+      final remaining = await _readJournal();
+      if (remaining != null &&
+          remaining.state != RestoreJournalState.committed) {
+        rethrow;
+      }
     }
-    await _removeClearMarker();
   }
 
   String? _digestIfPresent(String path) {

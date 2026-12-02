@@ -88,7 +88,7 @@ final class BackupSnapshotRepository {
         throw const BackupException(BackupFailure.databaseInvalid);
       }
       await _scrub(candidate);
-      await _validateInvariants(candidate);
+      await validateScrubInvariantsOn(candidate);
 
       final versionRows = await candidate.rawQuery('PRAGMA user_version');
       final schemaVersion = versionRows.single['user_version'] as int;
@@ -231,7 +231,8 @@ final class BackupSnapshotRepository {
     }
   }
 
-  Future<void> _validateInvariants(Database db) async {
+  /// Integrity and durable relationships that must also hold after normal use.
+  Future<void> validateLiveInvariantsOn(Database db) async {
     final quick = await db.rawQuery('PRAGMA quick_check');
     if (quick.isEmpty || quick.single.values.single != 'ok') {
       throw const BackupException(BackupFailure.databaseInvalid);
@@ -257,15 +258,19 @@ final class BackupSnapshotRepository {
       await validateImportTaskV31Schema(db);
       await validateStudyActivityV30Schema(db);
       await validateStudyActivityV30Data(db);
-      if ((await db.query(studyActivitySessionsTable,
-              where: "lifecycle_status IN ('active','paused')", limit: 1))
-          .isNotEmpty) {
-        throw const BackupException(BackupFailure.databaseInvalid);
-      }
     } catch (_) {
       throw const BackupException(BackupFailure.databaseInvalid);
     }
+  }
 
+  /// A portable snapshot or a freshly installed copy has additional exclusions.
+  Future<void> validateScrubInvariantsOn(Database db) async {
+    await validateLiveInvariantsOn(db);
+    if ((await db.query(studyActivitySessionsTable,
+            where: "lifecycle_status IN ('active','paused')", limit: 1))
+        .isNotEmpty) {
+      throw const BackupException(BackupFailure.databaseInvalid);
+    }
     final excludedTables = <String>[
       ...externalAuthorizationTables,
       externalAccessPreferencesTable,
@@ -359,13 +364,6 @@ final class BackupSnapshotRepository {
     return (rows.single['count'] as int) > 0;
   }
 
-  /// Public scrub-invariant validator. Restore must prove a candidate or
-  /// newly installed DB is credential-scrubbed and derived/transient-free;
-  /// schema validation alone is not sufficient.
-  Future<void> validateScrubInvariantsOn(Database db) {
-    return _validateInvariants(db);
-  }
-
   Future<void> openRollbackAndValidateSchema(String rollbackDatabasePath) {
     return _openAndValidate(rollbackDatabasePath,
         includeScrubInvariants: false);
@@ -400,7 +398,7 @@ final class BackupSnapshotRepository {
       }
       await DatabaseHelper.validateStagedBackupSchema(migrated);
       if (includeScrubInvariants) {
-        await _validateInvariants(migrated);
+        await validateScrubInvariantsOn(migrated);
       }
     } on BackupException {
       rethrow;

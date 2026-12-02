@@ -7,9 +7,9 @@ const r5aStorageHashExceptions = {
   'lib/data/repositories/backup_snapshot_repository.dart',
 };
 
-/// Exact additive-source projection, not a new hash or an ignored region.
-/// Called only for the two explicitly user-authorized storage owners.
+/// Undo subsequent B0 amendments before checking the historical storage owners.
 String retainedR4StorageSource(String path, String source) {
+  source = retainedPreB0RecoverySource(path, source);
   if (!r5aStorageHashExceptions.contains(path)) return source;
   source = _retainedV39Source(path, source);
   final fixtures = jsonDecode(
@@ -69,6 +69,30 @@ String retainedR4StorageSource(String path, String source) {
     expect(source.split(after).length - 1, count,
         reason: 'Missing/duplicated R5A storage addition: $path');
     source = source.replaceAll(after, before);
+  }
+  return source;
+}
+
+/// Reverse only the reviewed B0 repair before checking the historical hashes.
+String retainedPreB0RecoverySource(String path, String source) {
+  const owners = {
+    'lib/data/repositories/backup_snapshot_repository.dart',
+    'lib/services/backup/backup_restore_runtime.dart',
+  };
+  if (!owners.contains(path)) return source;
+  final amendments = jsonDecode(
+      File('test/application/modules/fixtures/b0_recovery_amendments.json')
+          .readAsStringSync()) as Map;
+  expect(amendments.keys.toSet(), owners);
+  for (final op in (amendments[path] as List).reversed.cast<Map>()) {
+    final after = op['after'] as String;
+    final before = op['before'] as String;
+    expect(after, isNotEmpty);
+    expect(before, isNotEmpty);
+    expect(op['count'], 1);
+    expect(source.split(after).length - 1, 1,
+        reason: 'Missing, changed or duplicated B0 recovery amendment: $path');
+    source = source.replaceFirst(after, before);
   }
   return source;
 }

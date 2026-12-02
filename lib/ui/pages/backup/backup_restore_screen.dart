@@ -569,6 +569,10 @@ class BackupMaintenanceScreen extends StatelessWidget {
 
   final String? diagnosticId;
 
+  static void show(String diagnosticId) {
+    runApp(BackupMaintenanceScreen(diagnosticId: diagnosticId));
+  }
+
   @override
   Widget build(BuildContext context) {
     return MaterialApp(

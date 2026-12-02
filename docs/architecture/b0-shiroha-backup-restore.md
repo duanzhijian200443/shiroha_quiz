@@ -909,7 +909,9 @@ journal durably COMMITTED
 
 After `COMMITTED`, old rollback state cleanup is best-effort. A cleanup
 failure leaves the journal in `COMMITTED` for startup retry and does not
-invalidate the already-committed durable state.
+invalidate the already-committed durable state. Normal use can create new
+questions, import tasks and receipts, Activity sessions and derived data.
+A later whole restore must wait for the outstanding journal to clear.
 
 ## 11. Durable restore journal and startup recovery
 
@@ -1019,18 +1021,24 @@ PREPARED
   rollback temporary state, clears the journal, and enters normal startup with
   the old state.
 
-- `COMMITTED`: startup verifies the new state can be reopened/validated,
-  completes best-effort cleanup, clears the journal, and enters normal
-  operation. If new-state verification fails while complete rollback state
+- `COMMITTED`: startup reopens the current live database and checks its
+  schema, integrity and durable relationships. Portable scrub requirements
+  apply to the staged database and its first installation. Startup preserves
+  valid data created since the commit, including active or paused Activity.
+  It retries cleanup, clears the journal when cleanup succeeds, and enters
+  normal operation. If new-state verification fails while complete rollback state
   still exists, startup transitions to `ROLLING_BACK`; if complete rollback
   state no longer exists, startup transitions to `ROLLBACK_FAILED`. Cleanup
   failure does not change the already-committed success state; a retained
   `COMMITTED` journal is retried at next startup.
 
-- `ROLLBACK_FAILED`: startup must not enter normal operation. The app enters a
-  maintenance/blocked state, exposes the OBS `diagnosticId` / safe diagnostic
-  summary, and retains the journal. No automatic destructive recovery is
-  attempted.
+- `ROLLBACK_FAILED`: the running process immediately blocks business writes
+  and further restore operations, including a second commit of the original
+  stage. The root UI enters maintenance and exposes the OBS `diagnosticId`.
+  The journal, staged files and rollback copies remain available for
+  maintenance. If the terminal journal update itself fails, the process
+  stays blocked and retains the last durable journal. Startup with a
+  `ROLLBACK_FAILED` journal remains blocked pending maintenance intervention.
 
 A malformed or unknown-version journal is fail-closed: normal startup is
 blocked, the journal evidence is retained, and only a safe diagnostic summary

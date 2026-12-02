@@ -23,14 +23,18 @@ final class BackupRestoreMutationGateState {
   final Object _mutationContextKey = Object();
   bool _exclusive = false;
   bool _maintenanceRequested = false;
+  bool _blockedUntilRestart = false;
   int _activeMutations = 0;
   Completer<void>? _drainWaiter;
 
   bool get isExclusive => _exclusive;
-  bool get isMaintenance => _maintenanceRequested;
+  bool get isMaintenance => _maintenanceRequested || _blockedUntilRestart;
   int get activeMutationCount => _activeMutations;
 
   void acquireExclusive() {
+    if (_blockedUntilRestart) {
+      throw const BackupException(BackupFailure.restoreBlocked);
+    }
     if (_exclusive) {
       throw const BackupException(BackupFailure.restoreBusy);
     }
@@ -45,7 +49,7 @@ final class BackupRestoreMutationGateState {
   /// are rejected immediately; already-running lease holders finish (or are
   /// cancelled by their owner), and only then does this future complete.
   Future<void> enterQuiescence() async {
-    if (_maintenanceRequested) {
+    if (isMaintenance) {
       throw const BackupException(BackupFailure.restoreBusy);
     }
     _maintenanceRequested = true;
@@ -60,7 +64,7 @@ final class BackupRestoreMutationGateState {
   /// Admits maintenance only when no mutation is active. The check and state
   /// change are synchronous so no new mutation can enter between them.
   void tryEnterQuiescence() {
-    if (_maintenanceRequested || _activeMutations > 0) {
+    if (isMaintenance || _activeMutations > 0) {
       throw const BackupException(BackupFailure.restoreBusy);
     }
     _maintenanceRequested = true;
@@ -70,8 +74,13 @@ final class BackupRestoreMutationGateState {
     _maintenanceRequested = false;
   }
 
+  /// Keep terminal recovery failures isolated for the rest of this process.
+  void blockUntilRestart() {
+    _blockedUntilRestart = true;
+  }
+
   void ensureMutationAllowed() {
-    if (_maintenanceRequested) {
+    if (isMaintenance) {
       throw const BackupException(BackupFailure.restoreBlocked);
     }
   }
@@ -112,6 +121,7 @@ final class BackupRestoreMutationGateState {
   void resetForTesting() {
     _exclusive = false;
     _maintenanceRequested = false;
+    _blockedUntilRestart = false;
     _activeMutations = 0;
     _drainWaiter = null;
   }
