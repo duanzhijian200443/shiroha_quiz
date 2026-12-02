@@ -730,12 +730,14 @@ class LearningSpaceHomeWorkspace extends StatefulWidget {
     required this.fileController,
     required this.projectId,
     required this.onDeleted,
+    this.onProjectDeleted,
   });
 
   final LearningSpacesController controller;
   final FileLibraryController fileController;
   final String projectId;
   final VoidCallback onDeleted;
+  final Future<void> Function(String)? onProjectDeleted;
 
   @override
   State<LearningSpaceHomeWorkspace> createState() =>
@@ -802,11 +804,13 @@ class _LearningSpaceHomeWorkspaceState
         ],
       ),
     );
-    if (confirmed == true &&
-        await widget.controller.delete(widget.projectId) &&
-        mounted) {
-      widget.onDeleted();
-    }
+    if (confirmed != true || !mounted) return;
+    final projectId = widget.projectId;
+    final notifyDeletion = widget.onProjectDeleted;
+    if (!await widget.controller.delete(projectId)) return;
+    // The shell may already have navigated away when the project list refreshed.
+    await notifyDeletion?.call(projectId);
+    if (mounted && widget.projectId == projectId) widget.onDeleted();
   }
 
   Future<void> _addFile(LearningSpaceDetail detail) async {

@@ -143,6 +143,7 @@ final class ConversationController extends ChangeNotifier {
   String? _activeDiagnosticId;
   int _turnEpoch = 0;
   int _threadRevision = 0;
+  int _listRevision = 0;
   bool _disposed = false;
 
   /// OBS-1 safe diagnostic snapshot of the last failed turn; null otherwise.
@@ -169,6 +170,7 @@ final class ConversationController extends ChangeNotifier {
       !isSending &&
       !hasActiveTurn &&
       !isUpdatingAttachments &&
+      !currentScope.isUnavailableLearningSpace &&
       _retryConversationId != null &&
       _retryUserMessageId != null &&
       activeThread?.conversation.conversationId == _retryConversationId;
@@ -279,6 +281,11 @@ final class ConversationController extends ChangeNotifier {
     }
     if (hasActiveTurn || isSending) {
       errorMessage = '请先停止当前生成';
+      notifyListeners();
+      return false;
+    }
+    if (isUpdatingAttachments) {
+      errorMessage = '请等待当前对话的附件更新完成';
       notifyListeners();
       return false;
     }
@@ -441,6 +448,11 @@ final class ConversationController extends ChangeNotifier {
     }
     final selectedId = activeThread?.conversation.conversationId;
     final scope = currentScope;
+    if (scope.isUnavailableLearningSpace) {
+      errorMessage = _safeWriteError(ConversationFailure.scopeUnavailable);
+      notifyListeners();
+      return false;
+    }
     final draftAttachments = List<String>.of(draftFileIds);
     final approvedFileIds = retrievalApprovedForNextTurn
         ? selectedFiles.map((file) => file.fileId).toList(growable: false)
@@ -832,10 +844,22 @@ final class ConversationController extends ChangeNotifier {
         conversation = result.conversation;
         attachedFile = result.file;
       }
-      if (!_isCurrentTarget(conversationId, scope)) return true;
-      final active = activeThread!;
+      final active = activeThread;
+      if (_disposed ||
+          active == null ||
+          active.conversation.conversationId != conversationId) {
+        return true;
+      }
+      if (active.conversation.scope == scope && conversation.scope != scope) {
+        _retryConversationId = null;
+        _retryUserMessageId = null;
+        retrievalApprovedForNextTurn = false;
+      }
       activeThread = ConversationThreadSlice(
-        conversation: conversation,
+        // Project deletion can orphan the thread while this file write settles.
+        conversation: active.conversation.scope == scope
+            ? conversation
+            : active.conversation,
         messages: active.messages,
         files: <ConversationFileRef>[
           ...active.files.where((file) => file.fileId != fileId),
@@ -945,20 +969,66 @@ final class ConversationController extends ChangeNotifier {
   }
 
   Future<void> refreshAfterProjectDeleted(String projectId) async {
+    if (_disposed) return;
     projectConversations.remove(projectId);
     final active = activeThread;
-    await _refreshLists();
-    if (active?.conversation.scope.projectId == projectId) {
-      await openConversation(active!.conversation.conversationId);
+    try {
+      await Future.wait([
+        if (active != null && active.conversation.scope.projectId == projectId)
+          _refreshOrphanedThread(active),
+        _refreshLists(),
+      ]);
+    } catch (_) {
+      errorMessage = conversationReadSafeError;
     }
     notifyListeners();
   }
 
+  Future<void> _refreshOrphanedThread(ConversationThreadSlice active) async {
+    final conversation = active.conversation;
+    final conversationId = conversation.conversationId;
+    final orphan = ConversationScope.unavailableLearningSpace();
+    if (_pendingOpen?.conversationId == conversationId) _pendingOpen = null;
+    _retryConversationId = null;
+    _retryUserMessageId = null;
+    retrievalApprovedForNextTurn = false;
+    activeThread = ConversationThreadSlice(
+      conversation: conversation.withScope(
+          scope: orphan, updatedAt: conversation.updatedAt),
+      messages: active.messages,
+      files: active.files,
+      hasMoreBefore: active.hasMoreBefore,
+      nextBeforeSequence: active.nextBeforeSequence,
+    );
+    final revision = ++_threadRevision;
+    notifyListeners();
+    // A confirmed deletion invalidates the old scope even if this read fails.
+    try {
+      final stored =
+          await service.loadConversation(conversationId: conversationId);
+      if (_threadRevision == revision &&
+          _isCurrentTarget(conversationId, orphan)) {
+        activeThread = stored;
+        _threadRevision++;
+      }
+    } catch (_) {
+      if (_threadRevision == revision &&
+          _isCurrentTarget(conversationId, orphan)) {
+        errorMessage = conversationReadSafeError;
+      }
+    }
+  }
+
   Future<void> _refreshLists() async {
-    recent = await service.listRecentConversations();
+    final revision = ++_listRevision;
+    final updated = await service.listRecentConversations();
+    if (_listRevision != revision) return;
+    recent = updated;
     for (final projectId in projectConversations.keys.toList()) {
-      projectConversations[projectId] =
+      final conversations =
           await service.listConversationsForProject(projectId: projectId);
+      if (_listRevision != revision) return;
+      projectConversations[projectId] = conversations;
     }
   }
 

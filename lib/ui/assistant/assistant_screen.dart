@@ -298,6 +298,10 @@ class _AssistantScreenState extends State<AssistantScreen> {
       _feedback('请先停止当前生成');
       return;
     }
+    if (controller.isUpdatingAttachments) {
+      _feedback('请等待当前对话的附件更新完成');
+      return;
+    }
     if (controller.proposalActionPending ||
         controller.studyPlanActionPending ||
         controller.isMovingConversation) {
@@ -394,6 +398,8 @@ class _AssistantScreenState extends State<AssistantScreen> {
         builder: (_) => LearningSpacesScreen(
           controller: widget.spacesController,
           fileController: widget.fileController,
+          onProjectDeleted:
+              widget.conversationController.refreshAfterProjectDeleted,
           practiceCommands: widget.practiceCommands,
           questionListQuery: widget.questionListQuery,
         ),
@@ -446,10 +452,9 @@ class _AssistantScreenState extends State<AssistantScreen> {
         controller: widget.spacesController,
         fileController: widget.fileController,
         projectId: projectId,
-        onDeleted: () {
-          widget.conversationController.refreshAfterProjectDeleted(projectId);
-          Navigator.maybePop(context);
-        },
+        onDeleted: () => Navigator.maybePop(context),
+        onProjectDeleted:
+            widget.conversationController.refreshAfterProjectDeleted,
       ),
     );
   }
@@ -485,6 +490,8 @@ class _AssistantScreenState extends State<AssistantScreen> {
           LearningSpacesScreen(
             controller: widget.spacesController,
             fileController: widget.fileController,
+            onProjectDeleted:
+                widget.conversationController.refreshAfterProjectDeleted,
             practiceCommands: widget.practiceCommands,
             questionListQuery: widget.questionListQuery,
           ),

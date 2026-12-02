@@ -299,6 +299,10 @@ void main() {
     expect(tester.widget<IconButton>(send).onPressed, isNull);
     final composer = find.byKey(const ValueKey('u1-ux0-composer'));
     await tester.enterText(composer, 'wait for notes');
+    await tester.tap(find.byKey(const ValueKey('u1-ux0-space-selector')));
+    await tester.pump();
+    expect(find.text('移动对话'), findsNothing);
+    expect(find.text('请等待当前对话的附件更新完成'), findsOneWidget);
     convRepo.attachGate!.complete();
     await tester.pumpAndSettle();
     expect(tester.widget<IconButton>(send).onPressed, isNotNull);

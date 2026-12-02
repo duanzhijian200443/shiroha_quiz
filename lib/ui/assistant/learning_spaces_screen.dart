@@ -13,6 +13,7 @@ class LearningSpacesScreen extends StatelessWidget {
     this.fileController,
     this.onOpenProject,
     this.onCreateProject,
+    this.onProjectDeleted,
     this.practiceCommands,
     this.questionListQuery,
   });
@@ -21,6 +22,7 @@ class LearningSpacesScreen extends StatelessWidget {
   final FileLibraryController? fileController;
   final ValueChanged<String>? onOpenProject;
   final VoidCallback? onCreateProject;
+  final Future<void> Function(String)? onProjectDeleted;
 
   /// Forwarded to the data center so its bank-detail practice entry stays
   /// wired; assembled at the composition root.
@@ -77,6 +79,7 @@ class LearningSpacesScreen extends StatelessWidget {
           fileController: files,
           projectId: projectId,
           onDeleted: () => Navigator.maybePop(context),
+          onProjectDeleted: onProjectDeleted,
         ),
       ),
     );

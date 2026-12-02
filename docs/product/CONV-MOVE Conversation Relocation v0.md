@@ -69,6 +69,9 @@ CONV-MOVE is NOT:
 3. **Retrieval Transient Approval Invalidation**: Successful move MUST clear transient UI retrieval authorization (`retrievalApprovedForNextTurn = false`). Attached files remain attached.
 4. **W0 / StudyPlan Invariants**: Move does not modify existing `AgentWriteProposal` or `StudyPlanDraft`. While a proposal or study plan action is pending, move is blocked.
 5. **Agent New Turn Scope**: Future turns re-load the conversation scope from persistence, seamlessly adopting the relocated scope.
+6. **Attachment edits**: Moving a Conversation waits for its pending attachment
+   edit to finish. While a move is underway, its attachments stay fixed. The
+   next send uses the settled files under the new scope.
 
 ---
 

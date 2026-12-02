@@ -179,6 +179,9 @@ void main() {
         repository.attachGate = Completer<void>();
         final write = controller.toggleFile('notes');
         expect(controller.isUpdatingAttachments, isTrue);
+        final movedScope = ConversationScope.learningSpace('new-space');
+        expect(await controller.moveActiveConversation(movedScope), isFalse);
+        expect(repository.moveCalls, 0);
         controller.composer.text = 'question';
         expect(await controller.send(controller.composer.text), isFalse);
         expect(repository.messages, hasLength(1));
@@ -190,12 +193,19 @@ void main() {
         repository.attachGate!.complete();
         expect(await write, isTrue);
         expect(controller.isUpdatingAttachments, isFalse);
+        repository.moveCompleter = Completer<void>();
+        final moving = controller.moveActiveConversation(movedScope);
+        expect(await controller.toggleFile('notes'), isFalse);
+        repository.moveCompleter!.complete();
+        expect(await moving, isTrue);
+        expect(controller.currentScope, movedScope);
         final ids =
             controller.selectedFiles.map((file) => file.fileId).toList();
         expect(ids, removing ? isEmpty : ['notes']);
         expect(await controller.send(controller.composer.text), isTrue);
         final stored = await controller.service
             .loadConversation(conversationId: 'history');
+        expect(stored.conversation.scope, movedScope);
         expect(stored.files.map((file) => file.fileId), ids);
         expect(stored.messages.last.content, 'question');
         expect(ordinaryTurns, 1);
@@ -1450,6 +1460,78 @@ void main() {
   });
 
   group('U1-LIFECYCLE-UX Conversation delete closure audit', () {
+    for (final writeCommitted in [false, true]) {
+      test(
+          'deleted project invalidates the turn when file edit is ${writeCommitted ? "refreshing lists" : "still writing"}',
+          () async {
+        final repository = _MemoryRepository();
+        await repository.seedConversation('history', 'seed');
+        final turn = _TurnHarness(cancelCompletes: true);
+        final controller = _controller(repository, start: turn.start);
+        await controller.openConversation('history');
+        await controller
+            .moveActiveConversation(ConversationScope.learningSpace('space'));
+        await controller.send('previous');
+        controller.cancelActiveTurn();
+        await turn.session.result;
+        await _flush();
+        expect(controller.canRetry, isTrue);
+        controller.composer.text = 'unsent';
+        final gate = Completer<void>();
+        if (writeCommitted) {
+          repository.nextRecentGate = gate;
+        } else {
+          repository.attachGate = gate;
+        }
+        final editing = controller.toggleFile('notes');
+        if (writeCommitted) await repository.recentReadStarted.future;
+        expect(controller.isUpdatingAttachments, isTrue);
+        final orphan = repository.orphanConversation('history');
+        final reads = repository.threadReads;
+        await controller.refreshAfterProjectDeleted('space');
+        expect(repository.threadReads, reads + 1);
+        expect(controller.activeThread!.conversation, orphan);
+        gate.complete();
+        expect(await editing, isTrue);
+        expect(controller.isUpdatingAttachments, isFalse);
+        expect(controller.currentScope.isUnavailableLearningSpace, isTrue);
+        expect(controller.selectedFiles.single.fileId, 'notes');
+        expect(
+            controller.recent.single.scope.isUnavailableLearningSpace, isTrue);
+        expect(controller.composer.text, 'unsent');
+        expect(controller.retrievalApprovedForNextTurn, isFalse);
+        expect(controller.canRetry, isFalse);
+        expect(await controller.retryLastTurn(), isFalse);
+        expect(await controller.send('old scope'), isFalse);
+        final stored = await controller.service
+            .loadConversation(conversationId: 'history');
+        expect(controller.activeThread!.files, stored.files);
+        expect(stored.messages, hasLength(2));
+      });
+    }
+
+    test('late lifecycle reload leaves a newly opened conversation selected',
+        () async {
+      final repository = _MemoryRepository();
+      await repository.seedConversation('a', 'seed-a');
+      await repository.seedConversation('b', 'seed-b');
+      final controller = _controller(repository, start: _TurnHarness().start);
+      await controller.openConversation('a');
+      await controller
+          .moveActiveConversation(ConversationScope.learningSpace('space'));
+      repository.orphanConversation('a');
+      final gate = Completer<void>();
+      repository.openGate = gate;
+      final deleting = controller.refreshAfterProjectDeleted('space');
+      expect(controller.currentScope.isUnavailableLearningSpace, isTrue);
+      repository.openGate = null;
+      expect(await controller.openConversation('b'), isTrue);
+      gate.complete();
+      await deleting;
+      expect(controller.activeThread!.conversation.conversationId, 'b');
+      expect(controller.activeThread!.messages.single.messageId, 'seed-b');
+    });
+
     test('delete while active turn rejected at controller authority', () async {
       final repository = _MemoryRepository();
       final turn = _TurnHarness();
@@ -2385,6 +2467,9 @@ final class _MemoryRepository extends Fake
   List<String> lastCreatedFileIds = const [];
   Completer<void>? deleteGate;
   Completer<void>? openGate;
+  int threadReads = 0;
+  Completer<void>? nextRecentGate;
+  final recentReadStarted = Completer<void>();
   Completer<void>? attachGate;
   Completer<void>? createGate;
   final createStarted = Completer<void>();
@@ -2398,6 +2483,13 @@ final class _MemoryRepository extends Fake
   String nextMessageId() => 'message-${++_messageCounter}';
   DateTime tick() =>
       DateTime.fromMillisecondsSinceEpoch(_milliseconds++, isUtc: true);
+
+  Conversation orphanConversation(String id) {
+    final orphan = _conversationsById[id]!.withScope(
+        scope: ConversationScope.unavailableLearningSpace(), updatedAt: tick());
+    _conversationsById[id] = orphan;
+    return orphan;
+  }
 
   Future<void> seedConversation(String conversationId, String messageId) {
     return createWithFirstMessage(
@@ -2492,6 +2584,7 @@ final class _MemoryRepository extends Fake
     required int limit,
     int? beforeSequence,
   }) async {
+    threadReads++;
     if (openGate != null) await openGate!.future;
     if (!_conversationsById.containsKey(conversationId)) {
       throw const ConversationException(
@@ -2600,7 +2693,14 @@ final class _MemoryRepository extends Fake
       throw const ConversationException(
           ConversationFailure.temporarilyUnavailable);
     }
-    return _conversationsById.values.toList();
+    final snapshot = _conversationsById.values.toList();
+    final gate = nextRecentGate;
+    if (gate != null) {
+      nextRecentGate = null;
+      recentReadStarted.complete();
+      await gate.future;
+    }
+    return snapshot;
   }
 
   @override

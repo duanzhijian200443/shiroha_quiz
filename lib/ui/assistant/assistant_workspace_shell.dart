@@ -226,10 +226,11 @@ class _AssistantWorkspaceShellState extends State<AssistantWorkspaceShell> {
               controller: _spacesController,
               fileController: _fileController,
               projectId: _projectId!,
+              onProjectDeleted:
+                  _conversationController.refreshAfterProjectDeleted,
               onDeleted: () => setState(() {
                 _projectId = null;
                 _destination = _WorkspaceDestination.learningSpaces;
-                _conversationController.load();
               }),
             )
           : LearningSpacesScreen(
