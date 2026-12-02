@@ -136,7 +136,9 @@ never produce capability claims or `unsupported` evidence.
 The production Zhipu document-recognition transport sends only the exact
 `glm-ocr` model through `layout_parsing`. A binding to a different model
 cannot authorize file transmission through that transport. Import and
-parsed-artifact generation check this before invoking OCR.
+parsed-artifact generation check the same provider/model rule on the
+`OcrDocumentClient` contract before invoking OCR. Admission reads the
+runtime profile and requires no provider client or credentials lookup.
 
 ## 4. Credentials and Provider mutation
 

@@ -12,7 +12,6 @@ import '../../domain/assets/image_byte_signature.dart';
 import '../../domain/content/rich_content_limits.dart';
 import '../import_pipeline/ocr_document.dart';
 import '../import_pipeline/ocr_document_client.dart';
-import 'llm_provider_registry.dart';
 
 typedef OcrDnsResolver = Future<List<InternetAddress>> Function(String host);
 typedef OcrRemoteCropClientFactory = http.Client Function(
@@ -54,10 +53,7 @@ class ZhipuOcrClient implements OcrDocumentClient {
   final http.Client? _httpClient;
   final int pdfPageChunkSize;
 
-  static const String model = 'glm-ocr';
-  static bool supportsProfile(AiEngineProfile profile) =>
-      profile.modelName == model &&
-      LlmProviderRegistry.kindForProfile(profile) == LlmProviderKind.zhipu;
+  static const String model = OcrDocumentClient.layoutParsingModel;
 
   static const int maxPdfBytes = 50 * 1024 * 1024;
   static const int maxImageBytes = 10 * 1024 * 1024;
@@ -107,7 +103,7 @@ class ZhipuOcrClient implements OcrDocumentClient {
     // Legacy direct callers choose this client explicitly and have no kind.
     final supported = profile.providerKind == null
         ? profile.modelName == model
-        : supportsProfile(profile);
+        : OcrDocumentClient.supportsLayoutParsing(profile);
     if (!supported) {
       throw const ZhipuOcrRequestException();
     }
