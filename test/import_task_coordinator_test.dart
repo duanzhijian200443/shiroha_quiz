@@ -455,6 +455,59 @@ void main() {
         rows.map((row) => row['standard_answer']), ['B', '', '2.5', 'X = 4']);
   });
 
+  const twoChoiceQuestions = [
+    '1. 第一题。',
+    'A. 甲',
+    'B. 乙',
+    '2. 第二题。',
+    'A. 丙',
+    'B. 丁',
+  ];
+  for (final (name, key, expected) in [
+    (
+      'two explicit answers before option commentary',
+      [
+        '1. B',
+        '2. A',
+        '解析',
+        '1. 本题逐项辨析如下。',
+        'A. 甲不符合条件。',
+        'B. 乙符合条件。',
+      ],
+      ['B', 'A']
+    ),
+    ('a partial key after an unnumbered option', ['B', '2. A'], ['', 'A']),
+  ]) {
+    test('DOCX Review retains $name', () async {
+      final task = await _reviewSyntheticDocx(
+          manager, [...twoChoiceQuestions, '参考答案', ...key]);
+      final rows = task.parsedData!;
+      expect(rows.map((row) => row['q_num']), ['1', '2']);
+      expect(rows.map((row) => row['content']), ['第一题。', '第二题。']);
+      expect(rows.map((row) => row['options']), [
+        ['A. 甲', 'B. 乙'],
+        ['A. 丙', 'B. 丁']
+      ]);
+      expect(rows.map((row) => row['standard_answer']), expected);
+    });
+  }
+
+  test('DOCX Review retains successive space-separated answers after a note',
+      () async {
+    final task = await _reviewSyntheticDocx(manager, const [
+      '1. 甲的颜色。',
+      '2. 乙的颜色。',
+      '3. 丙的颜色。',
+      '参考答案',
+      '1 红色 解析：样品为红色。',
+      '2 蓝色',
+      '3 白色',
+    ]);
+    final rows = task.parsedData!;
+    expect(rows.map((row) => row['q_num']), ['1', '2', '3']);
+    expect(rows.map((row) => row['standard_answer']), ['红色', '蓝色', '白色']);
+  });
+
   test('DOCX Review prefers objective keys and rejects unsafe subjective text',
       () async {
     final task = await _reviewSyntheticDocx(manager, [

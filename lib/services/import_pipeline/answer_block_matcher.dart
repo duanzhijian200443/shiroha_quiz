@@ -24,6 +24,8 @@ class AnswerBlockMatcher {
     unicode: true,
   );
   static final RegExp _optionLine = RegExp(r'^[（(]?([A-BＡ-Ｂ])(?:[)）.．、])\s*\S');
+  static final RegExp _sourceNumber =
+      RegExp(r'^\s*(?:第\s*|[（(]\s*)?(\d{1,3})(?=\s|(?:小\s*)?题|[)）.．、])');
   static final RegExp _noteContent = RegExp(r'[^\s，,。．.;；]');
   static final RegExp _variableRelation =
       RegExp(r'^\s*\p{L}\s*[=＝+\-−*/×÷^]', unicode: true);
@@ -50,8 +52,10 @@ class AnswerBlockMatcher {
       );
     }
 
-    _AnswerKey? current;
     _AnswerKey? lastValid;
+    final earlierAnswers = <int, String>{};
+    final precedingNumbers = _sourceNumbers(
+        LineSplitter.split(rawText.substring(0, matches.first.start)));
     for (var i = 0; i < matches.length; i++) {
       final heading = matches[i];
       final end =
@@ -60,76 +64,137 @@ class AnswerBlockMatcher {
           .map((line) => line.trim())
           .where((line) => line.isNotEmpty)
           .toList();
-      // Evidence for a heading comes only from its own section. A later
-      // question invalidates every proposed cut before it.
-      final nestedNote =
-          heading[1] == '解析' && current != null && current.ownsFollowingNote;
-      if (_containsQuestionBody(lines, nestedNote: nestedNote)) {
-        current = null;
-        lastValid = null;
-        continue;
-      }
-      final key = nestedNote ? current : _AnswerKey(heading.start);
-      current = key;
+      final nestedNote = heading[1] == '解析' && lastValid != null;
+      final key = nestedNote
+          ? lastValid
+          : _AnswerKey(heading.start, Set.of(precedingNumbers));
+      precedingNumbers.addAll(_sourceNumbers(lines));
+      final parentAnswers = nestedNote ? key.protectAnswers() : <int>{};
+      final optionGroups = _numberedOptionGroups(lines);
+      // A numbered stem with its options is body evidence. For a number
+      // already present before the cut, the same layout can explain its options.
+      final newStem = nestedNote ? null : _newStemAfterInlineAnswer(lines, key);
+      var newQuestion = false;
       key.inExplanation = nestedNote;
       for (var j = 0; j < lines.length; j++) {
-        final accepted = _readEntry(lines[j], key);
-        if (j == 0 && accepted) key.ownsFollowingNote = true;
+        if (j == newStem) {
+          newQuestion = true;
+          break;
+        }
+        final number = optionGroups[j];
+        if (number != null) {
+          if (!parentAnswers.contains(number) &&
+              !key.sourceNumbers.contains(number) &&
+              (key.sourceNumbers.isNotEmpty ||
+                  !(key.hasAnswer(number) ||
+                      (key.inExplanation && key.hasAnswers)))) {
+            newQuestion = true;
+            break;
+          }
+          // A single objective token may introduce commentary on the options.
+          final prefix = _numberPrefix.firstMatch(lines[j])!;
+          final value = lines[j].substring(prefix.end).trim();
+          final choice = _choiceAnswer.firstMatch(value);
+          if (!key.inExplanation &&
+              choice != null &&
+              !_noteContent.hasMatch(value.substring(choice.end))) {
+            _readEntry(lines[j], key, parentAnswers);
+          }
+          key.inExplanation = true;
+          continue;
+        }
+        _readEntry(lines[j], key, parentAnswers);
+      }
+      if (newQuestion) {
+        // A rejected cut keeps the new stem in the body. Keep the answers
+        // already attached to source questions before that cut.
+        if (lastValid != null) {
+          earlierAnswers.addAll(lastValid.confirmedSourceAnswers);
+        }
+        earlierAnswers.addAll(key.confirmedSourceAnswers);
+        lastValid = null;
+        continue;
       }
       if (key.hasAnswers) lastValid = key;
     }
     if (lastValid != null) {
       return (
         questionBodyText: rawText.substring(0, lastValid.start).trim(),
-        answers: lastValid.answers,
+        answers: {...earlierAnswers, ...lastValid.answers},
         answerBlockText: rawText.substring(lastValid.start),
       );
     }
 
-    // 没有可用答案时保留正文。
+    // Without a terminal answer block the complete body remains available.
     return (
       questionBodyText: rawText,
-      answers: const <int, String>{},
+      answers: earlierAnswers,
       answerBlockText: ''
     );
   }
 
-  bool _containsQuestionBody(List<String> lines, {required bool nestedNote}) {
-    if (lines.isEmpty) return false;
-    final firstChoice = _choiceAnswer.firstMatch(lines.first);
-    if (!nestedNote &&
-        firstChoice != null &&
-        firstChoice.end == lines.first.length) {
-      return true; // A standalone answer belongs to the preceding question.
+  Set<int> _sourceNumbers(Iterable<String> lines) => {
+        for (final line in lines)
+          if (_sourceNumber.firstMatch(line) case final match?)
+            int.parse(match[1]!),
+      };
+
+  int? _newStemAfterInlineAnswer(List<String> lines, _AnswerKey key) {
+    if (lines.isEmpty || key.sourceNumbers.isEmpty) return null;
+    final first = _choiceAnswer.firstMatch(lines.first);
+    if (first == null || first.end != lines.first.length) return null;
+    for (var i = 1; i < lines.length; i++) {
+      final line = lines[i];
+      final prefix = _numberPrefix.firstMatch(line);
+      if (prefix != null &&
+          !key.sourceNumbers
+              .contains(int.parse(prefix.namedGroup('number')!)) &&
+          !_choiceAnswer.hasMatch(line.substring(prefix.end))) {
+        return i;
+      }
     }
-    var possibleStem = false;
+    return null;
+  }
+
+  Map<int, int> _numberedOptionGroups(List<String> lines) {
+    final groups = <int, int>{};
+    int? stemIndex;
+    var number = 0;
     var sawOptionA = false;
-    for (final line in lines) {
+    for (var i = 0; i < lines.length; i++) {
+      final line = lines[i];
       final prefix = _numberPrefix.firstMatch(line);
       if (prefix != null) {
         final value = line.substring(prefix.end);
-        possibleStem = !_choiceAnswer.hasMatch(value) &&
-            !_inlineExplanation.hasMatch(value);
+        number = int.parse(prefix.namedGroup('number')!);
+        stemIndex = _inlineExplanation.hasMatch(value) ? null : i;
         sawOptionA = false;
       } else if (_explanationLine.hasMatch(line)) {
-        possibleStem = false;
-      } else if (possibleStem) {
+        stemIndex = null;
+      } else if (stemIndex != null) {
         final option = _optionLine.firstMatch(line)?[1];
         if (option == 'A' || option == 'Ａ') sawOptionA = true;
-        if (sawOptionA && (option == 'B' || option == 'Ｂ')) return true;
+        if (sawOptionA && (option == 'B' || option == 'Ｂ')) {
+          groups[stemIndex] = number;
+        }
       }
     }
-    return false;
+    return groups;
   }
 
-  bool _readEntry(String line, _AnswerKey key) {
+  void _readEntry(String line, _AnswerKey key, Set<int> parentAnswers) {
     if (_explanationLine.hasMatch(line)) {
+      parentAnswers.addAll(key.protectAnswers());
       key.inExplanation = true;
-      return false;
+      return;
     }
     final prefix = _numberPrefix.firstMatch(line);
-    if (prefix == null) return false;
+    if (prefix == null) return;
     final number = int.parse(prefix.namedGroup('number')!);
+    if (parentAnswers.contains(number)) {
+      key.inExplanation = true;
+      return;
+    }
     final hasMarker = prefix.namedGroup('marker') != null ||
         prefix.namedGroup('label') != null;
     final value = line.substring(prefix.end).trim();
@@ -141,27 +206,43 @@ class AnswerBlockMatcher {
               !(key.inExplanation && _variableRelation.hasMatch(tail)))) {
         key.choices[number] = choice[1]!;
         key.inExplanation = _noteContent.hasMatch(tail);
-        return true;
+        key.lastSpaceNumber = null;
+        return;
       }
     }
     final note = _inlineExplanation.firstMatch(value);
     final answer = value.substring(0, note?.start).trim();
-    if (!_isSafeSubjectiveAnswer(answer)) return false;
+    if (!_isSafeSubjectiveAnswer(answer)) return;
     if (!hasMarker) {
-      // The legacy all-subjective layout also used a space after the number.
-      // Its weaker boundary cannot establish a mixed-key answer or end a note.
-      if (prefix.namedGroup('gap') == '' || key.inExplanation) return false;
+      if (prefix.namedGroup('gap') == '') return;
+      // Only an established space-separated sequence can resume after a note.
+      // A derivation that happens to start with a coefficient is not a new item.
+      final previous = key.lastSpaceNumber;
+      if (key.inExplanation &&
+          (previous == null ||
+              number <= previous ||
+              (key.sourceNumbers.isNotEmpty &&
+                  !key.sourceNumbers.contains(number)) ||
+              _isDerivation(answer))) {
+        return;
+      }
+      key.lastSpaceNumber = number;
     } else {
       if (!_startsSubjectiveItem(prefix, answer,
           inExplanation: key.inExplanation, hasNote: note != null)) {
-        return false;
+        return;
       }
       key.subjective[number] = answer;
+      key.lastSpaceNumber = null;
     }
     key.allSubjective[number] = answer;
     key.inExplanation = note != null;
-    return true;
   }
+
+  bool _isDerivation(String text) =>
+      _equality.hasMatch(text) ||
+      _variableRelation.hasMatch(text) ||
+      RegExp(r'^[+×÷*/\\^（(]|^[\-−]\s').hasMatch(text);
 
   bool _startsSubjectiveItem(RegExpMatch prefix, String answer,
       {required bool inExplanation, required bool hasNote}) {
@@ -199,15 +280,28 @@ class AnswerBlockMatcher {
 }
 
 class _AnswerKey {
-  _AnswerKey(this.start);
+  _AnswerKey(this.start, this.sourceNumbers);
   final int start;
+  final Set<int> sourceNumbers;
   final choices = <int, String>{};
   final subjective = <int, String>{};
   final allSubjective = <int, String>{};
   bool inExplanation = false;
-  bool ownsFollowingNote = false;
+  int? lastSpaceNumber;
 
   bool get hasAnswers => choices.isNotEmpty || allSubjective.isNotEmpty;
+  bool hasAnswer(int number) =>
+      choices.containsKey(number) ||
+      (choices.isEmpty ? allSubjective : subjective).containsKey(number);
   Map<int, String> get answers =>
       choices.isEmpty ? allSubjective : {...subjective, ...choices};
+  Set<int> protectAnswers() {
+    // A following note can add evidence for a missing item but cannot change
+    // which answers were admitted in the completed parent section.
+    if (choices.isEmpty) subjective.addAll(allSubjective);
+    return answers.keys.toSet();
+  }
+
+  Map<int, String> get confirmedSourceAnswers => Map.of(answers)
+    ..removeWhere((number, _) => !sourceNumbers.contains(number));
 }

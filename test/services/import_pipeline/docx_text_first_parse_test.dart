@@ -5,6 +5,63 @@ import 'package:shiroha_quiz/services/import_pipeline/text_question_regionizer.d
 
 void main() {
   group('AnswerBlockMatcher Tests', () {
+    test('追加辨析或无号选项保留已确认的答案和正文切点', () {
+      const matcher = AnswerBlockMatcher();
+      for (final body in ['题干', '1. 甲题。\n2. 乙题。\n4. 丁题。']) {
+        for (final header in ['参考答案', '答案及解析', '解析']) {
+          for (final leading in ['', 'B\n']) {
+            for (final notes in [
+              '',
+              '\n解析\n1. 本题逐项辨析如下。\nA. 错。\nB. 对。',
+              '\n分析：逐项说明。\n1. 本题如下。\n（Ａ）甲。\n（Ｂ）乙。',
+              '\n解析\n1. A 解析：示例点评。\n2. B\n非题号说明',
+            ]) {
+              final raw = '$body\n$header\n${leading}1. B\n2. A$notes';
+              final split = matcher.splitAnswerBlock(raw);
+              expect(split.questionBodyText, body);
+              expect(split.answers, {1: 'B', 2: 'A'});
+            }
+          }
+        }
+      }
+    });
+
+    test('有归属的局部答案独立于真正新题要求推迟的切点', () {
+      const matcher = AnswerBlockMatcher();
+      const body = '1. 甲题。\nA. 甲\nB. 乙\n答案\nB\n1. B\n'
+          '3. 新题。\nA. 丙\nB. 丁';
+      final terminal = matcher.splitAnswerBlock('$body\n解析\n3. A');
+      expect(terminal.questionBodyText, body);
+      expect(terminal.answers, {1: 'B', 3: 'A'});
+      final noTail = matcher.splitAnswerBlock(body);
+      expect(noTail.questionBodyText, body);
+      expect(noTail.answers, {1: 'B'});
+    });
+
+    test('全主观空格键允许任意一项有行内解析，跳号仍按原题号对应', () {
+      const matcher = AnswerBlockMatcher();
+      for (final numbers in [
+        [1, 2, 3],
+        [1, 3, 7]
+      ]) {
+        final body = numbers.map((n) => '$n. 颜色。').join('\n');
+        final expected = Map.fromIterables(numbers, ['红色', '蓝色', '白色']);
+        for (final annotated in numbers) {
+          final lines = expected.entries.map((e) =>
+              '${e.key} ${e.value}${e.key == annotated ? ' 解析：样品性质。' : ''}');
+          final result =
+              matcher.splitAnswerBlock('$body\n参考答案\n${lines.join('\n')}');
+          expect(result.answers, expected);
+          expect(result.questionBodyText, body);
+        }
+      }
+      const derivation = '1. 甲。\n2. 乙。\n3. 丙。\n参考答案\n'
+          '1 红色 解析：样品性质。\n2 x = 8\n3 白色';
+      expect(matcher.splitAnswerBlock(derivation).answers, {1: '红色', 3: '白色'});
+      final appended = matcher.splitAnswerBlock('题干\n答案\n1 红色\n2 蓝色\n解析\n3. A');
+      expect(appended.answers, {1: '红色', 2: '蓝色', 3: 'A'});
+    });
+
     test('每个标题只用本段证据，题内答案和选项行保留在题干中', () {
       const body = '1. 第一题。\nA. 甲\nB. 乙\n答案\nA\n'
           '2. 第二题？\n（Ａ）丙\n（Ｂ）丁';
