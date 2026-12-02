@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:http/http.dart' as http;
 
 import '../../core/observability/app_logger.dart';
+import '../../domain/ai_config/ai_config_contracts.dart';
 import 'llm_provider_client.dart';
 import 'openai_compatible_endpoint.dart';
 
@@ -81,14 +82,15 @@ final class OpenAiCompatibleResponseInspection {
 }
 
 class OpenAiCompatibleProviderClient extends LlmProviderClient {
-  const OpenAiCompatibleProviderClient();
+  const OpenAiCompatibleProviderClient({this.providerKind});
 
-  static String buildChatUrl(String baseUrl) {
-    return openAiCompatibleEndpoint(Uri.parse(baseUrl), 'chat/completions')
-        .toString();
-  }
+  final AiProviderKind? providerKind;
 
-  String buildChatUrlFor(String baseUrl) => buildChatUrl(baseUrl);
+  static String buildChatUrl(String baseUrl, {AiProviderKind? providerKind}) =>
+      openAiCompatibleChatEndpoint(Uri.parse(baseUrl), providerKind).toString();
+
+  String buildChatUrlFor(String baseUrl) =>
+      buildChatUrl(baseUrl, providerKind: providerKind);
 
   static String extractContent(String responseBody) {
     return inspectResponse(responseBody).content;

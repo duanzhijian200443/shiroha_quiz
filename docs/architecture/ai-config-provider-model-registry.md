@@ -207,10 +207,18 @@ fixed failure category and, for HTTP rejection, the numeric status code.
 The request URI, credentials and provider response body stay inside the
 adapter on failure.
 
-For `openai_compatible`, both catalog discovery and Chat Completions use
-the configured path as the API root, with trailing slashes removed. A bare
-host defaults to `/v1`. The catalog appends `/models`, and text, vision,
-P7 and LaTeX append `/chat/completions`.
+For explicit `openai_compatible` providers, a configured path is the API
+root for catalog and chat, with trailing slashes removed. A bare host keeps
+the historical `GET /models` catalog and `POST /v1/chat/completions` chat
+paths. Only a 404 from that bare-host catalog allows one same-origin
+`GET /v1/models` within the original timeout. The fallback disables
+redirects. Other failures and all model invocations retain a single attempt.
+
+DeepSeek and unprojected legacy engines using Chat Completions retain their
+versioned chat path. A configured `/tenant` calls `/tenant/v1/chat/completions`,
+and `/tenant/v1` calls the same endpoint. An explicit DeepSeek catalog
+continues to append `/models` directly to its configured path. Text, vision,
+P7 and LaTeX use the same chat routing rules.
 
 A successful sync transactionally owns only `providerCatalog` rows: it
 upserts the returned exact model ids (stamping `origin = providerCatalog`,

@@ -36,7 +36,7 @@ class LlmProviderRegistry {
       LlmProviderKind.gemini => const GeminiProviderClient(),
       LlmProviderKind.zhipu => const ZhipuProviderClient(),
       LlmProviderKind.openAiCompatible =>
-        const OpenAiCompatibleProviderClient(),
+        OpenAiCompatibleProviderClient(providerKind: profile.providerKind),
     };
   }
 }

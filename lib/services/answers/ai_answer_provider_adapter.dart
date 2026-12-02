@@ -291,7 +291,7 @@ final class AiAnswerProviderAdapter implements AiAnswerProviderPort {
               : '$base/v4/chat/completions',
         ),
       LlmProviderKind.openAiCompatible =>
-        openAiCompatibleEndpoint(Uri.parse(base), 'chat/completions'),
+        openAiCompatibleChatEndpoint(Uri.parse(base), profile.providerKind),
     };
   }
 
