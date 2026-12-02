@@ -114,6 +114,203 @@ void main() {
     expect(controller.turnStatusMessage, isNot(contains('private-call-id')));
   });
 
+  group('send target during settings preflight', () {
+    test('history and new-draft switches cannot redirect a pending send',
+        () async {
+      final repository = _MemoryRepository();
+      await repository.seedConversation('history-a', 'seed-a');
+      await repository.seedConversation('history-b', 'seed-b');
+      final settings = Completer<void>();
+      final turn = _TurnHarness(cancelCompletes: true);
+      final starts = <(String, String)>[];
+      final controller = _controller(
+        repository,
+        settingsGate: settings,
+        start: ({required conversationId, required userMessageId}) {
+          starts.add((conversationId, userMessageId));
+          return turn.session;
+        },
+      );
+      await controller.openConversation('history-a');
+      final sending = controller.send('for A');
+      expect(controller.isSending, isTrue);
+      expect(controller.hasActiveTurn, isFalse);
+      expect(await controller.openConversation('history-b'), isFalse);
+      expect(controller.startNew(), isFalse);
+      expect(await controller.send('duplicate'), isFalse);
+      expect(await controller.refreshAttachableFiles(), isTrue);
+      expect(repository.messages, hasLength(2));
+
+      settings.complete();
+      expect(await sending, isTrue);
+      final message = repository.messages.last;
+      expect(repository.messages, hasLength(3));
+      expect((message.conversationId, message.content), ('history-a', 'for A'));
+      expect(starts, [('history-a', message.messageId)]);
+      expect(controller.activeThread!.messages.last, message);
+      controller.cancelActiveTurn();
+      await turn.session.result;
+      await _flush();
+      expect(await controller.openConversation('history-b'), isTrue);
+      expect(controller.activeThread!.messages.single.messageId, 'seed-b');
+    });
+
+    test('draft scope, attached ids and per-turn consent belong to the click',
+        () async {
+      final repository = _MemoryRepository();
+      await repository.seedConversation('history', 'seed');
+      repository.attachableFiles.add(const ConversationFileRef(
+        fileId: 'selected',
+        displayName: 'selected.txt',
+        mimeType: 'text/plain',
+        sizeBytes: 1,
+      ));
+      final settings = Completer<void>();
+      final turn = _TurnHarness();
+      final grants = <(String, String, List<String>)>[];
+      final controller = _controller(
+        repository,
+        settingsGate: settings,
+        start: ({required conversationId, required userMessageId}) =>
+            fail('expected the explicitly approved turn'),
+        retrievalStart: (
+            {required conversationId,
+            required userMessageId,
+            required approval}) {
+          grants.add((conversationId, userMessageId, approval.approvedFileIds));
+          return turn.session;
+        },
+      );
+      final scope = ConversationScope.learningSpace('space-a');
+      await controller.load();
+      controller.startNew(scope: scope);
+      await controller.toggleFile('selected');
+      controller.setRetrievalApproval(true);
+      final sending = controller.send('from draft A');
+      expect(await controller.openConversation('history'), isFalse);
+      expect(controller.startNew(), isFalse);
+      controller.selectDraftScope(ConversationScope.global());
+      expect(await controller.toggleFile('other'), isFalse);
+      controller.setRetrievalApproval(false);
+      expect(controller.currentScope, scope);
+      expect(controller.retrievalApprovedForNextTurn, isTrue);
+      // A legitimate catalog refresh can change the visible page of candidates.
+      repository.attachableFiles.clear();
+      expect(await controller.refreshAttachableFiles(), isTrue);
+      expect(controller.selectedFiles, isEmpty);
+      settings.complete();
+      expect(await sending, isTrue);
+      final message = repository.messages.last;
+      expect(repository.conversation!.scope, scope);
+      expect(repository.lastCreatedFileIds, ['selected']);
+      expect(grants.single.$1, message.conversationId);
+      expect(grants.single.$2, message.messageId);
+      expect(grants.single.$3, ['selected']);
+      expect(controller.retrievalApprovedForNextTurn, isFalse);
+    });
+
+    test('deletion already in progress invalidates the pending history target',
+        () async {
+      final repository = _MemoryRepository();
+      await repository.seedConversation('history', 'seed');
+      final settings = Completer<void>();
+      final controller = _controller(
+        repository,
+        settingsGate: settings,
+        start: ({required conversationId, required userMessageId}) =>
+            fail('a deleted target must never start a turn'),
+      );
+      await controller.openConversation('history');
+      repository.deleteGate = Completer<void>();
+      final removing = controller.deleteActiveConversation();
+      final sending = controller.send('for removed history');
+      repository.deleteGate!.complete();
+      expect(await removing, isTrue);
+      settings.complete();
+      expect(await sending, isFalse);
+      expect(repository.messages, isEmpty);
+      expect(repository.conversation, isNull);
+      expect(controller.isDraft, isTrue);
+      expect(controller.isSending, isFalse);
+      expect(controller.canRetry, isFalse);
+    });
+
+    test(
+        'older navigation and attachment completions cannot replace the selected turn',
+        () async {
+      final repository = _MemoryRepository();
+      await repository.seedConversation('history-a', 'seed-a');
+      await repository.seedConversation('history-b', 'seed-b');
+      final settings = Completer<void>();
+      final turn = _TurnHarness();
+      final controller = _controller(
+        repository,
+        settingsGate: settings,
+        start: turn.start,
+      );
+      await controller.openConversation('history-b');
+      repository.attachGate = Completer<void>();
+      final attaching = controller.toggleFile('file-b');
+      await controller.openConversation('history-a');
+      repository.openGate = Completer<void>();
+      final opening = controller.openConversation('history-b');
+      final sending = controller.send('for A');
+      settings.complete();
+      expect(await sending, isTrue);
+      repository.openGate!.complete();
+      expect(await opening, isFalse);
+      repository.attachGate!.complete();
+      expect(await attaching, isTrue);
+      expect(controller.activeThread!.conversation.conversationId, 'history-a');
+      expect(controller.activeThread!.files, isEmpty);
+      expect(controller.activeThread!.messages.last.content, 'for A');
+    });
+
+    test('a changed stored scope suppresses the turn for the saved message',
+        () async {
+      final repository = _MemoryRepository();
+      await repository.seedConversation('history', 'seed');
+      final settings = Completer<void>();
+      final starts = <String>[];
+      final controller = _controller(repository, settingsGate: settings,
+          start: ({required conversationId, required userMessageId}) {
+        starts.add(conversationId);
+        return _TurnHarness().session;
+      });
+      await controller.openConversation('history');
+      final sending = controller.send('from previous scope');
+      final newScope = ConversationScope.learningSpace('project');
+      await repository.moveConversation(
+          conversationId: 'history',
+          targetScope: newScope,
+          movedAt: repository.tick());
+      settings.complete();
+      expect(await sending, isTrue);
+      expect(starts, isEmpty);
+      expect(controller.currentScope, newScope);
+      expect(controller.activeThread!.messages.last.content,
+          'from previous scope');
+      expect(controller.canRetry, isFalse);
+      expect(controller.errorMessage, contains('对话范围已变更'));
+    });
+
+    test('dispose during the first write prevents a late agent turn', () async {
+      final repository = _MemoryRepository();
+      final controller = _controller(repository,
+          start: ({required conversationId, required userMessageId}) =>
+              fail('disposed controller must not start a turn'));
+      repository.createGate = Completer<void>();
+      final sending = controller.send('already saving');
+      await repository.createStarted.future;
+      controller.dispose();
+      repository.createGate!.complete();
+      expect(await sending, isFalse);
+      expect(repository.messages.single.content, 'already saving');
+      expect(controller.activeThread, isNull);
+      expect(controller.hasActiveTurn, isFalse);
+    });
+  });
+
   test('failure retry targets same User and never appends a duplicate User',
       () async {
     final repository = _MemoryRepository();
@@ -1688,6 +1885,8 @@ void main() {
 ConversationController _controller(
   _MemoryRepository repository, {
   required AgentTurnStarter start,
+  AgentRetrievalTurnStarter? retrievalStart,
+  Completer<void>? settingsGate,
   bool configured = true,
   AgentWriteProposalService? proposalService,
   StudyPlanDraftService? studyPlanDraftService,
@@ -1702,6 +1901,7 @@ ConversationController _controller(
             ),
           )
         : null,
+    settingsGate,
   );
   return ConversationController(
     ConversationService(
@@ -1715,6 +1915,7 @@ ConversationController _controller(
       profileCatalog: _Profiles(),
     ),
     startAgentTurn: start,
+    startRetrievalTurn: retrievalStart,
     proposalService: proposalService,
     studyPlanDraftService: studyPlanDraftService,
     studyPlanCommandService: studyPlanCommandService,
@@ -2060,12 +2261,16 @@ Future<void> _waitUntil(bool Function() condition) async {
 }
 
 final class _ConfigStore implements AgentConfigStorePort {
-  _ConfigStore(this.encoded);
+  _ConfigStore(this.encoded, this.readGate);
 
   String? encoded;
+  final Completer<void>? readGate;
 
   @override
-  Future<String?> readAgentConfig() async => encoded;
+  Future<String?> readAgentConfig() async {
+    if (readGate != null) await readGate!.future;
+    return encoded;
+  }
 
   @override
   Future<void> writeAgentConfig(String encodedConfig) async {
@@ -2088,6 +2293,12 @@ final class _Profiles implements AgentProfileCatalogPort {
 final class _MemoryRepository extends Fake
     implements ConversationRepositoryPort {
   final List<ConversationFileRef> attachableFiles = <ConversationFileRef>[];
+  List<String> lastCreatedFileIds = const [];
+  Completer<void>? deleteGate;
+  Completer<void>? openGate;
+  Completer<void>? attachGate;
+  Completer<void>? createGate;
+  final createStarted = Completer<void>();
   Conversation? conversation;
   final Map<String, Conversation> _conversationsById = <String, Conversation>{};
   final List<ConversationMessage> messages = <ConversationMessage>[];
@@ -2127,8 +2338,13 @@ final class _MemoryRepository extends Fake
     required List<String> fileIds,
     required DateTime attachedAt,
   }) async {
+    if (createGate != null) {
+      createStarted.complete();
+      await createGate!.future;
+    }
     _conversationsById[conversation.conversationId] = conversation;
     this.conversation = conversation;
+    lastCreatedFileIds = List.of(fileIds);
     messages.add(firstMessage);
     return _sliceFor(conversation.conversationId);
   }
@@ -2186,6 +2402,7 @@ final class _MemoryRepository extends Fake
     required int limit,
     int? beforeSequence,
   }) async {
+    if (openGate != null) await openGate!.future;
     if (!_conversationsById.containsKey(conversationId)) {
       throw const ConversationException(
         ConversationFailure.conversationNotFound,
@@ -2199,6 +2416,24 @@ final class _MemoryRepository extends Fake
   Completer<void>? moveCompleter;
   bool listRecentThrows = false;
   bool deleteThrows = false;
+
+  @override
+  Future<AppendFileResult> attachFile({
+    required String conversationId,
+    required String fileId,
+    required DateTime attachedAt,
+  }) async {
+    if (attachGate != null) await attachGate!.future;
+    return AppendFileResult(
+      conversation: _conversationsById[conversationId]!,
+      file: ConversationFileRef(
+          fileId: fileId,
+          displayName: fileId,
+          mimeType: 'text/plain',
+          sizeBytes: 1),
+      attached: true,
+    );
+  }
 
   @override
   Future<MoveConversationResult> moveConversation({
@@ -2237,6 +2472,7 @@ final class _MemoryRepository extends Fake
 
   @override
   Future<void> deleteConversation(String conversationId) async {
+    if (deleteGate != null) await deleteGate!.future;
     if (deleteThrows) {
       throw const ConversationException(
           ConversationFailure.temporarilyUnavailable);

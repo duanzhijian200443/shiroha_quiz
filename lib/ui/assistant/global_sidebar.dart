@@ -159,7 +159,9 @@ class GlobalSidebar extends StatelessWidget {
                 padding: const EdgeInsets.symmetric(horizontal: 4),
                 child: FilledButton.tonalIcon(
                   key: const ValueKey<String>('u1-ux01-new-conversation'),
-                  onPressed: onNewConversation,
+                  onPressed: conversationController.canChangeConversation
+                      ? onNewConversation
+                      : null,
                   icon: const Icon(Icons.add_rounded),
                   label: const Text('新对话'),
                   style: FilledButton.styleFrom(
@@ -199,8 +201,9 @@ class GlobalSidebar extends StatelessWidget {
                       'c0-recent-${conversation.conversationId}',
                     ),
                     conversation: conversation,
-                    onTap: () =>
-                        onOpenConversation(conversation.conversationId),
+                    onTap: conversationController.canChangeConversation
+                        ? () => onOpenConversation(conversation.conversationId)
+                        : null,
                     onDelete: () =>
                         _confirmDeleteConversation(context, conversation),
                   ),
@@ -307,9 +310,11 @@ class GlobalSidebar extends StatelessWidget {
                             contentPadding:
                                 const EdgeInsets.only(left: 48, right: 16),
                             conversation: conversation,
-                            onTap: () => onOpenConversation(
-                              conversation.conversationId,
-                            ),
+                            onTap: conversationController.canChangeConversation
+                                ? () => onOpenConversation(
+                                      conversation.conversationId,
+                                    )
+                                : null,
                             onDelete: () => _confirmDeleteConversation(
                               context,
                               conversation,
@@ -396,7 +401,7 @@ class _ConversationTile extends StatelessWidget {
   });
 
   final Conversation conversation;
-  final VoidCallback onTap;
+  final VoidCallback? onTap;
   final VoidCallback onDelete;
   final EdgeInsetsGeometry? contentPadding;
 

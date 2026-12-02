@@ -222,6 +222,10 @@ ConversationScope
 - Clicking New Conversation creates only a transient draft. The first valid
   User Message atomically persists the Conversation, Message, and selected File
   relations.
+- A send binds its draft or persisted Conversation, scope, attachments and
+  per-turn file approval when the user presses Send. From the settings check
+  through generation, the header and Sidebar keep that selection fixed.
+  Browsing the File Library and expanding a Learning Space remain available.
 - Explicit File attachments are separate from conversation scope and from
   Project/Folder membership. Bank attachments remain deferred until stable Bank
   identity exists.

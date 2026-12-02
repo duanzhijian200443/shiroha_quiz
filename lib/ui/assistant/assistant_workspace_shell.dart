@@ -152,8 +152,9 @@ class _AssistantWorkspaceShellState extends State<AssistantWorkspaceShell> {
   }
 
   Future<void> _openConversation(String conversationId) async {
-    await _conversationController.openConversation(conversationId);
-    if (!mounted || _conversationController.activeThread == null) return;
+    final opened =
+        await _conversationController.openConversation(conversationId);
+    if (!mounted || !opened) return;
     setState(() => _destination = _WorkspaceDestination.conversation);
   }
 
@@ -256,10 +257,12 @@ class _AssistantWorkspaceShellState extends State<AssistantWorkspaceShell> {
                   child: GlobalSidebar(
                     controller: _spacesController,
                     conversationController: _conversationController,
-                    onNewConversation: () => setState(() {
-                      _conversationController.startNew();
-                      _destination = _WorkspaceDestination.conversation;
-                    }),
+                    onNewConversation: () {
+                      if (_conversationController.startNew()) {
+                        setState(() =>
+                            _destination = _WorkspaceDestination.conversation);
+                      }
+                    },
                     onOpenFileLibrary: () => setState(
                       () => _destination = _WorkspaceDestination.fileLibrary,
                     ),

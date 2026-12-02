@@ -229,8 +229,8 @@ class _AssistantScreenState extends State<AssistantScreen> {
   }
 
   void _startNewConversation() {
+    if (!widget.conversationController.startNew()) return;
     if (widget.showGlobalMenu) Navigator.maybePop(context);
-    widget.conversationController.startNew();
     _composerController.clear();
   }
 
@@ -461,8 +461,12 @@ class _AssistantScreenState extends State<AssistantScreen> {
       _feedback('先写下你想问 Shiroha 的问题');
       return;
     }
-    final saved = await widget.conversationController.send(content);
-    if (saved) {
+    final controller = widget.conversationController;
+    final saved = await controller.send(content);
+    if (mounted &&
+        saved &&
+        controller == widget.conversationController &&
+        _composerController.text == content) {
       _composerController.clear();
       _scheduleScrollToLatest(force: true);
     }
@@ -557,7 +561,10 @@ class _AssistantScreenState extends State<AssistantScreen> {
             InkWell(
               key: const ValueKey<String>('u1-ux0-space-selector'),
               borderRadius: BorderRadius.circular(20),
-              onTap: _showSpacePicker,
+              onTap:
+                  conversations.isDraft && !conversations.canChangeConversation
+                      ? null
+                      : _showSpacePicker,
               child: Container(
                 padding:
                     const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
@@ -590,11 +597,9 @@ class _AssistantScreenState extends State<AssistantScreen> {
           IconButton(
             key: const ValueKey<String>('u1-ux0-new-conversation'),
             tooltip: '新对话',
-            onPressed: (conversations.hasActiveTurn ||
-                    conversations.isSending ||
-                    conversations.isMovingConversation)
-                ? null
-                : _startNewConversation,
+            onPressed: conversations.canChangeConversation
+                ? _startNewConversation
+                : null,
             icon: const Icon(Icons.add_rounded),
           ),
           const SizedBox(width: 4),
