@@ -1,11 +1,16 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shiroha_quiz/application/backup/backup_restore_gate.dart';
 import 'package:shiroha_quiz/application/retrieval/retrieval.dart';
 import 'package:shiroha_quiz/application/retrieval/retrieval_ports.dart';
 import 'package:shiroha_quiz/core/database/database_helper.dart';
 import 'package:shiroha_quiz/data/repositories/retrieval_index_repository.dart';
+import 'package:shiroha_quiz/domain/backup/backup_failure.dart';
+import 'package:shiroha_quiz/domain/backup/backup_manifest.dart';
 import 'package:shiroha_quiz/domain/retrieval/retrieval_chunk.dart';
 import 'package:shiroha_quiz/domain/source/source_ref.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+
+import 'support/retrieval_index_fixture.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -15,6 +20,164 @@ void main() {
   });
   setUp(DatabaseHelper.resetRuntimeProfileForTesting);
   tearDown(DatabaseHelper.resetRuntimeProfileForTesting);
+
+  for (final count in [0, 256, 257, 513]) {
+    test('cold build bounds runtime batches for $count chunks', () async {
+      final probe = _observeRuntime();
+      final db = await openSyntheticRetrievalDatabase();
+      addTearDown(db.close);
+      final repo = SqliteRetrievalIndexRepository();
+      final chunks = syntheticRetrievalChunks(paragraphs: count);
+      final snapshot = syntheticRetrievalSnapshot();
+      probe.reset();
+      expect(await _ensure(repo, snapshot, chunks),
+          RetrievalBuildEffect.derivedCache);
+      expect(probe.individualChunkCalls, 0);
+      expect(probe.chunkInserts, count);
+      expect(probe.chunkBatchSizes, [
+        for (var offset = 0; offset < count; offset += 256)
+          (count - offset).clamp(0, 256)
+      ]);
+      expect(probe.batchNoResults, everyElement(isTrue));
+      final rows = await db.query('retrieval_chunks', orderBy: 'ordinal');
+      expect(rows.length, count);
+      for (var i = 0; i < count; i++) {
+        final chunk = chunks[i];
+        expect(rows[i], containsPair('chunk_id', chunk.chunkId));
+        expect(rows[i], containsPair('safe_content', chunk.content));
+        expect(rows[i], containsPair('content_hash', chunk.contentHash));
+        expect(rows[i], containsPair('part_ordinal', chunk.partOrdinal));
+        expect(rows[i], containsPair('window_ordinal', chunk.windowOrdinal));
+        expect(rows[i],
+            containsPair('page_number', chunk.sourceRef.start?.pageNumber));
+        expect(rows[i],
+            containsPair('end_block_id', chunk.sourceRef.end?.blockId));
+      }
+      final before = await _search(repo, snapshot);
+      expect(before.sourceChangedFileIds, isEmpty);
+      expect(before.hits.length, count);
+      for (var i = 1; i < before.hits.length; i++) {
+        expect(before.hits[i - 1].lexicalScore,
+            greaterThanOrEqualTo(before.hits[i].lexicalScore));
+        if (before.hits[i - 1].score == before.hits[i].score) {
+          expect(before.hits[i - 1].partOrdinal,
+              lessThan(before.hits[i].partOrdinal));
+        }
+      }
+      for (final hit in before.hits) {
+        final chunk = chunks[hit.partOrdinal];
+        expect(hit.chunkId, chunk.chunkId);
+        expect(hit.content, chunk.content);
+        expect(hit.sourceRef, chunk.sourceRef);
+        expect(hit.nearestHeading, chunk.heading);
+        expect(hit.score, hit.lexicalScore);
+        expect(hit.embeddingScore, isNull);
+      }
+      probe.reset();
+      expect(await _ensure(repo, snapshot, chunks),
+          RetrievalBuildEffect.unchanged);
+      expect(probe.chunkInserts, 0);
+      if (count > 256) {
+        await db
+            .delete('retrieval_chunks', where: 'ordinal = ?', whereArgs: [256]);
+        expect(await _ensure(repo, snapshot, chunks),
+            RetrievalBuildEffect.derivedCache);
+        expect(
+            (await _search(repo, snapshot))
+                .hits
+                .map(retrievalHitValues)
+                .toList(),
+            before.hits.map(retrievalHitValues).toList());
+        expect(await _ensure(repo, snapshot, chunks),
+            RetrievalBuildEffect.unchanged);
+      }
+    });
+  }
+
+  test(
+      'later batch failure rolls back earlier chunks, FTS and head replacement',
+      () async {
+    final probe = _observeRuntime();
+    final db = await openSyntheticRetrievalDatabase();
+    addTearDown(db.close);
+    final repo = SqliteRetrievalIndexRepository();
+    final oldSnapshot = syntheticRetrievalSnapshot();
+    await _ensure(repo, oldSnapshot, syntheticRetrievalChunks(paragraphs: 2));
+    final oldRows = await _cacheRows(db);
+    final oldFts = await db.rawQuery(
+        'SELECT rowid FROM retrieval_chunks_fts WHERE retrieval_chunks_fts MATCH ? ORDER BY rowid',
+        ['"quadratic"']);
+    await db.update('parsed_artifacts', {
+      'artifact_id': 'artifact-2',
+      'revision': 2,
+      'payload_sha256': '2' * 64
+    });
+    final snapshot = syntheticRetrievalSnapshot(revision: 2);
+    final chunks = syntheticRetrievalChunks(revision: 2);
+    await db.execute(
+        '''CREATE TRIGGER synthetic_chunk_failure BEFORE INSERT ON retrieval_chunks
+      WHEN NEW.ordinal = 300 BEGIN SELECT RAISE(ABORT, 'synthetic chunk failure'); END''');
+    probe.reset();
+    await expectLater(
+        _ensure(repo, snapshot, chunks), throwsA(isA<DatabaseException>()));
+    expect(probe.chunkBatchSizes, [256, 256]);
+    expect(await _cacheRows(db), oldRows);
+    expect(
+        await db.rawQuery(
+            'SELECT rowid FROM retrieval_chunks_fts WHERE retrieval_chunks_fts MATCH ? ORDER BY rowid',
+            ['"quadratic"']),
+        oldFts);
+    expect((await _search(repo, snapshot)).hits, isEmpty);
+    final stale = await _search(repo, oldSnapshot);
+    expect(stale.hits, isEmpty);
+    expect(stale.sourceChangedFileIds, ['file-1']);
+    expect(BackupRestoreMutationGate.instance.activeMutationCount, 0);
+    await db.execute('DROP TRIGGER synthetic_chunk_failure');
+    expect(await _ensure(repo, snapshot, chunks),
+        RetrievalBuildEffect.derivedCache);
+    expect((await db.query('retrieval_index_builds')).single['artifact_id'],
+        'artifact-2');
+    expect(await db.query('retrieval_chunks'), hasLength(513));
+    expect(
+        await _ensure(repo, snapshot, chunks), RetrievalBuildEffect.unchanged);
+  });
+
+  test('one mutation lease spans all batches and drains before maintenance',
+      () async {
+    final probe = _observeRuntime();
+    final db = await openSyntheticRetrievalDatabase();
+    addTearDown(db.close);
+    final gate = BackupRestoreMutationGate.instance;
+    addTearDown(gate.exitQuiescence);
+    final repo = SqliteRetrievalIndexRepository();
+    final snapshot = syntheticRetrievalSnapshot();
+    final chunks = syntheticRetrievalChunks();
+    var drained = false;
+    Future<void>? maintenance;
+    Future<void>? queuedCheck;
+    probe.reset();
+    probe.afterChunkBatch = () {
+      expect(gate.activeMutationCount, 1);
+      expect(drained, isFalse);
+      if (maintenance != null) return;
+      maintenance = gate.enterQuiescence().then((_) => drained = true);
+      queuedCheck = expectLater(
+          _ensure(repo, snapshot, chunks),
+          throwsA(isA<BackupException>().having((error) => error.failure,
+              'failure', BackupFailure.restoreBlocked)));
+    };
+    expect(await _ensure(repo, snapshot, chunks),
+        RetrievalBuildEffect.derivedCache);
+    expect(probe.chunkBatchSizes, [256, 256, 1]);
+    await maintenance;
+    await queuedCheck;
+    expect(drained, isTrue);
+    expect(gate.activeMutationCount, 0);
+    expect(await db.query('retrieval_chunks'), hasLength(513));
+    gate.exitQuiescence();
+    expect(
+        await _ensure(repo, snapshot, chunks), RetrievalBuildEffect.unchanged);
+  });
 
   test(
       'transaction evidence reports cache creation and reuse without schema changes',
@@ -193,22 +356,45 @@ void main() {
         artifactId: 'artifact-1',
         revision: 1,
         payloadDigest: 'b' * 64);
-    final chunk = _chunk(
-        id: 'chunk-1',
-        artifact: 'artifact-1',
-        revision: 1,
-        ordinal: 0,
-        heading: '函数',
-        content: '二次函数');
-    await Future.wait([
+    final chunks = [
+      for (var i = 0; i < 513; i++)
+        _chunk(
+            id: 'chunk-$i',
+            artifact: 'artifact-1',
+            revision: 1,
+            ordinal: i,
+            heading: '函数',
+            content: '二次函数')
+    ];
+    final effects = await Future.wait([
       for (var i = 0; i < 5; i++)
-        repository.ensureBuild(
+        repository.ensureBuildWithEvidence(
             snapshot: snapshot,
             chunkerVersion: 'rag1.chunk.v1',
             lexicalProjectionVersion: 'rag1.lexical.v1',
-            chunks: [chunk])
+            chunks: chunks)
     ]);
+    expect(
+        effects.where((effect) => effect == RetrievalBuildEffect.derivedCache),
+        hasLength(1));
+    expect(effects.where((effect) => effect == RetrievalBuildEffect.unchanged),
+        hasLength(4));
     expect(await db.query('retrieval_index_builds'), hasLength(1));
+    await repository
+        .removeIndexGeneration(syntheticRetrievalSnapshot(revision: 2));
+    expect(await db.query('retrieval_chunks'), hasLength(513));
+    await repository.removeIndexGeneration(snapshot);
+    expect(await db.query('retrieval_index_heads'), isEmpty);
+    expect(
+        await db.rawQuery(
+            'SELECT rowid FROM retrieval_chunks_fts WHERE retrieval_chunks_fts MATCH ?',
+            ['"二次"']),
+        isEmpty);
+    await repository.ensureBuild(
+        snapshot: snapshot,
+        chunkerVersion: 'rag1.chunk.v1',
+        lexicalProjectionVersion: 'rag1.lexical.v1',
+        chunks: chunks);
     await repository.removeIndex('file-1');
     expect(await db.query('retrieval_chunks'), isEmpty);
     expect(
@@ -258,6 +444,39 @@ void main() {
     await db.close();
   });
 }
+
+RetrievalRuntimeProbe _observeRuntime() {
+  final probe = RetrievalRuntimeProbe();
+  databaseFactory = probe.wrap(databaseFactoryFfi);
+  addTearDown(() async {
+    await DatabaseHelper.resetRuntimeProfileForTesting();
+    databaseFactory = databaseFactoryFfi;
+  });
+  return probe;
+}
+
+Future<RetrievalBuildEffect> _ensure(SqliteRetrievalIndexRepository repo,
+        RetrievalArtifactSnapshot snapshot, List<RetrievalChunk> chunks) =>
+    repo.ensureBuildWithEvidence(
+        snapshot: snapshot,
+        chunkerVersion: 'rag1.chunk.v1',
+        lexicalProjectionVersion: 'rag1.lexical.v1',
+        chunks: chunks);
+
+Future<RetrievalIndexSearchResult> _search(SqliteRetrievalIndexRepository repo,
+        RetrievalArtifactSnapshot snapshot) =>
+    repo.search(
+        snapshots: [snapshot],
+        matchExpression: '"quadratic"',
+        limit: 1000,
+        maxHitBytes: 10000,
+        maxResultBytes: 2000000);
+
+Future<List<Object?>> _cacheRows(Database db) async => [
+      await db.query('retrieval_index_builds', orderBy: 'build_id'),
+      await db.query('retrieval_index_heads', orderBy: 'file_id'),
+      await db.query('retrieval_chunks', orderBy: 'ordinal')
+    ];
 
 RetrievalChunk _chunk(
         {required String id,

@@ -21,6 +21,7 @@ final class SqliteRetrievalIndexRepository
       : _databaseHelper = databaseHelper ?? DatabaseHelper.instance;
   final DatabaseHelper _databaseHelper;
   final Map<String, Future<void>> _ensureChains = <String, Future<void>>{};
+  static const int _chunkInsertBatchSize = 256;
 
   @override
   Future<void> ensureBuild(
@@ -169,10 +170,14 @@ final class SqliteRetrievalIndexRepository
             'chunk_digest': chunkDigest,
           },
           conflictAlgorithm: ConflictAlgorithm.abort);
+      // Bound queued SQL/arguments while retaining the outer transaction and
+      // mutation lease. Batch commit on txn does not publish a partial build;
+      // any failed insert still rolls back all batches and the head replacement.
+      var batch = txn.batch();
       for (final chunk in chunks) {
         final start = chunk.sourceRef.start;
         final end = chunk.sourceRef.end;
-        await txn.insert(
+        batch.insert(
             'retrieval_chunks',
             <String, Object?>{
               'chunk_id': chunk.chunkId,
@@ -195,7 +200,12 @@ final class SqliteRetrievalIndexRepository
               'end_reading_order': end?.readingOrder,
             },
             conflictAlgorithm: ConflictAlgorithm.abort);
+        if (batch.length == _chunkInsertBatchSize) {
+          await batch.commit(noResult: true);
+          batch = txn.batch();
+        }
       }
+      if (batch.length > 0) await batch.commit(noResult: true);
       await txn.insert('retrieval_index_heads',
           <String, Object?>{'file_id': snapshot.fileId, 'build_id': buildId},
           conflictAlgorithm: ConflictAlgorithm.replace);
