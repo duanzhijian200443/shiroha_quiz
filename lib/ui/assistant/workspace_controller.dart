@@ -117,7 +117,7 @@ class LearningSpacesController extends ChangeNotifier {
     }
   }
 
-  Future<void> attachFile(String projectId, String fileId) =>
+  Future<bool> attachFile(String projectId, String fileId) =>
       _mutateDetail(projectId, () {
         return facade.attachFile(projectId: projectId, fileId: fileId);
       });
@@ -137,7 +137,7 @@ class LearningSpacesController extends ChangeNotifier {
         return facade.detachBank(projectId: projectId, bankName: bankName);
       });
 
-  Future<void> _mutateDetail(
+  Future<bool> _mutateDetail(
     String projectId,
     Future<void> Function() action,
   ) async {
@@ -145,9 +145,11 @@ class LearningSpacesController extends ChangeNotifier {
       await action();
       await load();
       await select(projectId);
+      return true;
     } catch (_) {
       errorMessage = '无法更新关联，请稍后重试';
       notifyListeners();
+      return false;
     }
   }
 }
@@ -167,6 +169,8 @@ class FileLibraryController extends ChangeNotifier {
   LibraryFileArtifactState? artifactState;
   LibraryFileArtifactState? artifactActionFailure;
   int _detailRequest = 0;
+  int _metadataRefresh = 0;
+  int _artifactRead = 0;
   bool isArtifactBusy = false;
   bool isLoading = false;
   String query = '';
@@ -271,7 +275,7 @@ class FileLibraryController extends ChangeNotifier {
         );
       }
       await load();
-      if (selectedDetail?.file.fileId == fileId) await select(fileId);
+      await _refreshSelectedMetadata(fileId);
       return true;
     } catch (error) {
       errorMessage = _folderError(error, action: '移动');
@@ -312,8 +316,10 @@ class FileLibraryController extends ChangeNotifier {
     try {
       lastDeletionResult = await facade.deleteLibraryFile(fileId);
       if (selectedDetail?.file.fileId == fileId) {
+        ++_detailRequest;
         selectedDetail = null;
         artifactState = null;
+        artifactActionFailure = null;
       }
       await load();
       return true;
@@ -329,29 +335,50 @@ class FileLibraryController extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> select(String fileId) async {
+  bool isCurrentSelection(int request) =>
+      !_disposed && request == _detailRequest;
+
+  Future<int> select(String fileId) async {
     final request = ++_detailRequest;
     selectedDetail = null;
     artifactState = null;
     artifactActionFailure = null;
     try {
       final detail = await facade.getLibraryFileDetail(fileId);
-      if (_disposed || request != _detailRequest) return;
+      if (!isCurrentSelection(request)) return request;
       selectedDetail = detail;
       errorMessage = detail == null ? '文件已不存在' : null;
       if (detail != null) {
         await loadArtifactStatus(fileId);
-        return;
+        return request;
       }
     } catch (_) {
-      if (_disposed || request != _detailRequest) return;
+      if (!isCurrentSelection(request)) return request;
       errorMessage = '暂时无法读取文件详情，请稍后重试';
+    }
+    notifyListeners();
+    return request;
+  }
+
+  Future<void> _refreshSelectedMetadata(String fileId) async {
+    if (_disposed || selectedDetail?.file.fileId != fileId) return;
+    final selection = _detailRequest;
+    final refresh = ++_metadataRefresh;
+    final detail = await facade.getLibraryFileDetail(fileId);
+    if (!isCurrentSelection(selection) || refresh != _metadataRefresh) return;
+    selectedDetail = detail;
+    if (detail == null) {
+      ++_detailRequest;
+      artifactState = null;
+      artifactActionFailure = null;
+      errorMessage = '文件已不存在';
     }
     notifyListeners();
   }
 
   Future<void> loadArtifactStatus(String fileId) async {
-    final request = ++_detailRequest;
+    final selection = _detailRequest;
+    final read = ++_artifactRead;
     artifactActionFailure = null;
     artifactState = null;
     notifyListeners();
@@ -364,7 +391,7 @@ class FileLibraryController extends ChangeNotifier {
         errorMessage: '暂时无法读取解析状态，请稍后重试',
       );
     }
-    if (_disposed || request != _detailRequest) return;
+    if (!isCurrentSelection(selection) || read != _artifactRead) return;
     artifactState = state;
     notifyListeners();
   }
@@ -395,12 +422,15 @@ class FileLibraryController extends ChangeNotifier {
           : useOcr
               ? await facade.ensureLibraryFileOcrPdf(fileId)
               : await facade.ensureLibraryFileParsed(fileId);
-      if (!_disposed && request == _detailRequest) {
-        if (result.status == LibraryFileArtifactStatus.available) {
-          artifactState = result;
-        } else {
-          artifactActionFailure = result;
-        }
+      if (!isCurrentSelection(request)) {
+        return const LibraryFileArtifactState(
+            status: LibraryFileArtifactStatus.unavailable);
+      }
+      if (result.status == LibraryFileArtifactStatus.available) {
+        ++_artifactRead;
+        artifactState = result;
+      } else {
+        artifactActionFailure = result;
       }
       return result;
     } catch (_) {
@@ -408,7 +438,7 @@ class FileLibraryController extends ChangeNotifier {
         status: LibraryFileArtifactStatus.failed,
         errorMessage: useOcr ? '文件 OCR 解析失败，请稍后重试。' : '文件解析遇到错误，请稍后重试',
       );
-      if (!_disposed && request == _detailRequest) {
+      if (isCurrentSelection(request)) {
         artifactActionFailure = result;
       }
       return result;
@@ -448,7 +478,7 @@ class FileLibraryController extends ChangeNotifier {
         await facade.detachFile(projectId: projectId, fileId: fileId);
       }
       await load();
-      await select(fileId);
+      await _refreshSelectedMetadata(fileId);
     } catch (_) {
       errorMessage = '无法更新文件关联，请稍后重试';
       notifyListeners();

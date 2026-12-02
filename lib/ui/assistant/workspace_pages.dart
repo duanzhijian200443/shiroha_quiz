@@ -440,16 +440,17 @@ class _FileLibraryContentState extends State<_FileLibraryContent> {
   }
 
   Future<void> _openFile(BuildContext context, String fileId) async {
-    await controller.select(fileId);
+    final library = controller;
+    final request = await library.select(fileId);
     if (!context.mounted ||
-        (controller.selectedDetail == null &&
-            controller.errorMessage == null)) {
+        !identical(library, controller) ||
+        !library.isCurrentSelection(request) ||
+        ModalRoute.of(context)?.isCurrent != true) {
       return;
     }
     await Navigator.of(context).push(
       MaterialPageRoute<void>(
-        builder: (_) =>
-            _FileDetailScreen(controller: controller, fileId: fileId),
+        builder: (_) => _FileDetailScreen(controller: library, fileId: fileId),
       ),
     );
   }
@@ -829,14 +830,19 @@ class _LearningSpaceHomeWorkspaceState
           children: [
             const ListTile(title: Text('添加文件')),
             Flexible(
-                child: FutureBuilder<List<LibraryFileSummary>>(
+                child: FutureBuilder<List<LibraryFileSummary>?>(
               future: candidates,
               builder: (context, snapshot) {
                 if (snapshot.hasError) {
                   return const ListTile(title: Text('无法读取可添加的文件，请稍后重试'));
                 }
+                if (snapshot.connectionState != ConnectionState.done) {
+                  return const LinearProgressIndicator();
+                }
                 final files = snapshot.data;
-                if (files == null) return const LinearProgressIndicator();
+                if (files == null) {
+                  return const ListTile(title: Text('学习空间已不存在'));
+                }
                 if (files.isEmpty) {
                   return const ListTile(title: Text('没有可添加的文件'));
                 }
@@ -858,7 +864,10 @@ class _LearningSpaceHomeWorkspaceState
       ),
     );
     if (!mounted || widget.projectId != projectId || fileId == null) return;
-    await widget.controller.attachFile(projectId, fileId);
+    final attached = await widget.controller.attachFile(projectId, fileId);
+    if (mounted && widget.projectId == projectId && !attached) {
+      _feedback(context, '未能添加文件，请确认文件和学习空间仍然存在后重试');
+    }
   }
 
   Future<void> _addBank(LearningSpaceDetail detail) async {

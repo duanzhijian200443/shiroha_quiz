@@ -143,11 +143,13 @@ final class U1WorkspaceFacade {
     }
   }
 
-  Future<List<LibraryFileSummary>> listAttachableLibraryFiles(
+  /// Returns null if the target space disappeared while reading its candidates.
+  Future<List<LibraryFileSummary>?> listAttachableLibraryFiles(
       String projectId) async {
+    final files = await listLibraryFiles();
     final attached =
         (await _projectService.listProjectFileIds(projectId)).toSet();
-    final files = await listLibraryFiles();
+    if (await _projectService.getProject(projectId) == null) return null;
     return List.unmodifiable(
         files.where((file) => !attached.contains(file.fileId)));
   }

@@ -34,13 +34,17 @@ LibraryFile _pdfFile(String id) => LibraryFile(
     );
 
 final class _Files implements LibraryFileRepositoryPort {
+  final readGates = <String, Completer<void>>{};
   final Map<String, LibraryFile> values = <String, LibraryFile>{};
 
   @override
   Future<List<LibraryFile>> findAll() async => values.values.toList();
 
   @override
-  Future<LibraryFile?> findById(String fileId) async => values[fileId];
+  Future<LibraryFile?> findById(String fileId) async {
+    await readGates[fileId]?.future;
+    return values[fileId];
+  }
 
   @override
   Future<void> save(LibraryFile file) async => values[file.fileId] = file;
@@ -69,12 +73,29 @@ final class _Folders extends Fake implements LibraryFolderRepositoryPort {
 }
 
 final class _Projects extends Fake implements ProjectRepository {
+  Project? project;
+  final attached = <String>{};
+
   @override
-  Future<List<Project>> listProjects() async => const <Project>[];
+  Future<List<Project>> listProjects() async =>
+      [if (project case final space?) space];
+
+  @override
+  Future<List<String>> listProjectFileIds(String projectId) async =>
+      attached.toList();
+
+  @override
+  Future<List<String>> listProjectBankNames(String projectId) async => [];
 
   @override
   Future<List<String>> listProjectIdsForFile(String fileId) async =>
-      const <String>[];
+      [if (attached.contains(fileId)) project!.projectId];
+
+  @override
+  Future<void> attachFile(
+      {required String projectId, required String fileId}) async {
+    attached.add(fileId);
+  }
 }
 
 final class _Questions extends Fake implements StudyQuestionQueryPort {
@@ -96,6 +117,7 @@ final class _Metrics extends Fake implements StudyMetricsQueryPort {}
 final class _RecordingLifecycle implements ParsedArtifactLifecyclePort {
   final Map<String, ParsedArtifactSnapshot> artifacts =
       <String, ParsedArtifactSnapshot>{};
+  final statusGates = <String, Completer<void>>{};
   int autoCalls = 0;
   int ocrCalls = 0;
   int ensureCalls = 0;
@@ -107,6 +129,7 @@ final class _RecordingLifecycle implements ParsedArtifactLifecyclePort {
 
   @override
   Future<ParsedArtifactSnapshot> getCurrentArtifact(String fileId) async {
+    await statusGates[fileId]?.future;
     final artifact = artifacts[fileId];
     if (artifact == null) {
       throw const ParsedArtifactLifecycleException(
@@ -195,16 +218,18 @@ final class _RecordingLifecycle implements ParsedArtifactLifecyclePort {
 
 void main() {
   late _Files files;
+  late _Projects projects;
   late _RecordingLifecycle lifecycle;
   late U1WorkspaceFacade facade;
   late FileLibraryController controller;
 
   setUp(() {
     files = _Files();
+    projects = _Projects();
     lifecycle = _RecordingLifecycle();
     facade = U1WorkspaceFacade(
       projectService: ProjectService(
-        repository: _Projects(),
+        repository: projects,
         projectIdFactory: () => 'proj',
       ),
       fileRepository: files,
@@ -316,6 +341,142 @@ void main() {
     expect(lifecycle.ensureCalls, 0);
     expect(find.textContaining('revision 8'), findsOneWidget);
   });
+
+  for (final slowRead in ['metadata', 'artifact']) {
+    testWidgets(
+        'late $slowRead selection cannot cover a newer file or add a route',
+        (tester) async {
+      files.values['slow'] = _pdfFile('slow');
+      files.values['fast'] = _pdfFile('fast');
+      final gate = Completer<void>();
+      (slowRead == 'metadata'
+          ? files.readGates
+          : lifecycle.statusGates)['slow'] = gate;
+
+      await controller.load();
+      await tester.pumpWidget(buildApp('slow'));
+      await tester.tap(find.byKey(const ValueKey('u1-ux01-file-slow')));
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('u1-ux01-file-fast')));
+      await tester.pumpAndSettle();
+      expect(find.text('文件详情'), findsOneWidget);
+      expect(find.text('fast.pdf'), findsOneWidget);
+
+      gate.complete();
+      await tester.pumpAndSettle();
+      expect(find.text('fast.pdf'), findsOneWidget);
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('u1-ux01-file-slow')), findsOneWidget);
+      expect(find.text('文件详情'), findsNothing);
+    });
+  }
+
+  testWidgets('an old file parse cannot offer OCR on the new detail',
+      (tester) async {
+    files.values['slow'] = _pdfFile('slow');
+    files.values['fast'] = _pdfFile('fast');
+    lifecycle.deterministicError = const ParsedArtifactLifecycleException(
+      ParsedArtifactLifecycleFailure.sourceUnavailable,
+    );
+    final gate = lifecycle.ensureGate = Completer<void>();
+    await controller.load();
+    await tester.pumpWidget(buildApp('slow'));
+    await tester.tap(find.byKey(const ValueKey('u1-ux01-file-slow')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('file-detail-parse-button')));
+    await tester.pump();
+    expect(controller.isArtifactBusy, isTrue);
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('u1-ux01-file-fast')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(
+        find.descendant(
+            of: find.widgetWithText(ListTile, '名称'),
+            matching: find.text('fast.pdf')),
+        findsOneWidget);
+    gate.complete();
+    await tester.pumpAndSettle();
+    expect(controller.artifactActionFailure, isNull);
+    expect(find.text('尚未解析文件内容'), findsOneWidget);
+    expect(find.text('使用 OCR 识别'), findsNothing);
+    expect(find.byType(AlertDialog), findsNothing);
+    expect(lifecycle.ocrCalls, 0);
+  });
+
+  for (final operation in [
+    'first parse',
+    'reparse',
+    'OCR recommendation',
+    'confirmed OCR'
+  ]) {
+    testWidgets('file relation refresh preserves running $operation',
+        (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1100, 1100));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      projects.project = Project(
+          projectId: 'proj',
+          displayName: '测试空间',
+          createdAt: DateTime.utc(2025));
+      final firstParse = operation == 'first parse';
+      final recommendsOcr = operation == 'OCR recommendation';
+      final confirmedOcr = operation == 'confirmed OCR';
+      if (!firstParse) lifecycle.seed('scan', 7);
+      if (recommendsOcr || confirmedOcr) {
+        lifecycle.deterministicError = const ParsedArtifactLifecycleException(
+            ParsedArtifactLifecycleFailure.sourceUnavailable);
+      }
+      files.values['scan'] = _pdfFile('scan');
+      await controller.load();
+      await tester.pumpWidget(buildApp('scan'));
+      await tester.tap(find.byKey(const ValueKey('u1-ux01-file-scan')));
+      await tester.pumpAndSettle();
+
+      final gate = Completer<void>();
+      if (confirmedOcr) {
+        await tapLabel(tester, '重新解析');
+        expect(lifecycle.ocrCalls, 0);
+        lifecycle.ensureGate = gate;
+        await tester.tap(find.byKey(const ValueKey('ocr-dialog-confirm')));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
+      } else {
+        lifecycle.ensureGate = gate;
+        await tester
+            .tap(find.byKey(const ValueKey('file-detail-parse-button')));
+        await tester.pump();
+      }
+      expect(controller.isArtifactBusy, isTrue);
+      final toggle = find.byKey(const ValueKey('u1-file-space-proj'));
+      await tester.tap(toggle);
+      await tester.pump();
+      expect(projects.attached, contains('scan'));
+      expect(tester.widget<SwitchListTile>(toggle).value, isTrue);
+      gate.complete();
+      await tester.pumpAndSettle();
+
+      expect(lifecycle.ensureCalls, firstParse ? 1 : 0);
+      expect(
+          lifecycle.reparseRevisions,
+          firstParse
+              ? []
+              : confirmedOcr
+                  ? [7, 7]
+                  : [7]);
+      expect(lifecycle.ocrCalls, confirmedOcr ? 1 : 0);
+      if (recommendsOcr) {
+        await tapLabel(tester, '取消');
+        expect(find.text('使用 OCR 识别'), findsOneWidget);
+        expect(find.textContaining('revision 7'), findsOneWidget);
+      } else {
+        expect(find.text('查看已解析正文'), findsOneWidget);
+        expect(find.textContaining(firstParse ? 'revision 1' : 'revision 8'),
+            findsOneWidget);
+      }
+    });
+  }
 
   testWidgets('explicit OCR confirmation replaces a corrupt PDF generation',
       (tester) async {

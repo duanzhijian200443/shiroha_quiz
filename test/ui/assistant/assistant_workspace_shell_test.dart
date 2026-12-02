@@ -197,10 +197,12 @@ ConversationService _conversationService({ConversationRepositoryPort? repo}) =>
 
 final class _Files implements LibraryFileRepositoryPort {
   bool failReads = false;
+  Completer<void>? listGate;
   final Map<String, LibraryFile> values = <String, LibraryFile>{};
 
   @override
   Future<List<LibraryFile>> findAll() async {
+    await listGate?.future;
     if (failReads) throw StateError('file read failure');
     return values.values.toList();
   }
@@ -324,6 +326,7 @@ final class _Folders extends Fake implements LibraryFolderRepositoryPort {
 
 final class _Projects extends Fake implements ProjectRepository {
   bool failReads = false;
+  late _Files library;
   final Map<String, Project> projects = <String, Project>{};
   final Map<String, Set<String>> files = <String, Set<String>>{};
   final Map<String, Set<String>> banks = <String, Set<String>>{};
@@ -372,8 +375,18 @@ final class _Projects extends Fake implements ProjectRepository {
   Future<void> attachFile({
     required String projectId,
     required String fileId,
-  }) async =>
-      files.putIfAbsent(projectId, () => <String>{}).add(fileId);
+  }) async {
+    if (!projects.containsKey(projectId)) {
+      throw const ProjectRepositoryException(
+          ProjectRepositoryFailure.projectNotFound);
+    }
+    if (!library.values.containsKey(fileId)) {
+      throw const ProjectRepositoryException(
+          ProjectRepositoryFailure.fileNotFound);
+    }
+    files.putIfAbsent(projectId, () => <String>{}).add(fileId);
+  }
+
   @override
   Future<void> detachFile({
     required String projectId,
@@ -458,6 +471,7 @@ U1WorkspaceFacade _facade({
     createdAt: DateTime.utc(2026, 8, 9),
   );
   final resolvedProjects = projects ?? _Projects();
+  resolvedProjects.library = resolvedFiles;
   final resolvedFolders = folders ?? _Folders(resolvedFiles);
   resolvedFolders.values['folder-papers'] = LibraryFolder(
     folderId: 'folder-papers',
@@ -1823,6 +1837,67 @@ void main() {
       expect(library.selectedFolderId, originalFolder);
       expect(library.files, same(originalFiles));
       expect(library.query, 'no match');
+    });
+  }
+
+  for (final change in [
+    'space removed during query',
+    'file removed before attach',
+    'space removed before attach',
+    'already attached before tap'
+  ]) {
+    testWidgets('space file picker handles $change', (tester) async {
+      final files = _Files();
+      final projects = _Projects();
+      final facade = _facade(files: files, projects: projects);
+      projects.files['project-deep']!.clear();
+      final spaces = LearningSpacesController(facade);
+      await spaces.select('project-deep');
+      await tester.pumpWidget(MaterialApp(
+          home: LearningSpaceHomeWorkspace(
+        projectId: 'project-deep',
+        controller: spaces,
+        fileController: FileLibraryController(facade),
+        onDeleted: () {},
+      )));
+      final duringQuery = change == 'space removed during query';
+      if (duringQuery) files.listGate = Completer<void>();
+      await tester.tap(find.text('添加').first);
+      await tester.pump();
+      if (duringQuery) {
+        await projects.deleteProject('project-deep');
+        files.listGate!.complete();
+      }
+      await tester.pumpAndSettle();
+      if (duringQuery) {
+        expect(find.text('学习空间已不存在'), findsOneWidget);
+        expect(find.text('notes.md'), findsNothing);
+        expect(find.text('没有可添加的文件'), findsNothing);
+        return;
+      }
+
+      final candidate = find.descendant(
+          of: find.byType(BottomSheet), matching: find.text('notes.md'));
+      expect(candidate, findsOneWidget);
+      final duplicate = change == 'already attached before tap';
+      if (duplicate) {
+        await projects.attachFile(
+            projectId: 'project-deep', fileId: 'file-notes');
+      } else if (change == 'file removed before attach') {
+        files.values.remove('file-notes');
+      } else {
+        await projects.deleteProject('project-deep');
+      }
+      await tester.tap(candidate);
+      await tester.pumpAndSettle();
+      if (duplicate) {
+        expect(projects.files['project-deep'], {'file-notes'});
+        expect(find.text('notes.md'), findsOneWidget);
+        expect(find.byType(SnackBar), findsNothing);
+      } else {
+        expect(find.text('未能添加文件，请确认文件和学习空间仍然存在后重试'), findsOneWidget);
+        expect(projects.files['project-deep'] ?? <String>{}, isEmpty);
+      }
     });
   }
 

@@ -173,6 +173,8 @@ A Learning Space:
 The Learning Space “添加文件” picker reads the global File Library and excludes
 the target space’s existing file relations. The picker leaves the Library's
 current folder, view and search intact. A failed query has its own error state.
+The picker reports a missing target space. Selecting a file uses the current
+space and file identities, and reports a failed attachment to the user.
 
 `未归类内容` is a virtual view over assets with no Learning Space relation. It
 is not a persisted Project and must not be represented as one.
