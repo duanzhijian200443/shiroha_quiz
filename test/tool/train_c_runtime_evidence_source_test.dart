@@ -6,15 +6,19 @@ import 'dart:ui' as ui;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:shiroha_quiz/application/content/content_asset_authority.dart';
+import 'package:shiroha_quiz/core/database/database_helper.dart';
 import 'package:shiroha_quiz/data/persistence/question_v2_persistence_mapper.dart';
 import 'package:shiroha_quiz/domain/assets/asset_ref.dart';
 import 'package:shiroha_quiz/domain/assets/sourced_asset_ref.dart';
+import 'package:shiroha_quiz/domain/backup/backup_failure.dart';
+import 'package:shiroha_quiz/domain/backup/backup_manifest.dart';
 import 'package:shiroha_quiz/domain/backup/backup_values.dart';
 import 'package:shiroha_quiz/domain/content/content_node.dart';
 import 'package:shiroha_quiz/domain/content/rich_content.dart';
 import 'package:shiroha_quiz/domain/question/question_draft_v2.dart';
 import 'package:shiroha_quiz/domain/source/source_ref.dart';
 import 'package:shiroha_quiz/services/backup/backup_archive_io.dart';
+import 'package:shiroha_quiz/services/backup/backup_journal_store.dart';
 import 'package:shiroha_quiz/services/backup/sha256.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
@@ -435,30 +439,36 @@ void main() {
     final manifest = await BackupArchiveIo.readManifestOnly(packagePath);
     expect(manifest.packageVersion, BackupValues.currentPackageVersion);
     expect(manifest.contentAssets, hasLength(3));
-    await runtime.contentAssetStore.deleteCandidateAssets(
-      ContentAssetCandidateLease(
-        sourceId: 'synthetic_source',
-        localAssetIds: const <String>['asset_q5', 'asset_q18', 'asset_q19'],
-      ),
-    );
-    expect(await runtime.contentAssetStore.listAssets(), isEmpty);
-    await b0.prepareRestore(packagePath);
-    await b0.commitPreparedRestore();
-    final restore = await _capture(runtime);
-    expect(restore.equivalentTo(commit), isTrue);
-    expect(await runtime.contentAssetStore.listAssets(), hasLength(3));
-    for (final assetId in const <String>[
-      'asset_q5',
-      'asset_q18',
-      'asset_q19',
-    ]) {
-      await _expectDecodable(
-        runtime.contentAssetStore.readAssetBytes(
+    // The real TRAIN C B0 phase restores into a separate blank owned root.
+    // In this test both compositions share the process-wide SQLite binding.
+    var target = await TrainCIsolatedRuntime.create();
+    final TrainCRuntimeCheckpoint restore;
+    try {
+      expect(p.equals(target.root.path, runtime.root.path), isFalse);
+      await DatabaseHelper.resetRuntimeProfileForTesting();
+      await target.open();
+      expect((await target.verifyBlankStore()).passed, isTrue);
+      final restorePort = target.buildBackupRuntime();
+      await restorePort.prepareRestore(packagePath);
+      await restorePort.commitPreparedRestore();
+      target = await target.reopenFresh();
+      restore = await _capture(target);
+      expect(await target.contentAssetStore.listAssets(), hasLength(3));
+      for (final assetId in const ['asset_q5', 'asset_q18', 'asset_q19']) {
+        await _expectDecodable(target.contentAssetStore.readAssetBytes(
           sourceId: 'synthetic_source',
           localAssetId: assetId,
-        )!,
-      );
+        )!);
+      }
+    } finally {
+      await target.dispose();
     }
+    await databaseFactory.setDatabasesPath(runtime.dbDirectory.path);
+    DatabaseHelper.configureRuntimeProfile(DatabaseRuntimeProfile.explicitFile,
+        databasePath: runtime.dbDirectory.path);
+    await runtime.reopen();
+    expect((await _capture(runtime)).equivalentTo(restart), isTrue);
+    expect(restore.equivalentTo(commit), isTrue);
 
     final reviewed = _reviewedForCurrentHead();
     final source = TrainCRuntimeEvidenceSource(
@@ -846,6 +856,37 @@ void main() {
     );
     expect(result.schemaValid, isFalse);
     expect(result.evidence['failureCode'], 'TRAIN_C_IMAGE_CLOSURE_FAILURE');
+  });
+
+  test('B0 refuses an incomplete TRAIN C rollback baseline before swapping',
+      () async {
+    await _seedTwentyTwo(runtime);
+    final db = await runtime.database;
+    final rowsBefore =
+        await db.query('question_v2_payloads', orderBy: 'question_id');
+    final package = p.join(runtime.exportDirectory.path, 'complete.shiroha');
+    final b0 = runtime.buildBackupRuntime();
+    await b0.exportTo(package);
+    await runtime.contentAssetStore.deleteCandidateAssets(
+      ContentAssetCandidateLease(
+        sourceId: 'synthetic_source',
+        localAssetIds: const <String>['asset_q5', 'asset_q18', 'asset_q19'],
+      ),
+    );
+    expect(await runtime.contentAssetStore.listAssets(), isEmpty);
+    await b0.prepareRestore(package);
+    final liveDigest = sha256Hex(await File(db.path).readAsBytes());
+    await expectLater(
+        b0.commitPreparedRestore(),
+        throwsA(isA<BackupException>().having((e) => e.failure,
+            'incomplete rollback baseline', BackupFailure.integrityMismatch)));
+    expect(sha256Hex(await File(db.path).readAsBytes()), liveDigest);
+    expect(await BackupJournalStore(keyRoot: runtime.restoreDirectory).read(),
+        isNull);
+    expect(await db.query('questions'), hasLength(22));
+    expect(await db.query('question_v2_payloads', orderBy: 'question_id'),
+        rowsBefore);
+    expect(await runtime.contentAssetStore.listAssets(), isEmpty);
   });
 
   test('missing managed bytes fail closed', () async {
