@@ -42,7 +42,9 @@ Loaded history is built lazily, retaining chronological visual order: title,
 older-history entry, messages, transient reply and artifact/status cards. Short
 conversations retain their top alignment. Loading an earlier page preserves the
 visible message anchor, and growing transient output does not pull a reader away
-from older messages. Following the latest reply remains a presentation choice.
+from older messages. This anchor also survives the successful transient-to-history
+projection, including a reply taller than the viewport. Following the latest
+reply remains a presentation choice.
 
 Pure text deltas update only the transient reply's listener; the first delta's
 phase change and tool, Web, artifact and terminal state still notify the main

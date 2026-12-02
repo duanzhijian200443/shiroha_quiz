@@ -694,6 +694,10 @@ class _AssistantScreenState extends State<AssistantScreen> {
       return const Center(child: CircularProgressIndicator());
     }
     final messages = active?.messages ?? const <ConversationMessage>[];
+    // Keep the newest two persisted messages next to the transient reply so its
+    // successful projection is measured together, including replies taller
+    // than the viewport. The rest of the history remains lazy.
+    final historyCount = messages.length > 2 ? messages.length - 2 : 0;
     final header = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -849,33 +853,32 @@ class _AssistantScreenState extends State<AssistantScreen> {
               SliverPadding(
                 padding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
                 sliver: AssistantTailAnchor(
+                  key: ValueKey(active?.conversation.conversationId),
                   preserveAnchor: () => !_followLatest,
-                  child: SliverToBoxAdapter(child: tail),
+                  tail: tail,
+                  recentMessages: [
+                    for (var index = historyCount;
+                        index < messages.length;
+                        index++)
+                      _buildMessageItem(messages[index]),
+                  ],
                 ),
               ),
               SliverPadding(
                 padding: const EdgeInsets.symmetric(horizontal: 20),
                 sliver: SliverList.builder(
-                  itemCount: messages.length,
+                  itemCount: historyCount,
                   findChildIndexCallback: (key) {
                     if (key is! ValueKey<String>) return null;
                     final index = messages.indexWhere(
                       (message) => message.messageId == key.value,
                     );
-                    return index < 0 ? null : messages.length - index - 1;
+                    return index < 0 || index >= historyCount
+                        ? null
+                        : historyCount - index - 1;
                   },
-                  itemBuilder: (context, index) {
-                    final message = messages[messages.length - index - 1];
-                    assert(() {
-                      AssistantScreen.debugOnMessageItemCreated?.call();
-                      return true;
-                    }());
-                    return Padding(
-                      key: ValueKey<String>(message.messageId),
-                      padding: const EdgeInsets.only(bottom: 12),
-                      child: _MessageBubble(message: message),
-                    );
-                  },
+                  itemBuilder: (context, index) =>
+                      _buildMessageItem(messages[historyCount - index - 1]),
                 ),
               ),
               SliverPadding(
@@ -886,6 +889,18 @@ class _AssistantScreenState extends State<AssistantScreen> {
           ),
         ),
       ),
+    );
+  }
+
+  Widget _buildMessageItem(ConversationMessage message) {
+    assert(() {
+      AssistantScreen.debugOnMessageItemCreated?.call();
+      return true;
+    }());
+    return Padding(
+      key: ValueKey<String>(message.messageId),
+      padding: const EdgeInsets.only(bottom: 12),
+      child: _MessageBubble(message: message),
     );
   }
 

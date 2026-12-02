@@ -680,7 +680,106 @@ Finder _visibleHistory(WidgetTester tester) {
   }).first;
 }
 
+Future<void> _pumpProjectedSuccess(
+  WidgetTester tester,
+  ConversationController controller, {
+  required int count,
+  required String lastMessageId,
+}) async {
+  for (var frame = 0; frame < 8; frame++) {
+    // Result projection awaits stream cancellation, not just a scheduled frame.
+    await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+    await tester.pump();
+    if (controller.turnPhase == AssistantTurnPhase.idle &&
+        controller.activeThread!.messages.length == count) {
+      break;
+    }
+  }
+  await tester.pumpAndSettle();
+  expect(controller.turnPhase, AssistantTurnPhase.idle);
+  expect(controller.hasActiveTurn, isFalse);
+  expect(controller.isSending, isFalse);
+  expect(controller.transientAssistantText, isEmpty);
+  expect(controller.activeThread!.messages, hasLength(count));
+  expect(controller.activeThread!.messages.last.messageId, lastMessageId);
+  expect(find.byKey(const ValueKey<String>('a0-transient-assistant')),
+      findsNothing);
+}
+
 void main() {
+  for (final historyCount in [1, 30]) {
+    for (final followLatest in [false, true]) {
+      testWidgets(
+          'long transient terminal: history=$historyCount follow=$followLatest',
+          (tester) async {
+        await tester.binding.setSurfaceSize(const Size(1300, 800));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        final facade = _facade();
+        final turn = _UiTurnHarness();
+        final controller = ConversationController(
+            _conversationService(repo: _MemoryConversations()),
+            agentSettingsService: _agentSettingsService(),
+            startAgentTurn: turn.start);
+        final spaces = LearningSpacesController(facade);
+        final files = FileLibraryController(facade);
+        addTearDown(controller.dispose);
+        addTearDown(spaces.dispose);
+        addTearDown(files.dispose);
+        await controller.send('synthetic');
+        controller.activeThread = _syntheticHistory(historyCount);
+        await tester.pumpWidget(MaterialApp(
+            home: AssistantScreen(
+                spacesController: spaces,
+                fileController: files,
+                conversationController: controller,
+                showGlobalMenu: false)));
+        final text = List.generate(100, (i) => 'Synthetic line $i').join('\n');
+        turn.events.add(AgentTurnTextDelta(text));
+        await tester.pumpAndSettle();
+        if (!followLatest) {
+          await tester.drag(_timeline, const Offset(0, 440));
+          await tester.pumpAndSettle();
+        }
+        final transient =
+            find.byKey(const ValueKey<String>('a0-transient-assistant'));
+        final before = tester
+            .getTopLeft(find.descendant(
+                of: transient, matching: find.byType(AssistantContentRenderer)))
+            .dy;
+        final pixels = _timelinePosition(tester).pixels;
+        expect(pixels, followLatest ? 0 : greaterThan(120));
+        turn.complete(AgentTurnSuccess(
+            assistantMessage: ConversationMessage(
+                messageId: 'history-${historyCount + 1}',
+                conversationId: 'conversation-test',
+                sequence: historyCount + 1,
+                role: ConversationMessageRole.assistant,
+                content: text,
+                createdAt: DateTime.utc(2026))));
+        await _pumpProjectedSuccess(tester, controller,
+            count: historyCount + 1,
+            lastMessageId: 'history-${historyCount + 1}');
+        debugPrint(
+            'TERMINAL_ANCHOR beforeY=$before beforePixels=$pixels afterPixels=${_timelinePosition(tester).pixels} phase=${controller.turnPhase} count=${controller.activeThread!.messages.length}');
+        final persisted = find
+            .byKey(ValueKey<String>('c0-message-history-${historyCount + 1}'));
+        final after = tester
+            .getTopLeft(find.descendant(
+                of: persisted, matching: find.byType(AssistantContentRenderer)))
+            .dy;
+        debugPrint(
+            'TERMINAL_ANCHOR beforeY=$before afterY=$after beforePixels=$pixels afterPixels=${_timelinePosition(tester).pixels}');
+        expect(controller.activeThread!.messages.last.content, text);
+        if (followLatest) {
+          expect(_timelinePosition(tester).extentBefore, 0);
+        } else {
+          expect(after, closeTo(before, 1));
+          expect(_timelinePosition(tester).extentBefore, greaterThan(120));
+        }
+        await tester.pumpWidget(const SizedBox.shrink());
+      });
+    }
+  }
   testWidgets('1000 histories build lazily and pure deltas rebuild no history',
       (tester) async {
     await tester.binding.setSurfaceSize(const Size(1300, 800));
@@ -942,7 +1041,10 @@ void main() {
       content: finalText,
       createdAt: DateTime.utc(2026),
     )));
-    await tester.pumpAndSettle();
+    await _pumpProjectedSuccess(tester, controller,
+        count: 81, lastMessageId: 'history-81');
+    debugPrint(
+        'TERMINAL_HISTORY_ANCHOR beforeY=$originalY afterY=${tester.getTopLeft(anchor).dy}');
     expect(tester.getTopLeft(anchor).dy, closeTo(originalY, 1));
     await tester.scrollUntilVisible(find.text('Synthetic history'), 600,
         scrollable:
