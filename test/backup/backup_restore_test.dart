@@ -10,8 +10,10 @@ import 'package:shiroha_quiz/application/backup/backup_restore_coordinator.dart'
 import 'package:shiroha_quiz/application/backup/backup_restore_gate.dart';
 import 'package:shiroha_quiz/application/projects/project_service.dart';
 import 'package:shiroha_quiz/core/database/database_helper.dart';
+import 'package:shiroha_quiz/core/database/study_activity_v30_schema.dart';
 import 'package:shiroha_quiz/core/observability/trace_context.dart';
 import 'package:shiroha_quiz/data/repositories/backup_database_authority.dart';
+import 'package:shiroha_quiz/data/repositories/backup_recovery_schema_inspection.dart';
 import 'package:shiroha_quiz/data/repositories/backup_snapshot_repository.dart';
 import 'package:shiroha_quiz/data/repositories/import_task_repository.dart';
 import 'package:shiroha_quiz/data/repositories/project_repository.dart';
@@ -293,6 +295,236 @@ void main() {
       (await (await helper.database).query('questions', orderBy: 'id'))
           .map((q) => q['id'])
           .toList();
+
+  test('PREPARED rejects an inconsistent original before touching LIVE',
+      () async {
+    final package = await exportPackage();
+    final db = await helper.database;
+    await db.insert('questions',
+        {...(await db.query('questions')).single, 'id': 'old-only'});
+    final live = storage.resolveManagedFile('library/file-1');
+    final wrong = List.filled(await live.length(), 42);
+    await live.writeAsBytes(wrong, flush: true);
+    var prepared = false;
+    var swapped = false;
+    final coordinator = BackupRestoreCoordinator(
+        operations: runtime(
+            faults: _Faults(
+      onPrepared: () async {
+        prepared = true;
+      },
+      onDbReplaced: () async {
+        swapped = true;
+        throw const FileSystemException('swap');
+      },
+    )));
+    await coordinator.prepareRestore(package);
+    final dbPath = await helper.getProductionDatabasePath();
+    final before = BackupFilesystem.sha256File(dbPath);
+    await expectLater(
+        coordinator.commitPreparedRestore(),
+        throwsA(isA<BackupException>().having((e) => e.failure,
+            'unusable rollback', BackupFailure.integrityMismatch)));
+    expect(prepared, isFalse);
+    expect(swapped, isFalse);
+    expect(await BackupJournalStore(keyRoot: restoreRoot).read(), isNull);
+    expect(BackupFilesystem.sha256File(dbPath), before);
+    expect(await questionIds(), ['old-only', 'q-1']);
+    expect(await live.readAsBytes(), wrong);
+    expect(BackupRestoreMutationGate.instance.isMaintenance, isFalse);
+    await coordinator.cancelPreparedRestore();
+  });
+
+  for (final (table, column) in [
+    ('library_files', 'display_name'),
+    ('study_activity_sessions', 'started_at_utc_ms'),
+    ('question_v2_payloads', 'payload_json'),
+  ]) {
+    test('COMMITTED recovers a confirmed current-schema mismatch in $table',
+        () async {
+      final store = await retainedCommit();
+      await (await helper.database).execute(
+          'ALTER TABLE $table RENAME COLUMN $column TO unexpected_column');
+      await helper.close();
+      final result = await runtime().recoverStartupIfNeeded();
+      expect(result.blocked, isFalse);
+      expect(result.recoveredJournalState, RestoreJournalState.rolledBack);
+      expect(await questionIds(), ['before-restore-only', 'q-1']);
+      final columns =
+          await (await helper.database).rawQuery('PRAGMA table_info($table)');
+      expect(columns.map((row) => row['name']), contains(column));
+      expect(await store.read(), isNull);
+    });
+  }
+
+  test('COMMITTED retains LIVE after an inconclusive write probe', () async {
+    final store = await retainedCommit();
+    final owner = (await store.read())!;
+    final db = await helper.database;
+    await db
+        .execute("""CREATE TRIGGER block_inspection BEFORE INSERT ON questions
+      WHEN NEW.id LIKE 'r6b_v15_probe_parent_%'
+      BEGIN SELECT RAISE(ABORT, 'probe unavailable'); END""");
+    await helper.close();
+    final result = await runtime().recoverStartupIfNeeded();
+    expect(result.blocked, isTrue);
+    expect(result.failure, BackupFailure.storageUnavailable);
+    expect((await store.read())!.encode(), owner.encode());
+    final raw = await databaseFactory.openDatabase(
+        await helper.getProductionDatabasePath(),
+        options: OpenDatabaseOptions(singleInstance: false));
+    try {
+      expect(
+          await raw.query('questions',
+              where: 'id=?', whereArgs: ['after-restore-only']),
+          hasLength(1));
+      await raw.execute('DROP TRIGGER block_inspection');
+    } finally {
+      await raw.close();
+    }
+    expect((await runtime().recoverStartupIfNeeded()).blocked, isFalse);
+    expect(await questionIds(), ['after-restore-only', 'q-1']);
+    expect(await store.read(), isNull);
+  });
+
+  test('a schema owner that redacts SQLITE_BUSY cannot authorize replacement',
+      () async {
+    final path = await helper.getProductionDatabasePath();
+    await helper.close();
+    final reader = await databaseFactory.openDatabase(path,
+        options: OpenDatabaseOptions(singleInstance: false));
+    final locker = await databaseFactory.openDatabase(path,
+        options: OpenDatabaseOptions(singleInstance: false));
+    try {
+      await locker.rawQuery('PRAGMA journal_mode=DELETE');
+      await locker.execute('BEGIN EXCLUSIVE');
+      try {
+        await expectLater(validateStudyActivityV30Schema(reader),
+            throwsA(isA<StudyActivitySchemaException>()));
+        await expectLater(
+            BackupRecoverySchemaInspection(reader)
+                .inspect(validateStudyActivityV30Schema),
+            throwsA(isA<BackupException>().having((e) => e.failure,
+                'read unavailable', BackupFailure.storageUnavailable)));
+      } finally {
+        await locker.execute('ROLLBACK');
+      }
+      await BackupRecoverySchemaInspection(reader)
+          .inspect(validateStudyActivityV30Schema);
+    } finally {
+      await locker.close();
+      await reader.close();
+    }
+  });
+
+  test(
+      'COMMITTED retains an unsupported future schema for a compatible runtime',
+      () async {
+    final store = await retainedCommit();
+    final owner = (await store.read())!;
+    await (await helper.database)
+        .setVersion(DatabaseHelper.databaseVersion + 1);
+    await helper.close();
+    final path = await helper.getProductionDatabasePath();
+    final before = BackupFilesystem.sha256File(path);
+    final result = await runtime().recoverStartupIfNeeded();
+    expect(result.blocked, isTrue);
+    expect(result.failure, BackupFailure.unsupportedSchemaVersion);
+    expect((await store.read())!.encode(), owner.encode());
+    expect(BackupFilesystem.sha256File(path), before);
+  });
+
+  Future<Database> lockRollback(BackupJournalStore store) async {
+    final journal = (await store.read())!;
+    final path = p.join(store.resolveKey(journal.rollbackDbKey),
+        DatabaseHelper.databaseFileName);
+    final locker = await databaseFactory.openDatabase(path,
+        options: OpenDatabaseOptions(singleInstance: false));
+    await locker.execute('BEGIN EXCLUSIVE');
+    return locker;
+  }
+
+  for (final phase in [
+    RestoreJournalState.swapping,
+    RestoreJournalState.rollingBack
+  ]) {
+    test('startup retries a locked rollback database from ${phase.wireName}',
+        () async {
+      final package = await exportPackage();
+      await mutateLive();
+      final crashing = runtime(
+          faults: _Faults(
+              onDbReplaced: () async {
+                if (phase == RestoreJournalState.swapping) {
+                  throw const BackupCrashSimulation();
+                }
+                throw const FileSystemException('swap');
+              },
+              onBeforeRollbackDb: () async =>
+                  throw const BackupCrashSimulation()));
+      await crashing.prepareRestore(package);
+      await expectLater(crashing.commitPreparedRestore(),
+          throwsA(isA<BackupCrashSimulation>()));
+      final store = BackupJournalStore(keyRoot: restoreRoot);
+      final original = (await store.read())!;
+      expect(original.state, phase);
+      final path = await helper.getProductionDatabasePath();
+      final dbBefore = BackupFilesystem.sha256File(path);
+      final locker = await lockRollback(store);
+      try {
+        if (phase == RestoreJournalState.rollingBack) {
+          await locker.rawUpdate(
+              'UPDATE library_files SET display_name=?', ['pending']);
+        }
+        final result = await runtime().recoverStartupIfNeeded();
+        expect(result.blocked, isTrue);
+        expect(result.failure, BackupFailure.storageUnavailable);
+        expect((await store.read())!.encode(), original.encode());
+        expect(BackupFilesystem.sha256File(path), dbBefore);
+      } finally {
+        await locker.execute('ROLLBACK');
+        await locker.close();
+      }
+      final retry = await runtime().recoverStartupIfNeeded();
+      expect(retry.blocked, isFalse);
+      expect(retry.recoveredJournalState, RestoreJournalState.rolledBack);
+      expect(await store.read(), isNull);
+      await expectLiveMutated();
+    });
+  }
+
+  test('an in-process swap failure with locked rollback isolates until restart',
+      () async {
+    final package = await exportPackage();
+    await mutateLive();
+    final store = BackupJournalStore(keyRoot: restoreRoot);
+    late Database locker;
+    final coordinator =
+        BackupRestoreCoordinator(operations: runtime(faults: _Faults(
+      onDbReplaced: () async {
+        locker = await lockRollback(store);
+        throw const FileSystemException('swap');
+      },
+    )));
+    await coordinator.prepareRestore(package);
+    try {
+      await expectLater(
+          coordinator.commitPreparedRestore(),
+          throwsA(isA<BackupException>().having((e) => e.failure,
+              'in-process rollback', BackupFailure.rollbackFailed)));
+      expect(BackupRestoreMutationGate.instance.isMaintenance, isTrue);
+      expect((await store.read())!.state, RestoreJournalState.swapping);
+    } finally {
+      await locker.execute('ROLLBACK');
+      await locker.close();
+    }
+    BackupRestoreMutationGate.resetForTesting();
+    final retry = await BackupRestoreCoordinator(operations: runtime())
+        .recoverStartupIfNeeded();
+    expect(retry.blocked, isFalse);
+    expect(await store.read(), isNull);
+    await expectLiveMutated();
+  });
 
   test('COMMITTED retains healthy locked LIVE and retries after unlock',
       () async {

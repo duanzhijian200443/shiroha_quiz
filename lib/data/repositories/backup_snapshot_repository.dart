@@ -12,6 +12,7 @@ import '../../core/database/study_activity_v30_schema.dart';
 import '../../core/database/formal_practice_v40_schema.dart';
 import '../../core/database/snapshot_receipt_v39_schema.dart';
 import 'batch_practice_backup_validator.dart';
+import 'backup_recovery_schema_inspection.dart';
 import '../../core/database/practice_confirmation_v37_schema.dart';
 import '../../core/database/import_task_v31_schema.dart';
 import '../../core/database/generated_proposal_schema.dart';
@@ -405,16 +406,18 @@ final class BackupSnapshotRepository {
           : await _databaseHelper.openPathForStagedMigration(snapshot);
       try {
         await copy.execute('PRAGMA foreign_keys = ON');
-        await DatabaseHelper.validateStagedBackupSchema(copy);
-        await _validateDurableRelations(copy);
-        return (
-          libraryFiles: await _readLibraryFiles(copy),
-          contentAssets: await _readReferencedContentAssetIdentities(copy),
-          hasLocalAssetRoots: (await copy.rawQuery(
-            'SELECT 1 FROM import_tasks UNION ALL SELECT 1 FROM parsed_artifacts LIMIT 1',
-          ))
-              .isNotEmpty,
-        );
+        return await BackupRecoverySchemaInspection(copy).inspect((db) async {
+          await DatabaseHelper.validateStagedBackupSchema(db);
+          await _validateDurableRelations(db);
+          return (
+            libraryFiles: await _readLibraryFiles(db),
+            contentAssets: await _readReferencedContentAssetIdentities(db),
+            hasLocalAssetRoots: (await db.rawQuery(
+              'SELECT 1 FROM import_tasks UNION ALL SELECT 1 FROM parsed_artifacts LIMIT 1',
+            ))
+                .isNotEmpty,
+          );
+        });
       } finally {
         await copy.close();
       }

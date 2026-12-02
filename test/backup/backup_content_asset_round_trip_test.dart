@@ -200,6 +200,17 @@ void main() {
     expect(asset.existsSync(), isFalse);
 
     await runtime.prepareRestore(packagePath);
+    await expectLater(
+        runtime.commitPreparedRestore(),
+        throwsA(isA<BackupException>().having((e) => e.failure,
+            'missing rollback asset', BackupFailure.integrityMismatch)));
+    expect(await BackupJournalStore(keyRoot: restoreRoot).read(), isNull);
+    expect(await (await helper.database).query('question_v2_payloads'),
+        hasLength(1));
+    expect(asset.existsSync(), isFalse);
+    // Remove the old reference as well, yielding a complete empty baseline.
+    // The staged package must restore both the typed question and its image.
+    await (await helper.database).delete('questions');
     final result = await runtime.commitPreparedRestore();
     expect(result.fileCount, 0);
     expect(

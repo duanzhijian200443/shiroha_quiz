@@ -586,7 +586,7 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
     final rollbackDbFile = p.join(rollbackDbPath, 'shiroha_core_v1.db');
     await _faultInjector.beforeRollbackSnapshot();
     await _snapshots.createRawConsistentSnapshot(rollbackDbFile);
-    await _database.inspectRecoveryDatabase(rollbackDbFile,
+    final inventory = await _inspectRollbackDatabase(rollbackDbFile,
         scratchDirectory: rollbackDbPath);
     await _faultInjector.beforeRollbackManagedFileCopy();
     final source =
@@ -598,6 +598,7 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
     );
     final copy =
         await BackupRollbackFiles.measure(Directory(rollbackFilesPath));
+    copy.verifyInventory(inventory);
     final dbHash = BackupFilesystem.sha256File(rollbackDbFile);
     final dbKey = _relativeKey(rollbackDbPath);
     final filesKey = _relativeKey(rollbackFilesPath);
@@ -607,6 +608,25 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
     }
     await File(p.join(rollbackDbPath, 'rollback.sha256'))
         .writeAsString(digest, flush: true);
+  }
+
+  Future<RecoveryFileInventory> _inspectRollbackDatabase(String path,
+      {required String scratchDirectory}) async {
+    // The installed VACUUM INTO copy must be self-contained. A non-empty
+    // sidecar can belong to a live writer; wait for a verifiable main file.
+    for (final suffix in ['-wal', '-journal']) {
+      try {
+        if (await File('$path$suffix').length() > 0) {
+          throw const BackupException(BackupFailure.storageUnavailable);
+        }
+      } on PathNotFoundException {
+        continue;
+      } on FileSystemException {
+        throw const BackupException(BackupFailure.storageUnavailable);
+      }
+    }
+    return _database.inspectRecoveryDatabase(path,
+        scratchDirectory: scratchDirectory);
   }
 
   Future<void> _ensureNoPendingJournal() async {
@@ -749,15 +769,22 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
     if (journal == null) {
       throw BackupException(BackupFailure.rollbackFailed, _diagnosticId());
     }
-    await _restoreRollbackOnly(
-      journal: journal,
-      journalStore: journalStore,
-      liveDbPath: liveDbPath,
-      liveManaged: liveManaged,
-      rollbackDbPath: rollbackDbPath,
-      rollbackFilesPath: rollbackFilesPath,
-      stagingPath: stagingPath,
-    );
+    try {
+      await _restoreRollbackOnly(
+        journal: journal,
+        journalStore: journalStore,
+        liveDbPath: liveDbPath,
+        liveManaged: liveManaged,
+        rollbackDbPath: rollbackDbPath,
+        rollbackFilesPath: rollbackFilesPath,
+        stagingPath: stagingPath,
+      );
+    } on BackupException catch (error) {
+      if (error.failure != BackupFailure.storageUnavailable) rethrow;
+      // The in-process swap already failed. Keep business writes blocked
+      // even when the original durable journal can be retried on restart.
+      throw BackupException(BackupFailure.rollbackFailed, _diagnosticId());
+    }
     await _cleanupBestEffort(journalStore,
         stagingPath: stagingPath,
         rollbackDbPath: rollbackDbPath,
@@ -895,18 +922,7 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
     final rollbackFile = p.join(rollbackDbPath, 'shiroha_core_v1.db');
     var installing = false;
     try {
-      // A VACUUM INTO rollback copy is self-contained. Never validate a WAL
-      // view and then install only its main file.
-      for (final suffix in ['-wal', '-journal']) {
-        try {
-          if (await File('$rollbackFile$suffix').length() > 0) {
-            throw const BackupException(BackupFailure.integrityMismatch);
-          }
-        } on PathNotFoundException {
-          continue;
-        }
-      }
-      final inventory = await _database.inspectRecoveryDatabase(rollbackFile,
+      final inventory = await _inspectRollbackDatabase(rollbackFile,
           scratchDirectory: stagingPath);
       final originals =
           await BackupRollbackFiles.measure(Directory(rollbackFilesPath));
@@ -915,8 +931,11 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
           journal.rollbackDbKey, journal.rollbackFilesKey, dbHash);
       String? witness;
       try {
-        witness = await File(p.join(rollbackDbPath, 'rollback.sha256'))
-            .readAsString();
+        final receipt = File(p.join(rollbackDbPath, 'rollback.sha256'));
+        if (await receipt.length() != digest.length) {
+          throw const BackupException(BackupFailure.integrityMismatch);
+        }
+        witness = String.fromCharCodes(await receipt.readAsBytes());
       } on PathNotFoundException {
         // Only the original private directory layout predates this receipt.
         // A missing receipt from a newer operation never downgrades its proof.
@@ -932,9 +951,9 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
       originals.verifyInventory(inventory, libraryOnly: witness == null);
       await journalStore
           .write(journal.copyWithState(RestoreJournalState.rollingBack));
-      installing = true;
       await _database.closeProduction();
       await _faultInjector.beforeRollbackDbRestore();
+      installing = true;
       for (final suffix in ['-wal', '-shm', '-journal']) {
         await _deleteIfExists(File('$liveDbPath$suffix'));
       }
@@ -971,12 +990,11 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
         }
       }
       if (!installing &&
-          journal.state == RestoreJournalState.committed &&
-          error is! PathNotFoundException &&
           !(error is BackupException &&
               (error.failure == BackupFailure.databaseInvalid ||
                   error.failure == BackupFailure.integrityMismatch))) {
-        // Neither the database nor the recovery evidence could be disproved.
+        // No LIVE rollback write started. A later startup can inspect the
+        // same inputs in COMMITTED, SWAPPING or ROLLING_BACK.
         throw const BackupException(BackupFailure.storageUnavailable);
       }
       try {

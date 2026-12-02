@@ -885,6 +885,10 @@ pre-restore DB + managed files
 - LIVE may be touched only after the staged package has been fully validated.
 - Complete rollback copies of the pre-restore DB and managed files must be
   prepared and verified before the first live mutation.
+- Before publishing `PREPARED`, the copied tree must pass the same database
+  inventory checks used for rollback. Each registered original must match its
+  size and SHA-256, and every referenced content asset must be present. Failure
+  leaves the old LIVE database and its files intact.
 - New private rollback copies retain a SHA-256 receipt bound to the operation,
   rollback keys, raw database digest and sorted managed-tree entries (relative
   identity, file size and SHA-256). Cleanup removes it with that operation's
@@ -1021,6 +1025,12 @@ PREPARED
   managed originals, transitions to `ROLLED_BACK`, and only then may normal
   startup proceed with the old state.
 
+  For both interrupted states, unavailable rollback inputs before the first
+  LIVE rollback write block this startup and retain the journal for retry.
+  If a running swap needs rollback and hits the same condition, the process
+  enters maintenance until restart. Confirmed invalid inputs or failure after
+  rollback starts replacing LIVE require terminal isolation.
+
 - `ROLLED_BACK`: startup verifies the restored old state, cleans staging and
   rollback temporary state, clears the journal, and enters normal startup with
   the old state. A cleanup failure retains this completed state for retry on
@@ -1031,7 +1041,10 @@ PREPARED
   relationships before normal reopen. Write probes and any supported
   historical migration run on a private consistent snapshot during inspection.
   A lock, access failure, unsupported version or inconclusive probe blocks
-  startup with the original journal and LIVE intact for retry. Portable scrub requirements
+  startup with the original journal and LIVE intact for retry. A schema owner
+  that successfully reads the current definition and finds a required table,
+  column or relationship malformed establishes corruption. A driver error
+  redacted by the same owner cannot establish that result. Portable scrub requirements
   apply to the staged database and its first installation. Startup preserves
   valid data created since the commit, including active or paused Activity.
   It retries cleanup, clears the journal when cleanup succeeds, and enters
