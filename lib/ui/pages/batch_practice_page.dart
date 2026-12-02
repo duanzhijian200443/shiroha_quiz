@@ -38,7 +38,6 @@ class BatchPracticePage extends StatefulWidget {
       this.initialSession,
       this.studyActivity,
       this.practiceCommands,
-      this.variantGenerator,
       required this.command});
   final String bankName;
   final int? filterType;
@@ -47,7 +46,6 @@ class BatchPracticePage extends StatefulWidget {
   final StudyActivityRouteDescriptor? studyActivity;
   final BatchPracticeCommand command;
   final PracticeCommandDependencies? practiceCommands;
-  final PracticeVariantGenerator? variantGenerator;
 
   @override
   State<BatchPracticePage> createState() => _BatchPracticePageState();
@@ -500,8 +498,7 @@ class _BatchPracticePageState extends State<BatchPracticePage>
 
   Future<void> _variant(BatchPracticeItem item, PracticeQuestionView view) =>
       _act((session) async {
-        final variant = await generatePracticeVariant(context, view,
-            generate: widget.variantGenerator);
+        final variant = await generatePracticeVariant(context, view);
         if (!mounted || _closing) return session;
         await _covered(() => Navigator.of(context).push<void>(MaterialPageRoute(
             builder: (_) => PracticePage(
@@ -548,8 +545,9 @@ class _BatchPracticePageState extends State<BatchPracticePage>
         itemBuilder: (_) => [
               PopupMenuItem(
                   value: 'variant',
-                  enabled: widget.variantGenerator != null ||
-                      AiDependenciesScope.maybeOf(context) != null,
+                  enabled: AiDependenciesScope.maybeOf(context)
+                          ?.practiceVariantPreview !=
+                      null,
                   child: const Text('生成变种题')),
               const PopupMenuItem(value: 'delete', child: Text('删除题目')),
             ]);
