@@ -5,6 +5,65 @@ import 'package:shiroha_quiz/services/import_pipeline/text_question_regionizer.d
 
 void main() {
   group('AnswerBlockMatcher Tests', () {
+    test('主观项要求明确题号，系数、小数和推导续行不产生跨题答案', () {
+      const matcher = AnswerBlockMatcher();
+      for (final line in [
+        '2x = 8',
+        '2 x = 8',
+        '2(x + 1) = 8',
+        '2.5x = 8',
+        '2．5',
+        '2:3 = 4:6',
+        '2 × 4 = 8',
+        '2A = 8',
+        '2 + 6 = 8',
+        r'2\sqrt{x} = 8',
+        '2 因为某条件成立',
+        '2. 答案：',
+      ]) {
+        final result = matcher.splitAnswerBlock(
+          '题干\n参考答案\n1A\n3. x = 4 解析：化简如下。\n$line',
+        );
+        expect(result.answers, {1: 'A', 3: 'x = 4'}, reason: line);
+      }
+    });
+
+    test('明确编号支持数学短答案，紧凑客观答案继续优先', () {
+      final result = const AnswerBlockMatcher().splitAnswerBlock('''
+题干
+参考答案
+1A
+2√
+3 ＡＤ 解析：保留客观答案。
+第4题：2x = 8
+5、2.5
+6．pH
+7. 42
+8: x + 2
+9答案：3x
+10正确答案：2
+11B，因为符合条件。
+12:3
+第13题：2:3 = 4:6
+2. 冲突短文本
+''');
+      expect(result.answers, {
+        1: 'A',
+        2: '√',
+        3: 'ＡＤ',
+        4: '2x = 8',
+        5: '2.5',
+        6: 'pH',
+        7: '42',
+        8: 'x + 2',
+        9: '3x',
+        10: '2',
+        11: 'B',
+        12: '3',
+        13: '2:3 = 4:6',
+      });
+    });
+
     test('混合答案逐行提取，保留主观项的原始大小写', () {
       for (final lineEnding in ['\n', '\r\n', '\r']) {
         final text =

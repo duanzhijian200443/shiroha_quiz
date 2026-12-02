@@ -313,6 +313,24 @@ void main() {
         ['A', 'B', '蓝色', '温度变化', '']);
   });
 
+  test('DOCX Review keeps a formula continuation out of an unanswered item',
+      () async {
+    final task = await _reviewSyntheticDocx(manager, const [
+      '1. 请选择。',
+      'A. 甲',
+      'B. 乙',
+      '2. 简述结果。',
+      '3. 求变量的值。',
+      '参考答案',
+      '1. A',
+      '3. x = 4 解析：化简如下。',
+      '2x = 8',
+    ]);
+    final rows = task.parsedData!;
+    expect(rows.map((row) => row['q_num']), ['1', '2', '3']);
+    expect(rows.map((row) => row['standard_answer']), ['A', '', 'X = 4']);
+  });
+
   test('DOCX Review prefers objective keys and rejects unsafe subjective text',
       () async {
     final task = await _reviewSyntheticDocx(manager, [
