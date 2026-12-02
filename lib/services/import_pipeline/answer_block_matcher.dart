@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 class AnswerBlockMatcher {
   const AnswerBlockMatcher();
 
@@ -6,22 +8,17 @@ class AnswerBlockMatcher {
     multiLine: true,
   );
 
-  // 选择/判断题答案：A-D、√×、对/错/正确/错误
-  static final RegExp _choiceAnswerLine = RegExp(
-    r'^\s*(?:第\s*)?(\d{1,3})\s*(?:题|[\.、．])?\s*'
-    r'(?:答案|正确答案)?\s*[:：]?\s*'
-    r'([A-DＡ-Ｄ]{1,4}|[√×]|对|错|正确|错误)'
-    r'(?=[\s，,。．.;；]|$)',
-    multiLine: true,
+  static final RegExp _numberPrefix = RegExp(
+    r'^\s*(?:第\s*)?(\d{1,3})(?!\d)\s*(?:题|[.、．:：])?\s*'
+    r'(?:正确答案|答案)?\s*[:：]?\s*',
   );
 
-  // 填空/计算/简答题答案：紧跟"答案:"的短文本，长度限制 80 字，后面必须有"解析"/"分析"或行尾
-  // 使用非贪婪匹配：优先用 choice 匹配的答案为佳；fallback 只用于明确的短答案
-  static final RegExp _subjectiveAnswerLine = RegExp(
-    r'^\s*(?:第\s*)?(\d{1,3})\s*(?:题|[\.、．])?\s*'
-    r'(?:答案|正确答案)?\s*[:：]?\s*'
-    r'(.{1,80}?)(?=\s+(?:解析|分析)[:：]|\s*$)',
-    multiLine: true,
+  static final RegExp _choiceAnswer = RegExp(
+    r'^([A-DＡ-Ｄ]{1,4}|[√×]|对|错|正确|错误)(?=[\s，,。．.;；]|$)',
+  );
+
+  static final RegExp _subjectiveAnswer = RegExp(
+    r'^(.{1,80}?)(?=\s+(?:解析|分析)[:：]|$)',
   );
 
   ({String questionBodyText, Map<int, String> answers, String answerBlockText})
@@ -37,60 +34,31 @@ class AnswerBlockMatcher {
       );
     }
 
-    // 从后往前找，找到第一个包含连续答案序列的块。如果没有，就认为没有独立的答案块。
+    // 从文末查找含有效编号答案的独立区块。
     for (final match in matches.reversed) {
       final answerTextCandidate = rawText.substring(match.start);
       final questionTextCandidate = rawText.substring(0, match.start).trim();
 
-      final answers = <int, String>{};
-      int maxConsecutive = 0;
-      int currentConsecutive = 0;
-      int lastNum = -1;
-
-      for (final m in _choiceAnswerLine.allMatches(answerTextCandidate)) {
-        final number = int.tryParse(m.group(1) ?? '');
-        final answer = m.group(2)?.trim();
-        if (number != null && answer != null && answer.isNotEmpty) {
-          answers[number] = answer;
-          if (number == lastNum + 1 || lastNum == -1) {
-            currentConsecutive++;
-            if (currentConsecutive > maxConsecutive) {
-              maxConsecutive = currentConsecutive;
-            }
-          } else {
-            currentConsecutive = 1;
-          }
-          lastNum = number;
+      final choiceAnswers = <int, String>{};
+      final subjectiveAnswers = <int, String>{};
+      for (final line in LineSplitter.split(answerTextCandidate)) {
+        final prefix = _numberPrefix.firstMatch(line);
+        if (prefix == null) continue;
+        final number = int.parse(prefix.group(1)!);
+        final value = line.substring(prefix.end).trim();
+        final choice = _choiceAnswer.firstMatch(value);
+        if (choice != null) {
+          choiceAnswers[number] = choice.group(1)!;
+          continue;
+        }
+        final answer = _subjectiveAnswer.firstMatch(value)?.group(1)?.trim();
+        if (answer != null && _isSafeSubjectiveAnswer(answer)) {
+          subjectiveAnswers[number] = answer;
         }
       }
 
-      // 选择/判断没命中时，尝试填空/简答答案行
-      if (answers.isEmpty) {
-        lastNum = -1;
-        currentConsecutive = 0;
-        maxConsecutive = 0;
-        for (final m in _subjectiveAnswerLine.allMatches(answerTextCandidate)) {
-          final number = int.tryParse(m.group(1) ?? '');
-          final answer = m.group(2)?.trim();
-          if (number != null &&
-              answer != null &&
-              answer.isNotEmpty &&
-              _isSafeSubjectiveAnswer(answer)) {
-            answers[number] = answer;
-            if (number == lastNum + 1 || lastNum == -1) {
-              currentConsecutive++;
-              if (currentConsecutive > maxConsecutive) {
-                maxConsecutive = currentConsecutive;
-              }
-            } else {
-              currentConsecutive = 1;
-            }
-            lastNum = number;
-          }
-        }
-      }
-
-      // 只要匹配到了明确的答案区块标志，且能提取出至少 1 个有效答案，就认为是有效块。
+      // 同号冲突时优先采用选择/判断答案；其他题号仍保留安全的短答案。
+      final answers = {...subjectiveAnswers, ...choiceAnswers};
       if (answers.isNotEmpty) {
         return (
           questionBodyText: questionTextCandidate,
@@ -100,7 +68,7 @@ class AnswerBlockMatcher {
       }
     }
 
-    // 没找到合理的序列，退化为无单独答案块
+    // 没有可用答案时保留正文。
     return (
       questionBodyText: rawText,
       answers: const <int, String>{},

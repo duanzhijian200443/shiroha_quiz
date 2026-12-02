@@ -5,6 +5,16 @@ import 'package:shiroha_quiz/services/import_pipeline/text_question_regionizer.d
 
 void main() {
   group('AnswerBlockMatcher Tests', () {
+    test('混合答案逐行提取，保留主观项的原始大小写', () {
+      for (final lineEnding in ['\n', '\r\n', '\r']) {
+        final text =
+            ['示例题干', '参考答案', '1. A', '2. pH 分析：示例解析。'].join(lineEnding);
+        final result = const AnswerBlockMatcher().splitAnswerBlock(text);
+        expect(result.answers, {1: 'A', 2: 'pH'});
+        expect(result.questionBodyText, '示例题干');
+      }
+    });
+
     test('尾部标准答案区被正确识别提取', () {
       const rawText = '''
 1. 第一题题目

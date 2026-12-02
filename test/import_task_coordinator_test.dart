@@ -2,14 +2,17 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:archive/archive.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shiroha_quiz/application/backup/backup_restore_gate.dart';
+import 'package:shiroha_quiz/application/import/import_advanced_preferences.dart';
 import 'package:shiroha_quiz/application/import/import_target_selection.dart';
 import 'package:shiroha_quiz/application/import_review/typed_review_snapshot.dart';
 import 'package:shiroha_quiz/core/observability/app_logger.dart';
 import 'package:shiroha_quiz/core/observability/log_record.dart';
 import 'package:shiroha_quiz/core/observability/trace_context.dart';
 import 'package:shiroha_quiz/data/models/review_draft_cas.dart';
+import 'package:shiroha_quiz/services/import_pipeline/docx_text_first_parse_service.dart';
 import 'package:shiroha_quiz/services/import_pipeline/import_attempt_context.dart';
 import 'package:shiroha_quiz/services/import_pipeline/import_failure_classifier.dart';
 import 'package:shiroha_quiz/services/import_pipeline/import_parse_request.dart';
@@ -36,6 +39,66 @@ Future<ImportTask> _waitForTask(
     await Future<void>.delayed(const Duration(milliseconds: 10));
   }
   throw StateError('Task did not reach the expected state.');
+}
+
+Future<ImportTask> _reviewSyntheticDocx(
+    TaskManager manager, List<String> paragraphs) async {
+  final directory = await Directory.systemTemp.createTemp('docx_review_');
+  addTearDown(() => directory.delete(recursive: true));
+  final body = paragraphs.map((line) {
+    final text = const HtmlEscape().convert(line);
+    return '<w:p><w:r><w:t>$text</w:t></w:r></w:p>';
+  }).join();
+  final xml = '<w:document xmlns:w="http://schemas.openxmlformats.org/'
+      'wordprocessingml/2006/main"><w:body>'
+      '$body</w:body></w:document>';
+  final bytes = utf8.encode(xml);
+  final archive = Archive()
+    ..addFile(ArchiveFile('word/document.xml', bytes.length, bytes));
+  final file = File('${directory.path}/sample.docx');
+  await file.writeAsBytes(ZipEncoder().encode(archive)!);
+
+  final pipeline = ImportPipelineService.forTesting(
+    taskManager: manager,
+    textParser: (_, {required taskId, required isMarkdown}) =>
+        fail('DOCX called the text provider'),
+    visionParser: (_) => fail('DOCX called the vision provider'),
+    ocrParser: ({
+      required filePath,
+      required sourceName,
+      required format,
+      required explanationRetentionMode,
+    }) =>
+        fail('DOCX called the OCR provider'),
+    questionMerger: (_) => fail('DOCX called the question merger'),
+    docxTextFirstParseService: DocxTextFirstParseService(
+      importPreferencesLoader: () async =>
+          ImportAdvancedPreferences.defaults.copyWith(aiRepairEnabled: false),
+    ),
+  );
+  final coordinator = ImportTaskCoordinator(taskManager: manager);
+  final handle = await coordinator.dispatch(
+    sourceDescription: 'sample.docx',
+    mode: ImportParseMode.text,
+    documentImportEntry: true,
+    bankName: 'Synthetic bank',
+    folderName: 'Synthetic folder',
+    parse: (taskId) => pipeline.parseFiles(ImportParseRequest(
+      taskId: taskId,
+      filePaths: [file.path],
+      fileNames: const ['sample.docx'],
+      mode: ImportParseMode.text,
+      maxConcurrency: 1,
+    )),
+  );
+  final task = await _waitForTask(
+      manager, handle.taskId, (task) => task.status != TaskStatus.processing);
+  expect(task.status, TaskStatus.pendingReview);
+  expect(task.attemptState, ImportAttemptState.readyForReview);
+  expect(task.diagnostics?[TaskManager.keyImportStorageRoute], 'legacyV1');
+  expect(task.bankName, 'Synthetic bank');
+  expect(task.folderName, 'Synthetic folder');
+  return task;
 }
 
 class _MemoryLogSink implements LogSink {
@@ -219,6 +282,91 @@ void main() {
     expect(task.diagnostics?['safeCount'], 1);
     expect(task.traceId, 'trace-success');
     expect(task.parsedData, hasLength(1));
+  });
+
+  test('DOCX Review keeps identical stems with distinct numbers and options',
+      () async {
+    final task = await _reviewSyntheticDocx(manager, const [
+      '1. 选择正确的结果。',
+      'A. 甲',
+      'B. 乙',
+      '2. 选择正确的结果。',
+      'A. 丙',
+      'B. 丁',
+      '3. 颜色为___。',
+      '4. 简述原因。',
+      '5. 缺少答案的题目。',
+      '参考答案',
+      '1. A',
+      '2. B',
+      '3. 蓝色',
+      '4. 温度变化 解析：示例细节。',
+    ]);
+    final rows = task.parsedData!;
+    expect(rows.map((row) => row['question_number']), [1, 2, 3, 4, 5]);
+    expect(task.diagnostics?[ImportTaskCoordinator.keySourceQuestionNumbers],
+        [1, 2, 3, 4, 5]);
+    expect(rows[0]['content'], rows[1]['content']);
+    expect(rows[0]['options'], ['A. 甲', 'B. 乙']);
+    expect(rows[1]['options'], ['A. 丙', 'B. 丁']);
+    expect(rows.map((row) => row['standard_answer']),
+        ['A', 'B', '蓝色', '温度变化', '']);
+  });
+
+  test('DOCX Review prefers objective keys and rejects unsafe subjective text',
+      () async {
+    final task = await _reviewSyntheticDocx(manager, [
+      '1. 判断甲。',
+      '2. 判断乙。',
+      '3. 简答甲。',
+      '4. 简答乙。',
+      '5. 简答丙。',
+      '6. 简答丁。',
+      '答案',
+      '1: 短文本',
+      '1: 正确',
+      '2: 错误',
+      '2: 短文本',
+      '3: ${'字' * 80}',
+      '4: ${'字' * 81}',
+      '5: 因为条件成立所以可知。',
+      '6: 答案：',
+      '不应从无编号的下一行取值',
+    ]);
+    expect(task.parsedData!.map((row) => row['standard_answer']),
+        ['√', '×', '字' * 80, '', '', '']);
+  });
+
+  test('DOCX Review retains a single row for a repeated source number',
+      () async {
+    final task = await _reviewSyntheticDocx(manager, const [
+      '1. 示例',
+      '1. 保留的较长题干。',
+      '2. 第二题。',
+      '参考答案',
+      '1. 甲',
+      '2. 乙',
+    ]);
+    final rows = task.parsedData!;
+    expect(rows.map((row) => row['q_num']), ['1', '2']);
+    expect(rows.map((row) => row['content']), ['保留的较长题干。', '第二题。']);
+    expect(rows.map((row) => row['standard_answer']), ['甲', '乙']);
+  });
+
+  test('legacy Review deduplicates true repeats with or without a number',
+      () async {
+    const numbered = {'q_num': '1', 'content': 'Synthetic stem', 'type': 3};
+    const unnumbered = {'content': 'Synthetic stem', 'type': 3};
+    final handle = await ImportTaskCoordinator(taskManager: manager).dispatch(
+      sourceDescription: 'sample.txt',
+      mode: ImportParseMode.text,
+      parse: (_) async => const ImportParseResult(
+        questions: [numbered, unnumbered, numbered, unnumbered],
+      ),
+    );
+    final task = await _waitForTask(manager, handle.taskId,
+        (task) => task.status == TaskStatus.pendingReview);
+    expect(task.parsedData!.map((row) => row['q_num']), ['1', null]);
   });
 
   test('completion callback selects a user single task and never a batch item',

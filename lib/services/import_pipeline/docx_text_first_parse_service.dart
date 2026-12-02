@@ -164,7 +164,11 @@ class DocxTextFirstParseService {
       final existing = questionsByNumber[questionNumber];
       if (existing == null ||
           _contentLength(assembly.question) > _contentLength(existing)) {
-        questionsByNumber[questionNumber] = assembly.question;
+        // Review identity and source-number metadata use the legacy q_num key.
+        questionsByNumber[questionNumber] = {
+          ...assembly.question,
+          'q_num': questionNumber.toString(),
+        };
       }
     }
 
