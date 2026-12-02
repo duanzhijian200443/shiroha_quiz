@@ -9,6 +9,7 @@ import '../../core/database/sqflite_runtime.dart';
 import '../../domain/attempt/answer_attempt.dart';
 import '../models/persisted_question.dart';
 import '../persistence/batch_practice_payload.dart';
+import '../persistence/question_v2_persistence_mapper.dart';
 import 'exact_question_materializer.dart';
 import 'practice_confirmation_repository.dart';
 
@@ -41,6 +42,52 @@ final class BatchPracticeRepository implements BatchPracticeStore {
       final rows = await txn.query(_sessions,
           where: 'bank=? AND filter_type=?', whereArgs: [bank, filter]);
       return rows.isEmpty ? null : _read(txn, rows.single);
+    });
+  }
+
+  @override
+  Future<BatchPracticeRecap?> readRecap(String sessionId,
+      {int? position}) async {
+    return (await _database).transaction((txn) async {
+      final headers = await txn.query(_sessions,
+          where: 'id=? AND phase=?',
+          whereArgs: [sessionId, BatchPracticePhase.completed.name]);
+      if (headers.isEmpty) return null;
+      final session = await _read(txn, headers.single);
+      PracticeQuestionContent? source;
+      BatchRecapSourceIssue? issue;
+      if (position != null) {
+        final item = session.items[position];
+        final rows = await txn.query('questions',
+            columns: ['id'], where: 'id=?', whereArgs: [item.questionId]);
+        if (rows.isEmpty) {
+          issue = BatchRecapSourceIssue.deleted;
+        } else {
+          try {
+            final questions = await materializeExactQuestions(
+                txn, [item.questionId],
+                maxIds: 1,
+                // Legacy rows have SQLite integer affinity, but the decoder
+                // needs actual integers. Typed rows use the sidecar authority.
+                acceptsRow: (row) =>
+                    row[QuestionV2PersistenceMapper
+                            .payloadSchemaVersionAlias] !=
+                        null ||
+                    (row['type'] is int && row['created_at'] is int));
+            final question = questions.single;
+            if (question.practiceFingerprint == item.fingerprint) {
+              source = PracticeQuestionViewAdapter.fromPersisted(question);
+            } else {
+              issue = BatchRecapSourceIssue.modified;
+            }
+          } on QuestionV2PayloadException {
+            issue = BatchRecapSourceIssue.unreadable;
+          } on FormatException {
+            issue = BatchRecapSourceIssue.unreadable;
+          }
+        }
+      }
+      return (session: session, source: source, sourceIssue: issue);
     });
   }
 

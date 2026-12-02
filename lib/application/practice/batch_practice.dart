@@ -13,6 +13,16 @@ typedef BatchPracticeCandidate = ({
 
 enum BatchPracticePhase { answering, review, completed }
 
+enum BatchPracticeOutcome { correct, incorrect, unanswered, invalid }
+
+enum BatchRecapSourceIssue { modified, deleted, unreadable }
+
+typedef BatchPracticeRecap = ({
+  BatchPracticeSession session,
+  PracticeQuestionContent? source,
+  BatchRecapSourceIssue? sourceIssue,
+});
+
 enum BatchAiState { none, pending, sending, failed, done }
 
 final class BatchPracticeEmpty implements Exception {
@@ -103,6 +113,17 @@ final class BatchPracticeSession {
   final PracticeStrategy strategy;
   final bool manualRating;
   final List<BatchPracticeItem> items;
+  BatchPracticeOutcome settledOutcome(BatchPracticeItem item) {
+    if (phase != BatchPracticePhase.completed) {
+      throw StateError('本轮尚未结算');
+    }
+    if (item.invalid) return BatchPracticeOutcome.invalid;
+    if (item.payload == null) return BatchPracticeOutcome.unanswered;
+    return item.finalCorrect!
+        ? BatchPracticeOutcome.correct
+        : BatchPracticeOutcome.incorrect;
+  }
+
   bool needsReview(BatchPracticeItem item) =>
       !item.invalid &&
       item.payload != null &&
@@ -122,6 +143,7 @@ final class BatchPracticeSession {
 
 abstract interface class BatchPracticeStore {
   Future<BatchPracticeSession?> load(String bank, int filter);
+  Future<BatchPracticeRecap?> readRecap(String sessionId, {int? position});
   Future<BatchPracticeSession> start(String bank, int filter,
       List<BatchPracticeCandidate> questions, PracticePreferences preferences,
       {String? replacing});
@@ -169,6 +191,10 @@ class BatchPracticeCommand {
         if (saved != null) return saved;
         return _start(bank, filter);
       });
+
+  /// Reads only a completed round with this identity. A missing round stays missing.
+  Future<BatchPracticeRecap?> readRecap(String sessionId, {int? position}) =>
+      _store.readRecap(sessionId, position: position);
 
   /// Reconcile an existing screen without starting a round after a purge.
   Future<BatchPracticeSession?> loadExisting(BatchPracticeSession session) =>

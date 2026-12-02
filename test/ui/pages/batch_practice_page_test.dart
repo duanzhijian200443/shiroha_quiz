@@ -147,6 +147,148 @@ void main() {
   final discard = find.text('放弃本地修改，载入已保存进度');
   String answer(String text) => AnswerAttemptPayload.text(text: text);
 
+  Future<BatchPracticeSession> settleTwo() async {
+    strategy = PracticeStrategy.smart;
+    var session = await command.open(_bank, null);
+    final first = session.items.first.id;
+    final second = session.items.last.id;
+    session = await command.edit(session, first, answer('本轮甲答'));
+    session = await command.edit(session, second, answer('本轮乙答'));
+    session = await command.freeze(session);
+    final repo = BatchPracticeRepository(Future.value(db));
+    final ticket = const Uuid().v4();
+    session = await repo.claim(session, [first], ticket, retry: false);
+    session = await repo.finish(session.id, ticket,
+        {first: (verdict: PracticeVerdict.partial, feedback: '原评反馈')});
+    session = await command.decide(session, first, true);
+    session = await command.decide(session, second, false);
+    return command.confirm(session);
+  }
+
+  Future<int> writes() async =>
+      (await db.rawQuery('SELECT total_changes() AS n')).single['n'] as int;
+
+  Future<void> openRecap(WidgetTester tester) async {
+    final button = find.widgetWithText(FilledButton, '查看本轮复盘');
+    await _wait(
+        tester,
+        () =>
+            button.evaluate().isNotEmpty &&
+            tester.widget<FilledButton>(button).onPressed != null);
+    await _tap(tester, button);
+    await _wait(tester, () => find.text('只看错题').evaluate().isNotEmpty);
+    await tester.pumpAndSettle();
+  }
+
+  testWidgets(
+      'read-only replay follows final decisions and never writes during navigation',
+      (tester) async {
+    late int baseline;
+    await tester.runAsync(() async {
+      await settleTwo();
+      baseline = await writes();
+    });
+    await renderPage(tester);
+    for (final text in ['正确 1 题', '错误 1 题', '未作答 0 题', '已失效 0 题']) {
+      expect(find.text(text), findsOneWidget);
+    }
+    await openRecap(tester);
+    expect(find.text('最终结果：正确'), findsOneWidget);
+    expect(find.text('原判：部分正确'), findsOneWidget);
+    expect(find.text('原评反馈'), findsOneWidget);
+    expect(find.text('已保存的作答：本轮甲答'), findsOneWidget);
+    expect(find.text('参考甲', findRichText: true), findsOneWidget);
+    expect(find.text('解析甲', findRichText: true), findsOneWidget);
+    expect(find.text('批量 AI 判题'), findsNothing);
+    expect(find.byType(TextFormField), findsNothing);
+    await tester.runAsync(() async {
+      expect(await writes(), baseline);
+      await db.update(
+          'questions', {'content': '后来的题干', 'standard_answer': '后来的答案'},
+          where: 'id=?', whereArgs: ['q1']);
+      await db.delete('questions', where: 'id=?', whereArgs: ['q2']);
+      baseline = await writes();
+    });
+    await _tap(tester, find.text('2 · 错误'));
+    await _wait(
+        tester, () => find.textContaining('来源题已删除').evaluate().isNotEmpty);
+    expect(find.text('已保存的作答：本轮乙答'), findsOneWidget);
+    await _tap(tester, find.text('上一题'));
+    await _wait(
+        tester, () => find.textContaining('来源题已修改').evaluate().isNotEmpty);
+    expect(find.text('后来的题干', findRichText: true), findsNothing);
+    expect(find.text('标准答案'), findsNothing);
+    expect(find.text('解析'), findsNothing);
+    expect(find.text('原评反馈'), findsOneWidget);
+    final wrong = find.widgetWithText(FilterChip, '只看错题');
+    await _tap(tester, wrong);
+    await _wait(tester, () => find.text('最终结果：错误').evaluate().isNotEmpty);
+    expect(find.text('1 · 正确'), findsNothing);
+    expect(tester.widget<FilterChip>(wrong).selected, isTrue);
+    await _tap(tester, find.byType(BackButton));
+    await _wait(tester, () => find.text('正确 1 题').evaluate().isNotEmpty);
+    await tester.pumpAndSettle();
+    await openRecap(tester);
+    expect(find.textContaining('来源题已修改'), findsOneWidget);
+    await _tap(tester, find.text('下一题'));
+    await _wait(tester, () => find.text('最终结果：错误').evaluate().isNotEmpty);
+    expect(sends, isEmpty);
+    await tester.runAsync(() async => expect(await writes(), baseline));
+  });
+
+  testWidgets(
+      'replaced round disappears from the open recap and its completion page',
+      (tester) async {
+    late BatchPracticeSession original;
+    late int baseline;
+    await tester.runAsync(() async {
+      original = await settleTwo();
+    });
+    await renderPage(tester);
+    await openRecap(tester);
+    await tester.runAsync(() async {
+      final next = await command.restart(original);
+      await command.edit(next, next.items.first.id, answer('新轮私有作答'));
+      baseline = await writes();
+    });
+    await _tap(tester, find.text('下一题'));
+    final stale = find.textContaining('本轮已被替换或清除');
+    await _wait(tester, () => stale.evaluate().isNotEmpty);
+    expect(find.textContaining('本轮甲答'), findsNothing);
+    expect(find.textContaining('新轮私有作答'), findsNothing);
+    await _tap(tester, find.byType(BackButton));
+    await tester.pumpAndSettle();
+    await _wait(
+        tester,
+        () =>
+            stale.evaluate().isNotEmpty &&
+            find.text('本轮复盘').evaluate().isEmpty);
+    expect(find.text('开始下一轮'), findsNothing);
+    expect(find.byType(TextFormField), findsNothing);
+    expect(filters, [null, null]);
+    expect(sends, isEmpty);
+    await tester.runAsync(() async => expect(await writes(), baseline));
+  });
+
+  testWidgets('resuming a cleared completion page does not start another round',
+      (tester) async {
+    await tester.runAsync(settleTwo);
+    await renderPage(tester);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    late int baseline;
+    await tester.runAsync(() async {
+      await db.delete('batch_practice_sessions');
+      baseline = await writes();
+    });
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await _wait(
+        tester, () => find.textContaining('本轮已被替换或清除').evaluate().isNotEmpty);
+    expect(find.text('查看本轮复盘'), findsNothing);
+    expect(filters, [null]);
+    expect(sends, isEmpty);
+    await tester.runAsync(() async => expect(await writes(), baseline));
+  });
+
   testWidgets('retains the last input between the conflict and its next frame',
       (tester) async {
     await renderPage(tester);
@@ -515,6 +657,18 @@ void main() {
       expect(attempt['answer_payload_json'],
           AnswerAttemptPayload.legacyChoice(labels: ['A', 'C']));
     });
+    await openRecap(tester);
+    expect(find.text('已保存的作答：A、C'), findsOneWidget);
+    final options = tester.widgetList<CheckboxListTile>(tiles);
+    expect(options.map((tile) => tile.value), [true, false, true]);
+    expect(options.every((tile) => tile.onChanged == null), isTrue);
+    final wrong = find.widgetWithText(FilterChip, '只看错题');
+    await _tap(tester, wrong);
+    await _wait(tester, () => find.text('本轮没有错题。').evaluate().isNotEmpty);
+    expect(find.text('标准答案'), findsNothing);
+    await _tap(tester, wrong);
+    await _wait(tester, () => find.text('最终结果：正确').evaluate().isNotEmpty);
+    expect(find.text('1 · 正确'), findsOneWidget);
   });
 
   testWidgets('submission counts the last edit and can jump to a valid blank',

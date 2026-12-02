@@ -257,6 +257,87 @@ void main() {
     expect(await db.query('practice_confirmations'), hasLength(2));
   });
 
+  test('recap uses final outcomes and only materializes a matching source',
+      () async {
+    final questions = [
+      for (final id in ['corrected', 'wrong', 'blank', 'invalid'])
+        await seed(id, content: id)
+    ];
+    var round = await start(questions);
+    final ids = [for (final item in round.items) item.id];
+    expect(await repo.readRecap(round.id, position: 0), isNull);
+    round = await repo.edit(round, ids[0], textAnswer('different'));
+    round = await repo.edit(round, ids[1], textAnswer('2'));
+    round = await repo.edit(round, ids[3], textAnswer('preserved'));
+    round = await repo.freeze(round);
+    expect(await repo.readRecap(round.id, position: 0), isNull);
+    round = await repo.decide(round, ids[0], true);
+    round = await repo.decide(round, ids[1], false);
+    await db.update('questions', {'content': 'edited before confirm'},
+        where: 'id=?', whereArgs: ['invalid']);
+    final settled = await repo.confirm(round);
+    await db.update('questions', {'standard_answer': 'changed key'},
+        where: 'id=?', whereArgs: ['corrected']);
+    await db.delete('questions', where: 'id=?', whereArgs: ['wrong']);
+
+    await db.close();
+    db = await helper.openPathForTesting(p.join(temp.path, 'batch.db'));
+    repo = BatchPracticeRepository(Future.value(db));
+    final before = await db.rawQuery('SELECT total_changes()');
+    final summary = (await repo.readRecap(settled.id))!.session;
+    expect(
+        summary.items.map(summary.settledOutcome), BatchPracticeOutcome.values);
+    expect(summary.revision, settled.revision);
+    expect(summary.items[0].original, PracticeVerdict.incorrect);
+    expect(summary.items[1].original, PracticeVerdict.correct);
+    expect(summary.items[3].payload, textAnswer('preserved'));
+    for (final (index, issue) in [
+      BatchRecapSourceIssue.modified,
+      BatchRecapSourceIssue.deleted,
+      null,
+      BatchRecapSourceIssue.modified,
+    ].indexed) {
+      final recap = (await repo.readRecap(settled.id, position: index))!;
+      expect(recap.sourceIssue, issue);
+      expect(recap.source?.stemText, index == 2 ? 'blank' : null);
+    }
+    expect(await db.rawQuery('SELECT total_changes()'), before);
+    await repo.start('Bank', -1, batchPracticeCandidates([questions[2]]),
+        (strategy: PracticeStrategy.self, manualRating: false),
+        replacing: settled.id);
+    expect(await repo.readRecap(settled.id, position: 0), isNull);
+  });
+
+  test(
+      'unreadable legacy integer fields leave each settled response accessible',
+      () async {
+    final questions = [await seed('bad-type'), await seed('bad-time')];
+    var round = await start(questions);
+    for (final item in round.items) {
+      round = await repo.edit(round, item.id, textAnswer('saved'));
+    }
+    round = await repo.freeze(round);
+    round = await repo.decide(round, round.items.first.id, true);
+    final completed = await repo.confirm(round);
+
+    await db.update('questions', {'type': 'corrupt'},
+        where: 'id=?', whereArgs: ['bad-type']);
+    await db.update('questions', {'created_at': 'corrupt'},
+        where: 'id=?', whereArgs: ['bad-time']);
+    final before = await db.rawQuery('SELECT total_changes()');
+    for (var i = 0; i < completed.items.length; i++) {
+      final recap = (await repo.readRecap(completed.id, position: i))!;
+      final item = recap.session.items[i];
+      expect(recap.sourceIssue, BatchRecapSourceIssue.unreadable);
+      expect(recap.source, isNull);
+      expect(item.payload, textAnswer('saved'));
+      expect(item.original, PracticeVerdict.incorrect);
+      expect(item.finalCorrect, i == 0);
+      expect(item.invalid, isFalse);
+    }
+    expect(await db.rawQuery('SELECT total_changes()'), before);
+  });
+
   test(
       'forged review projections cannot conclude unsettled database work or switch target',
       () async {
@@ -321,8 +402,20 @@ void main() {
         session, id, AnswerAttemptPayload.choice(optionIds: ['two-id']));
     session = await repo.freeze(session);
     expect(session.items.single.original, PracticeVerdict.correct);
-    await repo.confirm(session);
+    final completed = await repo.confirm(session);
     expect((await db.query('answer_attempts')).single['correctness'], 1);
+    // The typed source remains readable when its legacy type projection is bad.
+    await db.update('questions', {'type': 'corrupt'},
+        where: 'id=?', whereArgs: [storageId]);
+    final matched = (await repo.readRecap(completed.id, position: 0))!;
+    expect(matched.source?.answerText, 'B');
+    expect(matched.source?.isTyped, true);
+    await db.update('question_v2_payloads', {'payload_json': 'broken'},
+        where: 'question_id=?', whereArgs: [storageId]);
+    final corrupt = (await repo.readRecap(completed.id, position: 0))!;
+    expect(corrupt.sourceIssue, BatchRecapSourceIssue.unreadable);
+    expect(corrupt.source, isNull);
+    expect(corrupt.session.items.single.finalCorrect, true);
   });
 
   test(
