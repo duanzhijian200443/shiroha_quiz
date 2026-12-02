@@ -56,6 +56,16 @@ part 'snapshot_import_repository.dart';
 const String _globalWrongBookBankName = '🔥 全局错题本';
 const String _uncategorizedFolderName = '📁 未分类题库';
 
+/// Keep SQLite values private and bind them with the same storage classes as
+/// the ORDER BY expressions. Historical review metrics can be fractional or
+/// nonnumeric even though their presentation projection is an integer.
+final class _SqlQuestionListCursor implements QuestionListCursor {
+  _SqlQuestionListCursor(Map<String, Object?> row)
+      : _values = [row['sort_time']!, row['sort_id']!, row['row_key']!];
+
+  final List<Object> _values;
+}
+
 class QuestionRepository
     implements
         StudyQuestionQueryPort,
@@ -1028,6 +1038,11 @@ class QuestionRepository
     final sortTime =
         wrongBook ? 'COALESCE(r.last_lapse_time, 0)' : 'q.created_at';
     const sortId = "COALESCE(q.id, '')";
+    final cursorValues = switch (after) {
+      null => const <Object>[],
+      _SqlQuestionListCursor cursor => cursor._values,
+      _ => throw ArgumentError('Invalid question list cursor.'),
+    };
     final cursorFilter =
         after == null ? '' : 'AND ($sortTime, $sortId, q.rowid) < (?, ?, ?)';
 
@@ -1047,11 +1062,7 @@ class QuestionRepository
         ${wrongBook ? 'LEFT JOIN review_states r ON r.question_id = q.id' : ''}
         LEFT JOIN question_v2_payloads p ON p.question_id = q.id
         ORDER BY page.sort_time DESC, page.sort_id DESC, page.row_key DESC
-      """, [
-        ...scopeArgs,
-        if (after != null) ...[after.sortTime, after.storageId, after.rowKey],
-        QuestionListPage.size
-      ]);
+      """, [...scopeArgs, ...cursorValues, QuestionListPage.size]);
       final questions = List<QuestionPresentationRead>.unmodifiable(
         rows.map((row) => _toQuestionPresentationRead(
             _attachReviewMetrics(_mapper.decodeJoinedRow(row), row))),
@@ -1059,13 +1070,7 @@ class QuestionRepository
       final more = rows.length == QuestionListPage.size && rows.length != count;
       return QuestionListPage(questions,
           bankCount: count,
-          next: more
-              ? (
-                  sortTime: rows.last['sort_time'] as int,
-                  storageId: rows.last['sort_id'] as String,
-                  rowKey: rows.last['row_key'] as int,
-                )
-              : null);
+          next: more ? _SqlQuestionListCursor(rows.last) : null);
     }
 
     if (after != null) return read(db, null);

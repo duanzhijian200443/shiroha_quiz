@@ -21,7 +21,7 @@ V1 compatibility row 只保留给旧消费者，不作为 typed 页面展示来�
 - 页面通过 Application 的 `QuestionListQueryPort.readQuestionListPage` 读取。
   禁止 `getQuestionsByBank`、`searchQuestions`、`DatabaseHelper`、raw SQL
   或 UI 自行 join sidecar。
-- 普通浏览首批至多读取并解码 50 道题，滚动或点击加载更多时读取后续页。首批在同一数据库快照内统计完整题数，`onLoadFinished` 成功仍报告题库总数。普通题库按创建时间倒序，全局错题本按最近失误时间倒序，同时间按存储 ID、行键倒序续读。
+- 普通浏览首批至多读取并解码 50 道题，滚动或点击加载更多时读取后续页。首批在同一数据库快照内统计完整题数，`onLoadFinished` 成功仍报告题库总数。普通题库按创建时间倒序，全局错题本按最近失误时间倒序，同时间按存储 ID、行键倒序续读。续页沿用 SQLite 排序键的原值和类型，包括既有读取支持的历史非整型失误时间。展示时的整数投影独立于游标比较。
 - 当前请求读到任一 corrupt / partial / unsafe sidecar 时，Repository 立即抛错，页面清除全部已展示题目并显示
   固定安全错误页（固定文案、重试按钮、`onLoadFinished(null)`），禁止
   legacy fallback，禁止展示异常正文、payload、storageId、sourceId、路径

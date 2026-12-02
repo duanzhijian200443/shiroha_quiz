@@ -1,8 +1,7 @@
 import 'question_presentation_read.dart';
 
-/// Keyset for the descending list order. The row key disambiguates
-/// historical legacy rows with missing storage IDs.
-typedef QuestionListCursor = ({int sortTime, String storageId, int rowKey});
+/// An opaque continuation returned to the query port that produced it.
+abstract interface class QuestionListCursor {}
 
 class QuestionListPage {
   const QuestionListPage(this.questions, {this.next, this.bankCount});

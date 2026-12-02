@@ -45,16 +45,21 @@ List<QuestionPresentationRead> questionPresentationReadsFrom(
   );
 }
 
+final class QuestionListFixtureCursor implements QuestionListCursor {
+  const QuestionListFixtureCursor(this.offset);
+  final int offset;
+}
+
 QuestionListPage questionListFixturePage(
   List<QuestionPresentationRead> rows,
   QuestionListCursor? after,
 ) {
-  final start = after?.rowKey ?? 0;
+  final start = (after as QuestionListFixtureCursor?)?.offset ?? 0;
   final page = rows.skip(start).take(QuestionListPage.size).toList();
   final end = start + page.length;
   return QuestionListPage(
     page,
     bankCount: after == null ? rows.length : null,
-    next: end < rows.length ? (sortTime: 0, storageId: '', rowKey: end) : null,
+    next: end < rows.length ? QuestionListFixtureCursor(end) : null,
   );
 }

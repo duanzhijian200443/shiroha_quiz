@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:collection';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -146,7 +147,7 @@ class _Port extends Fake
   @override
   Future<QuestionListPage> readQuestionListPage(String bankName,
       {QuestionListCursor? after}) async {
-    afterKeys.add(after?.rowKey);
+    afterKeys.add((after as QuestionListFixtureCursor?)?.offset);
     return intercept?.call(after) ?? questionListFixturePage(rows, after);
   }
 
@@ -259,6 +260,124 @@ void registerQuestionListPagingCases(String Function() databasePath) {
     expect(first.questions.first.reviewMetrics?.lapses, 1);
     expect(second.next, isNull);
   });
+
+  for (final variant in ['fractional', 'integer', 'mixed storage classes']) {
+    testWidgets('historical wrong-book order: $variant boundaries',
+        (tester) async {
+      const bank = '🔥 全局错题本';
+      final integers = variant == 'integer';
+      final times = <Object?>[
+        if (variant == 'mixed storage classes') ...[
+          ...List.filled(51, Uint8List.fromList([9, 0, 8])),
+          ...List.filled(50, 'synthetic time'),
+        ],
+        ...List.filled(49, 10),
+        ...List.filled(54, integers ? 2 : 0.5),
+        integers ? 1 : 0.25,
+        0,
+        null,
+        integers ? -1 : -0.5,
+      ];
+      final ids = [for (var i = times.length; i > 0; i--) _id(i)];
+      late Database db;
+      late QuestionRepository repo;
+      Future<List<Map<String, Object?>>> storedTimes() => db.rawQuery(
+          'SELECT question_id, typeof(last_lapse_time), hex(last_lapse_time) '
+          'FROM review_states ORDER BY question_id');
+      late List<Map<String, Object?>> original;
+      await tester.runAsync(() async {
+        db = await DatabaseHelper.instance.openPathForTesting(databasePath());
+        final batch = db.batch();
+        for (var i = 0; i < times.length; i++) {
+          batch.insert('questions', {
+            'id': ids[i],
+            'type': 3,
+            'content': 'History row $i',
+            'standard_answer': 'A',
+            'created_at': 1,
+            'bank_name': _bank
+          });
+          batch.insert('review_states', {
+            'question_id': ids[i],
+            'lapses': 1,
+            'last_lapse_time': times[i]
+          });
+        }
+        await batch.commit(noResult: true);
+        original = await storedTimes();
+        repo = QuestionRepository(databaseHelper: _Helper(db));
+        final full = await repo.listQuestionsForBank(bank);
+        expect(full.map((q) => q.storageId), ids);
+        expect(full[49].reviewMetrics!.lastLapseTime, integers ? 2 : 0);
+      });
+      final counts = <int?>[];
+      Future<void> settleUntil(bool Function() done) async {
+        await tester.runAsync(() async {
+          final timer = Stopwatch()..start();
+          while (!done() &&
+              !counts.contains(null) &&
+              timer.elapsed < const Duration(seconds: 5)) {
+            await Future<void>.delayed(const Duration(milliseconds: 10));
+            await tester.pump();
+          }
+        });
+        await tester.pump();
+        expect(counts, [ids.length]);
+        expect(done(), isTrue);
+      }
+
+      try {
+        await tester.runAsync(() => tester.pumpWidget(MaterialApp(
+            home: QuestionListScreen(
+                bankName: bank,
+                questionListQuery: repo,
+                onLoadFinished: counts.add))));
+        await settleUntil(() => counts.isNotEmpty);
+        for (var offset = 0;
+            offset < ids.length;
+            offset += QuestionListPage.size) {
+          final size = (ids.length - offset).clamp(0, QuestionListPage.size);
+          final loaded = offset + size;
+          final hasMore = loaded < ids.length;
+          final list = find.byType(ListView);
+          int? itemCount() => tester
+              .widget<ListView>(list)
+              .childrenDelegate
+              .estimatedChildCount;
+          await settleUntil(() => itemCount() == loaded + (hasMore ? 1 : 0));
+          // Inspect the actual cards exposed by the page's lazy builder, in
+          // order, including off-screen items. Scrolling triggers the next read.
+          final delegate = tester.widget<ListView>(list).childrenDelegate
+              as SliverChildBuilderDelegate;
+          final context = tester.element(list);
+          expect([
+            for (var i = offset; i < loaded; i++)
+              (delegate.builder(context, i) as PersistedQuestionCard)
+                  .question
+                  .storageId
+          ], ids.sublist(offset, loaded));
+          if (hasMore) {
+            final scroll = tester.widget<ListView>(list).controller!;
+            scroll.jumpTo(scroll.position.maxScrollExtent);
+            await tester.pump();
+          }
+        }
+        final tail = 'History row ${ids.length - 1}';
+        await tester.enterText(find.byType(TextField), tail);
+        await tester.pump(const Duration(milliseconds: 401));
+        await settleUntil(() => find
+            .descendant(
+                of: find.byType(PersistedQuestionCard),
+                matching: find.text(tail))
+            .evaluate()
+            .isNotEmpty);
+        await tester
+            .runAsync(() async => expect(await storedTimes(), original));
+      } finally {
+        await tester.runAsync(db.close);
+      }
+    });
+  }
 
   testWidgets(
       'a corrupt later page clears previously shown cards and retries the failed window',
@@ -392,7 +511,7 @@ void registerQuestionListPagingCases(String Function() databasePath) {
     expect(port.afterKeys, [null, null]);
     await tester.enterText(find.byType(TextField), 'Item 115');
     stale.complete(QuestionListPage([_legacy(0, 'first query match')],
-        next: (sortTime: 0, storageId: '', rowKey: 50)));
+        next: const QuestionListFixtureCursor(50)));
     await tester.pump();
     expect(find.text('first query match'), findsNothing);
     expect(port.afterKeys, [null, null]);
