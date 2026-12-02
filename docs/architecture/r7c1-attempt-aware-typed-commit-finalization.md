@@ -207,3 +207,7 @@ remote cancellation cannot become local discard or interrupt formal commit.
 The [DM-D4 adoption amendment](dm-d4-importtask-reviewdraft-lifecycle.md#content-exchange-successor)
 owns the cancel/cleanup boundary. These are requirements for later bounded
 implementation, not evidence that this writer already accepts exchanged packs.
+
+## BANK-PKG-1 typed finalization
+
+The local content_transfer_v1 entry uses typedV2/content_transfer_ready. Every edit and explicit decision must be durably saved before final confirmation. The original attempt lease and repository transaction verify the same revision, exact target and accepted typed drafts in order against the persisted full ReviewSession. No legacy field finalization or retention preference is applied to this source. The same transaction records itemKey to actual storageId mappings. An entirely rejected Review settles with zero question or membership rows.

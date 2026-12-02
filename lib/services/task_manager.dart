@@ -1842,11 +1842,48 @@ class TaskManager extends ChangeNotifier {
     }
   }
 
+  /// Publishes a durable package task after its transaction. Older readers
+  /// cannot overwrite a more recent edit or terminal projection.
+  void publishSnapshotTask(ImportTask task) {
+    if (task.diagnostics?[documentImportEntryMarkerKey] != snapshotEntry) {
+      throw StateError('Invalid snapshot task');
+    }
+    final existing = _taskById(task.id);
+    if (existing == null) {
+      tasks.insert(0, task);
+    } else {
+      if (existing.status.isFinalState ||
+          _readReviewDraftRevision(existing) > _readReviewDraftRevision(task)) {
+        return;
+      }
+      _publishTaskSnapshot(existing, task);
+    }
+    notifyListeners();
+  }
+
+  Future<ReviewDraftSaveResult> saveSnapshotDraft(
+          String id, List<Map<String, dynamic>> questions, int revision) =>
+      _enqueueReviewDraftWrite(() async {
+        if (_taskById(id)?.diagnostics?[documentImportEntryMarkerKey] !=
+            snapshotEntry) {
+          return const ReviewDraftSaveResult(ReviewDraftSaveStatus.taskMissing);
+        }
+        return _saveReviewDraftNow(id,
+            questions: questions,
+            explanationRetentionMode: ExplanationRetentionMode.allQuestionTypes,
+            expectedRevision: revision);
+      });
+
   Future<ReviewDraftSaveResult> saveReviewDraft(
     String id, {
     required List<Map<String, dynamic>> questions,
     required ExplanationRetentionMode explanationRetentionMode,
   }) {
+    if (_taskById(id)?.diagnostics?[documentImportEntryMarkerKey] ==
+        snapshotEntry) {
+      return Future.value(
+          const ReviewDraftSaveResult(ReviewDraftSaveStatus.failed));
+    }
     if (_cleanupInProgress.contains(id)) {
       return Future<ReviewDraftSaveResult>.value(
         const ReviewDraftSaveResult(
@@ -2551,7 +2588,11 @@ class TaskManager extends ChangeNotifier {
     final route = task.diagnostics?[keyImportStorageRoute];
     final reason = task.diagnostics?[keyImportStorageReason];
     if (route != TypedImportCommitPersistence.typedV2RouteValue ||
-        reason != TypedImportCommitPersistence.typedCandidateReadyReasonValue) {
+        reason !=
+            (task.diagnostics?[documentImportEntryMarkerKey] == snapshotEntry
+                ? snapshotReason
+                : TypedImportCommitPersistence
+                    .typedCandidateReadyReasonValue)) {
       return const TypedCommitLeaseResult(
         TypedCommitLeaseStatus.taskNotPendingReview,
       );
@@ -2576,8 +2617,7 @@ class TaskManager extends ChangeNotifier {
       attemptNumber: attemptNumber,
       reviewDraftRevision: expectedReviewDraftRevision,
       storageRoute: TypedImportCommitPersistence.typedV2RouteValue,
-      storageReason:
-          TypedImportCommitPersistence.typedCandidateReadyReasonValue,
+      storageReason: reason as String,
     );
     _typedCommitLeases[taskId] = lease;
     return TypedCommitLeaseResult.acquired(lease);

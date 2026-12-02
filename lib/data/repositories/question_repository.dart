@@ -1,5 +1,13 @@
 import 'dart:convert';
 
+import '../../application/import/snapshot_import.dart';
+import '../../application/import_review/typed_review_snapshot.dart';
+import '../../application/import_review/review_session.dart';
+import '../../core/database/snapshot_receipt_v39_schema.dart';
+import '../../domain/generated_question/generated_question_contract.dart';
+import '../../services/backup/sha256.dart';
+import '../models/review_draft_cas.dart';
+
 import 'package:uuid/uuid.dart';
 
 import '../../application/answer_completion/document_question_set_seed.dart';
@@ -42,6 +50,8 @@ export '../../application/safe_write/typed_answer_command.dart'
 
 import '../../utils/ai_data_sanitizer.dart';
 import '../../data/repositories/settings_repository.dart';
+
+part 'snapshot_import_repository.dart';
 
 const String _globalWrongBookBankName = '🔥 全局错题本';
 const String _uncategorizedFolderName = '📁 未分类题库';
@@ -219,7 +229,7 @@ class QuestionRepository
     if (trimmedBankName.isEmpty) {
       throw ArgumentError('Bank name is required.');
     }
-    if (questions.isEmpty) {
+    if (questions.isEmpty && guard.storageReason != snapshotReason) {
       throw ArgumentError('At least one question is required.');
     }
     _validateImportCommitGuard(guard);
@@ -242,26 +252,34 @@ class QuestionRepository
       return await db.transaction((txn) async {
         final authority = await _validatePersistedImportTask(
             txn, guard, trimmedBankName, folderName);
+        final snapshot = guard.storageReason == snapshotReason
+            ? await _validateSnapshotCommit(
+                txn, guard, trimmedBankName, questions, frozenWrites)
+            : null;
         final resolvedFolderName = await _resolveImportCommitFolder(
           txn,
           bankName: trimmedBankName,
           folderName: folderName,
           targetKind: authority.targetKind,
         );
-        await reconcilePreexistingTrainingBindingDrift(txn,
-            affectedBankNames: [trimmedBankName]);
-        await _writeFrozenV2Batch(
-          txn,
-          bankName: trimmedBankName,
-          resolvedFolderName: resolvedFolderName,
-          frozenWrites: frozenWrites,
-          assetIdentities: assetIdentities,
-        );
+        if (frozenWrites.isNotEmpty) {
+          await reconcilePreexistingTrainingBindingDrift(txn,
+              affectedBankNames: [trimmedBankName]);
+          await _writeFrozenV2Batch(
+            txn,
+            bankName: trimmedBankName,
+            resolvedFolderName: resolvedFolderName,
+            frozenWrites: frozenWrites,
+            assetIdentities: assetIdentities,
+          );
+        }
         final seed = authority.seed;
-        if (seed != null) {
+        final setId =
+            seed != null && frozenWrites.isNotEmpty ? _uuid.v4() : null;
+        if (seed != null && setId != null) {
           await const ImportedQuestionSetPersistenceKernel().write(
             txn,
-            setId: _uuid.v4(),
+            setId: setId,
             bankName: trimmedBankName,
             seed: seed,
             createdAt: nowUtcSeconds,
@@ -269,6 +287,9 @@ class QuestionRepository
                 .map((write) => write.questionRow['id']! as String)
                 .toList(growable: false),
           );
+        }
+        if (snapshot != null) {
+          await _recordSnapshotResult(txn, snapshot, frozenWrites, setId);
         }
         final updated = await txn.update(
           'import_tasks',
@@ -291,8 +312,10 @@ class QuestionRepository
             TypedImportCommitPersistenceFailure.transactionFailed,
           );
         }
-        await invalidateTrainingBindingsAtFinalState(txn,
-            affectedBankNames: [trimmedBankName]);
+        if (frozenWrites.isNotEmpty) {
+          await invalidateTrainingBindingsAtFinalState(txn,
+              affectedBankNames: [trimmedBankName]);
+        }
         return TypedImportCommitPersistenceResult(
           questionCount: frozenWrites.length,
           completedAt: nowUtcSeconds,
@@ -614,8 +637,9 @@ class QuestionRepository
         guard.attemptNumber > 0 &&
         guard.reviewDraftRevision > 0 &&
         guard.storageRoute == TypedImportCommitPersistence.typedV2RouteValue &&
-        guard.storageReason ==
-            TypedImportCommitPersistence.typedCandidateReadyReasonValue;
+        (guard.storageReason ==
+                TypedImportCommitPersistence.typedCandidateReadyReasonValue ||
+            guard.storageReason == snapshotReason);
     if (!guardValid) {
       throw ArgumentError('Typed import commit guard is invalid.');
     }
@@ -748,7 +772,9 @@ class QuestionRepository
     final reason =
         diagnostics[TypedImportCommitPersistence.keyImportStorageReason];
     if (reason is! String ||
-        reason != TypedImportCommitPersistence.typedCandidateReadyReasonValue) {
+        reason != guard.storageReason ||
+        ((diagnostics[documentImportEntryMarkerKey] == snapshotEntry) !=
+            (reason == snapshotReason))) {
       throw const TypedImportCommitPersistenceException(
         TypedImportCommitPersistenceFailure.invalidTaskMetadata,
       );
@@ -787,7 +813,8 @@ class QuestionRepository
     }
     final DocumentQuestionSetSeed? seed;
     try {
-      seed = readDocumentQuestionSetSeed(diagnostics);
+      seed = readDocumentQuestionSetSeed(diagnostics,
+          allowContentTransfer: reason == snapshotReason);
     } on DocumentQuestionSetSeedException {
       throw const TypedImportCommitPersistenceException(
         TypedImportCommitPersistenceFailure.invalidTaskMetadata,

@@ -1,6 +1,7 @@
 import '../../application/backup/backup_restore_gate.dart';
 import '../../application/content/content_asset_authority.dart';
 import '../../application/import_review/typed_review_snapshot.dart';
+import '../../application/import/snapshot_import.dart';
 import '../../core/observability/app_logger.dart';
 import '../../data/models/question_draft.dart';
 import '../../data/models/typed_import_commit_guard.dart';
@@ -114,6 +115,52 @@ class ImportCommitService {
   final TaskManager _taskManager;
   final TypedReviewResultBuilder _typedResultBuilder;
   final ContentAssetStore? _contentAssetStore;
+
+  /// Package Review saves every edit before confirmation. Consume that exact
+  /// typed result without running document/OCR field or retention policies.
+  Future<void> commitSnapshotReview(SnapshotReview current) =>
+      BackupRestoreMutationGate.instance.runMutation(() async {
+        final drafts = current.acceptedDrafts();
+        final acquired = await _taskManager.beginTypedCommitAttempt(
+            taskId: current.taskId,
+            attemptToken: current.attemptToken,
+            attemptNumber: 1,
+            expectedReviewDraftRevision: current.revision);
+        final lease = acquired.lease;
+        if (lease == null) {
+          throw SnapshotImportException(
+              acquired.status == TypedCommitLeaseStatus.commitInProgress
+                  ? 'commit_in_progress'
+                  : 'stale_review');
+        }
+        final message =
+            drafts.isEmpty ? '已拒绝全部，导入 0 题' : '已导入 ${drafts.length} 题';
+        try {
+          if (lease.storageReason != snapshotReason ||
+              lease.storageRoute != 'typedV2') {
+            throw const SnapshotImportException('invalid_draft');
+          }
+          final result =
+              await _questionRepository.commitQuestionDraftsV2ForImport(
+                  bankName: current.bankName,
+                  folderName: null,
+                  questions: drafts,
+                  guard: TypedImportCommitGuard(
+                      taskId: current.taskId,
+                      attemptToken: lease.attemptToken,
+                      attemptNumber: lease.attemptNumber,
+                      reviewDraftRevision: lease.reviewDraftRevision,
+                      storageRoute: lease.storageRoute,
+                      storageReason: lease.storageReason),
+                  completionText: message);
+          _taskManager.applyDurableTypedCommitCompletion(
+              lease: lease,
+              completionText: message,
+              completedAt: result.completedAt);
+        } finally {
+          _taskManager.releaseTypedCommitLease(lease);
+        }
+      });
 
   /// Legacy V1 compatibility writer. Behavior is frozen by the R7B baseline:
   /// finalize -> analyzer -> blocking policy -> `saveQuestionDraftsToBank` ->
@@ -496,6 +543,10 @@ class ImportCommitService {
 
     var durableApplied = false;
     try {
+      if (lease.storageReason != validated.reason) {
+        throw const TypedReviewCommitException(
+            TypedReviewCommitFailure.invalidRoute);
+      }
       final finalizedMaps = finalizeAndAuditImportQuestions(
         items.map((input) => input.currentDraft.toMap()),
         mode: explanationRetentionMode,

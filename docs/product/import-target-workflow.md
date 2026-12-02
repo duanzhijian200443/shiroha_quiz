@@ -71,3 +71,7 @@ New grouping-aware document tasks use separately versioned `document_v4` plus th
 ZIP remains one top-level task/set boundary. OCR retry keeps its current same-task/new-attempt contract; universal non-OCR same-task retry is not introduced here.
 
 This is a P0 design freeze; current import dispatch remains unchanged until implementation.
+
+## Local structured question packages
+
+From data management the user chooses a local question snapshot and an existing bank. The package fixes the bank before Review. Content transfer requires explicit per-item decisions. A changed bank witness requires explicit reconfirmation on the same request. All-rejected can close an orphaned draft before selecting a different destination. See [the local snapshot contract](agent-refactor/unified-access-and-content-exchange-v1.md#s16).

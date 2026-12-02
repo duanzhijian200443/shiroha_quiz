@@ -1,6 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
-import 'package:shiroha_quiz/core/database/batch_practice_v38_schema.dart';
+import 'package:shiroha_quiz/core/database/snapshot_receipt_v39_schema.dart';
 import 'package:shiroha_quiz/application/capabilities/capability.dart';
 import 'package:shiroha_quiz/application/external/external_authorization.dart';
 import 'package:shiroha_quiz/core/database/external_access_v35_schema.dart';
@@ -82,7 +82,7 @@ void main() {
     view.close();
     await f.h.reopen();
     f.compose();
-    expect(await f.h.db.getVersion(), batchPracticeSchemaVersion);
+    expect(await f.h.db.getVersion(), snapshotReceiptSchemaVersion);
     expect(await f.h.db.query('external_grants'), before);
     expect(await f.h.db.query(externalAccessPreferencesTable), isEmpty);
     final record = await f.repository.read(ref.profileId);

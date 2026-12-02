@@ -1,6 +1,6 @@
 # Shiroha 统一接入、官方远程通道与内容交换契约 v1.4
 
-> **状态：本地独立 Shiroha Link / 桌面适配器路线已标为 FROZEN 历史基线（保留源码与历史证据，不删除、不伪造退役）；Android 正式主路线已切换为 [Android Streamable HTTP MCP v1](android-http-mcp-v1.md)。共享 Profile 3 / 统计 / SQLite v36 业务基础继续有效；官方远程通道与内容交换仍为待证明的 DESIGN ONLY 目标设计。**
+> **状态：本地独立 Shiroha Link / 桌面适配器路线已标为 FROZEN 历史基线（保留源码与历史证据，不删除、不伪造退役）；Android 正式主路线已切换为 [Android Streamable HTTP MCP v1](android-http-mcp-v1.md)。共享 Profile 3 / 统计 / SQLite v36 业务基础继续有效；BANK-PKG-1 已实现 §16 的本地选包源码路径，真实 App 使用待验。官方远程通道、远程内容交换与导出仍为 DESIGN ONLY。**
 >
 > 本文原有本地独立 Link（`tool/link`、`tool/android_device_adapter`、租约与 DIRTY 恢复）、官方远程通道候选与内容交换的规范保留作历史对照与既有契约依据，不修改现有运行行为，不授予凭据、网络、后台或写入权限。实施和实机验收仍须分别取得适用授权。
 
@@ -1266,6 +1266,16 @@ typed 内容节点和空值语义复用当前安全 DTO；不得直接导出数�
 精确 typed 内容重复按既有检查处理；默认阻止重复正式写入，支持保留重复时也须明确本地决定。近似重复不承诺自动识别。
 
 来源记录至少区分：已核验的来源通道、用户选择的外部文件、包内自报元数据、接收端实际导入映射。历史 provenance 不赋予当前权限。不能把原文件名、`passageRef` 或自造 ID 当成 GeneratedEvidence。
+
+### BANK-PKG-1 本地文件接收
+
+数据管理入口接受系统选择的一份 `.shiroha-content`。读流时限制整个 ZIP 为 2 MiB，目录声明、实际解包大小、CRC、清单和 payload 摘要分别验证。STORE 和 DEFLATE 均可用。[网页制题规范和三种题型示例](../question-snapshot-authoring.md)给出六字段 item、三类节点、题内选项引用和离线打包命令。所有键严格校验。缺答用 `null`，填空／简答的显式空答案使用 `{"type":"content","content":[]}`，空解析 `[]` 与无解析 `null` 分别保留。
+
+接收事务同时发布真实任务、初稿 revision 1 和本机收据。来源为 `_importEntry=content_transfer_v1`、`typedV2/content_transfer_ready`，一个真实 attempt 对应一次审校。题内 optionKey 映射至接收端 optionId，typed 草稿、Review 项及正式存储各自拥有本地身份。每次保存绑定页面的 revision。Review 逐项保留原稿、工作内容和接受／拒绝／暂缓决定，编辑将该项恢复为待决定。确认时仅消费已持久化且核对过的完整 typed ReviewResult。包模式不经过 OCR 字段 finalizer、解析保留偏好、答案提取、AI 修复或自动入库。
+
+当前本机用户的数据域由本地数据库隔离。随机 taskId 同时作为原请求的查询键。`(packageId, bankName)` 唯一定位重选请求，核对 manifest 和实际 payload 的 SHA-256 指纹后返回原任务或结果。见证单独保存现有题目的 storageId、分类和该库 Project 关系的摘要。见证变化保留原草稿。用户核对当前同名题库后可更新原任务的见证和 revision，原编辑保留、决定重新确认。原库已消失时仍可全部拒绝并关闭原请求。选择其他库须重新选择并审校。新包的批内／现库 typed 重复或旧投影重叠在选择目标时提示，并在最终事务重新检查。
+
+接受集、题集及实际 storageId 映射与任务、收据终态同事务发布。全拒绝发布 rejected，零学习数据写入。结果未知时按原 taskId 查询。正式数据保留在便携 B0，草稿、接收收据和本地键随 ImportTask 清除。真实目标 App 文件选择器、远端交换和导出各自独立验收。
 
 ### 16.6 多人分享与重分享
 

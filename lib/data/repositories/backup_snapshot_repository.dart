@@ -10,6 +10,7 @@ import '../../core/database/database_helper.dart';
 import '../../core/database/training_content_v29_schema.dart';
 import '../../core/database/study_activity_v30_schema.dart';
 import '../../core/database/batch_practice_v38_schema.dart';
+import '../../core/database/snapshot_receipt_v39_schema.dart';
 import 'batch_practice_backup_validator.dart';
 import '../../core/database/practice_confirmation_v37_schema.dart';
 import '../../core/database/import_task_v31_schema.dart';
@@ -190,6 +191,7 @@ final class BackupSnapshotRepository {
       await validateExternalAuthorizationSchema(db);
       await validateExternalAuthorizationData(db);
       await validateExternalAccessV35Schema(db);
+      await validateSnapshotReceiptSchema(db);
     } catch (_) {
       throw const BackupException(BackupFailure.databaseInvalid);
     }
@@ -212,6 +214,7 @@ final class BackupSnapshotRepository {
       await db.delete('questions_fts');
     }
 
+    await db.delete(snapshotReceiptTable);
     await db.delete('import_tasks');
     await db.delete('content_asset_reclamation_observations');
     if (await _tableExists(db, 'app_settings')) {
@@ -244,6 +247,7 @@ final class BackupSnapshotRepository {
       await validateExternalAuthorizationSchema(db);
       await validateExternalAuthorizationData(db);
       await validateExternalAccessV35Schema(db);
+      await validateSnapshotReceiptSchema(db);
       await validateTrainingContentV29Schema(db);
       await validatePracticeConfirmationSchema(db);
       await validatePracticeConfirmationData(db);
@@ -271,6 +275,7 @@ final class BackupSnapshotRepository {
       'retrieval_index_heads',
       'retrieval_chunks',
       'retrieval_chunks_fts',
+      snapshotReceiptTable,
       'import_tasks',
       'content_asset_reclamation_observations',
       'questions_fts',

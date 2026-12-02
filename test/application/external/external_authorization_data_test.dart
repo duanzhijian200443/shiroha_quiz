@@ -1,7 +1,7 @@
 import 'package:uuid/uuid.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
-import 'package:shiroha_quiz/core/database/batch_practice_v38_schema.dart';
+import 'package:shiroha_quiz/core/database/snapshot_receipt_v39_schema.dart';
 import 'package:shiroha_quiz/application/backup/backup_restore_gate.dart';
 import 'package:shiroha_quiz/application/capabilities/capability.dart';
 import 'package:shiroha_quiz/application/external/external_authorization.dart';
@@ -366,7 +366,7 @@ void main() {
         "SELECT name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'");
     await h.db.setVersion(32);
     await h.reopen();
-    expect(await h.db.getVersion(), batchPracticeSchemaVersion);
+    expect(await h.db.getVersion(), snapshotReceiptSchemaVersion);
     expect(await h.db.query('bank_folders'), oldRows);
     expect((await h.repository.read(proposal.proposalId, h.local)).toJson(),
         original.toJson());

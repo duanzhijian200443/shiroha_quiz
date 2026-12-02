@@ -14,6 +14,22 @@ closure) are COMPLETE. B0 itself added no migration or dependency changes. At
 that closure point the runtime schema was v23 because the additive
 AnswerAttempt migration followed the original B0-P0 v22 freeze.
 
+### Local question snapshot import, schema v39
+
+The profile database adds `snapshot_receipts` for the original local
+import task and its accepted storage IDs. Its unique package/target identity
+is independent of the current target witness. Receipt recovery survives local
+terminal task cleanup. Ordinary restarts retain the pending ImportTask and its
+typed ReviewDraft until local settlement.
+
+Portable export scrubs all snapshot receipts and import tasks from the
+candidate database. Restore validates the v39 schema and requires both tables
+to be empty before installation. Confirmed Questions, sidecars, review states,
+and ordered ImportedQuestionSet members retain their existing B0 inclusion.
+Raw rollback retains the local receipts and task rows captured before restore.
+Supported pre-v39 snapshots migrate in staging with an empty receipt table.
+The B0 container version remains 2.
+
 ### Batch practice sessions, schema v38
 
 The sanitized profile database includes `batch_practice_sessions` and
@@ -99,7 +115,7 @@ does not add a runtime scrub, database migration or recovery implementation.
 Formally imported Questions and LibraryFiles follow their existing INCLUDE
 rules. Pending import/Review content follows its real owner's existing B0
 policy; it does not acquire GeneratedQuestion Proposal inclusion by analogy.
-Future minimal TransferReceipt/control records are local recovery state:
+Local snapshot receipts and transfer control records are local recovery state:
 portable B0 excludes them by default, while raw rollback retains the original
 local records. Portable provenance would need a separately defined safe history
 projection, not export of active tasks/permissions. Restore never automatically
@@ -109,7 +125,7 @@ be delivered together if exchange persistence is implemented.
 
 ### Current-state amendment: AnswerAttempt schema v26
 
-This amendment raised the runtime to v26; the current runtime is v38 as stated
+This amendment raised the runtime to v26; the current runtime is v39 as stated
 below. Staged v25 databases rebuild `answer_attempts` inside
 DatabaseHelper's upgrade transaction, preserving all rows and both indexes;
 only the modality CHECK gains `image`. Image payload v1 uses `source_file_id`
@@ -123,7 +139,7 @@ prior schema boundary.
 ### Current-state amendment: Answer Completion schema v28
 
 ANSWER-COMP-D1 implemented the frozen Answer Completion relation as the
-additive v28 schema; **the current runtime is v38**. `imported_question_sets` /
+additive v28 schema; **the current runtime is v39**. `imported_question_sets` /
 `imported_question_set_items` — with their constraints, bank lookup index and
 required relationship triggers — are durable INCLUDE state, protected by the
 existing strict schema validator and by B0 portable-data relationship
@@ -322,7 +338,7 @@ closure are both implemented; the successor document records the evidence.
 ### Historical amendment: AI Config schema v24
 
 At that amendment's closure, runtime and current-runtime backup fixtures used
-schema **v24**; the current runtime is v38 as stated above.
+schema **v24**; the current runtime is v39 as stated above.
 The four additive AI configuration tables (`ai_providers`, `ai_models`,
 `ai_model_capability_claims`, `ai_capability_bindings`) are authoritative
 INCLUDE state. None has a credential column. Legacy `ai_engines.api_key` and
@@ -1177,7 +1193,7 @@ B0 v0 explicitly excludes:
 - credential backup;
 - ParsedArtifact backup;
 - RAG cache backup;
-- future database schema migrations beyond the current runtime (v38);
+- future database schema migrations beyond the current runtime (v39);
 - DATA-MGMT destructive features;
 - UI redesign.
 
@@ -1236,7 +1252,7 @@ B0 .shiroha Backup / Restore — CLOSED / FROZEN
 The B0-V0 acceptance suite must cover:
 
 1. empty/fresh app export + restore;
-2. realistic populated current-schema v38 round trip;
+2. realistic populated current-schema v39 round trip;
 3. Questions + typed sidecars + `answer_attempts` preserved;
 4. FSRS/review history preserved;
 5. Library files + bytes/digests preserved;
