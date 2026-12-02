@@ -9,24 +9,31 @@ class AnswerBlockMatcher {
   );
 
   static final RegExp _numberPrefix = RegExp(
-    r'^\s*(?:第\s*)?(\d{1,3})(?!\d)\s*'
-    // A decimal point or the colon in a ratio equation can follow a coefficient.
-    r'(?:(题|、|[.．](?![0-9０-９])|[:：](?![0-9０-９]+\s*[=＝]))\s*)?'
-    r'(?:(正确答案|答案)\s*)?[:：]?\s*',
+    r'^\s*(?:第\s*)?(?<number>\d{1,3})(?!\d)\s*'
+    r'(?:(?<marker>题|[、:：.．])(?<spacing>\s*))?'
+    r'(?:(?<label>正确答案|答案)\s*)?[:：]?\s*',
   );
 
   static final RegExp _choiceAnswer = RegExp(
     r'^([A-DＡ-Ｄ]{1,4}|[√×]|对|错|正确|错误)(?=[\s，,。．.;；]|$)',
   );
 
-  // 无分隔符的客观简写可以独立成行或带解析，但不能是算式的开头。
+  // A compact choice may end at punctuation regardless of the wording of its note.
   static final RegExp _compactChoiceTail = RegExp(
-    r'^[\s，,。．.;；]*(?:$|解析|分析|详解|因为|所以|本题|考查)',
+    r'^\s*(?:$|[，,。;；]|[.．](?![0-9０-９])|[\p{L}]+\s*[:：]|解析|分析|详解|因为|所以|本题|考查)',
+    unicode: true,
   );
-
-  static final RegExp _subjectiveAnswer = RegExp(
-    r'^(.{1,80}?)(?=\s+(?:解析|分析)[:：]|$)',
+  static final RegExp _noteContent = RegExp(r'[^\s，,。．.;；]');
+  static final RegExp _inlineExplanation = RegExp(
+    r'\s+(?:解析|分析|详解)\s*[:：]',
   );
+  static final RegExp _explanationLine = RegExp(
+    r'^\s*(?:解析|分析|详解)\s*(?:[:：]|$)',
+  );
+  static final RegExp _numericLiteral =
+      RegExp(r'^[0-9０-９]+(?:[.．][0-9０-９]+)?$');
+  static final RegExp _startsWithDigit = RegExp(r'^[0-9０-９]');
+  static final RegExp _equality = RegExp(r'[=＝]');
 
   ({String questionBodyText, Map<int, String> answers, String answerBlockText})
       splitAnswerBlock(
@@ -41,31 +48,52 @@ class AnswerBlockMatcher {
       );
     }
 
-    // 从文末查找含有效编号答案的独立区块。
-    for (final match in matches.reversed) {
+    // A standalone 解析 may head a legacy answer key, or introduce notes
+    // inside an explicit answer key. Keep the latter with its parent section.
+    final candidates = [
+      ...matches.reversed.where((m) => m[1] != '解析'),
+      ...matches.reversed.where((m) => m[1] == '解析'),
+    ];
+    for (final match in candidates) {
       final answerTextCandidate = rawText.substring(match.start);
       final questionTextCandidate = rawText.substring(0, match.start).trim();
 
       final choiceAnswers = <int, String>{};
       final subjectiveAnswers = <int, String>{};
-      for (final line in LineSplitter.split(answerTextCandidate)) {
+      var inExplanation = false;
+      for (final line in LineSplitter.split(answerTextCandidate).skip(1)) {
+        if (_explanationLine.hasMatch(line)) {
+          // With no preceding item, this standalone heading owns its own key.
+          if (_answerStart.hasMatch(line) &&
+              choiceAnswers.isEmpty &&
+              subjectiveAnswers.isEmpty) {
+            break;
+          }
+          inExplanation = true;
+          continue;
+        }
         final prefix = _numberPrefix.firstMatch(line);
         if (prefix == null) continue;
-        final number = int.parse(prefix.group(1)!);
-        final hasNumberMarker = prefix[2] != null || prefix[3] != null;
+        final number = int.parse(prefix.namedGroup('number')!);
+        final hasNumberMarker = prefix.namedGroup('marker') != null ||
+            prefix.namedGroup('label') != null;
         final value = line.substring(prefix.end).trim();
         final choice = _choiceAnswer.firstMatch(value);
         if (choice != null &&
             (hasNumberMarker ||
                 _compactChoiceTail.hasMatch(value.substring(choice.end)))) {
           choiceAnswers[number] = choice.group(1)!;
+          inExplanation = _noteContent.hasMatch(value.substring(choice.end));
           continue;
         }
-        // 主观答案可以是任意短文本，因此必须先确认它确实属于这个题号。
         if (!hasNumberMarker) continue;
-        final answer = _subjectiveAnswer.firstMatch(value)?.group(1)?.trim();
-        if (answer != null && _isSafeSubjectiveAnswer(answer)) {
+        final note = _inlineExplanation.firstMatch(value);
+        final answer = value.substring(0, note?.start).trim();
+        if (_isSafeSubjectiveAnswer(answer) &&
+            _startsSubjectiveItem(prefix, answer,
+                inExplanation: inExplanation, hasNote: note != null)) {
           subjectiveAnswers[number] = answer;
+          inExplanation = note != null;
         }
       }
 
@@ -86,6 +114,30 @@ class AnswerBlockMatcher {
       answers: const <int, String>{},
       answerBlockText: ''
     );
+  }
+
+  bool _startsSubjectiveItem(RegExpMatch prefix, String answer,
+      {required bool inExplanation, required bool hasNote}) {
+    if (prefix.namedGroup('label') != null) return true;
+    final marker = prefix.namedGroup('marker');
+    if ((marker == '.' || marker == '．') &&
+        prefix.namedGroup('spacing') == '' &&
+        _startsWithDigit.hasMatch(answer)) {
+      // In a derivation, a single decimal such as 2.5 has no item boundary.
+      // In 2.2.5 the first dot separates the number from a whole decimal answer.
+      return _numericLiteral.hasMatch(answer) &&
+          (!inExplanation || hasNote || answer.contains(RegExp(r'[.．]')));
+    }
+    if (inExplanation && !hasNote && (marker == ':' || marker == '：')) {
+      // A bare ratio equation continues the preceding note. Ordinary numeric
+      // keys such as 2:3 and explicitly labelled equations remain valid.
+      if (_equality.hasMatch(answer) &&
+          (_startsWithDigit.hasMatch(answer) ||
+              answer.contains(RegExp(r'[:：]')))) {
+        return false;
+      }
+    }
+    return true;
   }
 
   bool _isSafeSubjectiveAnswer(String value) {

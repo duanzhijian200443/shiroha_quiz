@@ -14,8 +14,11 @@ void main() {
         '2.5x = 8',
         '2．5',
         '2:3 = 4:6',
+        '2 : 3 = 4 : 6',
+        '2 ： x ＝ 4 ： y',
         '2 × 4 = 8',
         '2A = 8',
+        '2A .5 = 8',
         '2 + 6 = 8',
         r'2\sqrt{x} = 8',
         '2 因为某条件成立',
@@ -26,6 +29,51 @@ void main() {
         );
         expect(result.answers, {1: 'A', 3: 'x = 4'}, reason: line);
       }
+    });
+
+    test('空的答案标题不截走后续独立解析区前的正文', () {
+      const questionText = '题目一\n答案\n待填写的正文';
+      final result = const AnswerBlockMatcher()
+          .splitAnswerBlock('$questionText\n解析\n1. A');
+      expect(result.questionBodyText, questionText);
+      expect(result.answers, {1: 'A'});
+    });
+
+    test('独立解析段保留上题归属，明确的新答案行结束续行', () {
+      const matcher = AnswerBlockMatcher();
+      for (final note in ['解析', '分析：如下。']) {
+        final result = matcher.splitAnswerBlock([
+          '题干',
+          '参考答案',
+          '1B，另有普通说明。',
+          '3. x = 4',
+          note,
+          '2 : 3 = 4 : 6',
+          '2.5',
+          '2A = 8',
+          '4.2.5 解析：计算。',
+          '第5题：2 : 3 = 4 : 6',
+          '6:3',
+        ].join('\n'));
+        expect(result.questionBodyText, '题干');
+        expect(result.answers,
+            {1: 'B', 3: 'x = 4', 4: '2.5', 5: '2 : 3 = 4 : 6', 6: '3'});
+      }
+    });
+
+    test('独立答案行保留数字、明确的小数和紧凑客观项的说明', () {
+      final result = const AnswerBlockMatcher().splitAnswerBlock([
+        '题干',
+        '参考答案',
+        '1:3',
+        '2.2.5 解析：五除以二。',
+        '第3题：2.5',
+        '4C；任意短评。',
+        '5D，理由：由图可得。',
+        '6ＡＤ。另见附图。',
+      ].join('\n'));
+      expect(result.answers,
+          {1: '3', 2: '2.5', 3: '2.5', 4: 'C', 5: 'D', 6: 'ＡＤ'});
     });
 
     test('明确编号支持数学短答案，紧凑客观答案继续优先', () {

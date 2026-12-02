@@ -331,6 +331,50 @@ void main() {
     expect(rows.map((row) => row['standard_answer']), ['A', '', 'X = 4']);
   });
 
+  test('DOCX Review keeps a spaced ratio equation with its explanation',
+      () async {
+    final task = await _reviewSyntheticDocx(manager, const [
+      '1. 请选择。',
+      'A. 甲',
+      'B. 乙',
+      '2. 简述结果。',
+      '3. 求变量。',
+      '参考答案',
+      '1. A',
+      '3. x = 4 解析：化简如下。',
+      '2 : 3 = 4 : 6',
+    ]);
+    expect(task.parsedData!.map((row) => row['standard_answer']),
+        ['A', '', 'X = 4']);
+  });
+
+  test('DOCX Review preserves a compact objective answer with an ordinary note',
+      () async {
+    final task = await _reviewSyntheticDocx(manager, const [
+      '1. 请选择。',
+      'A. 甲',
+      'B. 乙',
+      '2. 求比例。',
+      '参考答案',
+      '1B，理由：由图可得。',
+      '第2题：2 : 3 = 4 : 6',
+    ]);
+    expect(task.parsedData!.map((row) => row['standard_answer']),
+        ['B', '2 : 3 = 4 : 6']);
+  });
+
+  test('DOCX Review preserves compact decimal answers in a subjective key',
+      () async {
+    final task = await _reviewSyntheticDocx(manager, const [
+      '1. 求数值。',
+      '2. 求五的一半。',
+      '参考答案',
+      '1:3',
+      '2.2.5 解析：五除以二。',
+    ]);
+    expect(task.parsedData!.map((row) => row['standard_answer']), ['3', '2.5']);
+  });
+
   test('DOCX Review prefers objective keys and rejects unsafe subjective text',
       () async {
     final task = await _reviewSyntheticDocx(manager, [
