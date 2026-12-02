@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shiroha_quiz/application/practice/batch_practice.dart';
 import 'package:shiroha_quiz/application/practice/immediate_practice.dart';
+import 'package:shiroha_quiz/application/practice/practice_origin.dart';
 import 'package:shiroha_quiz/application/practice/practice_session_mutation_command.dart';
 import 'package:shiroha_quiz/application/practice/record_answer_attempt_command.dart';
 import 'package:shiroha_quiz/application/questions/question_mutation_command.dart';
@@ -26,6 +27,23 @@ class _OtherPracticePorts extends Fake
         PracticeSessionMutationPersistencePort,
         AnswerAttemptPersistencePort {}
 
+class _ActionPracticePorts extends _OtherPracticePorts {
+  _ActionPracticePorts(this.database);
+  final Database database;
+  final deleted = <String>[];
+  final savedPreviews = <Map<String, dynamic>>[];
+  @override
+  Future<void> deleteQuestion(String id) async {
+    deleted.add(id);
+    await database.delete('questions', where: 'id=?', whereArgs: [id]);
+  }
+
+  @override
+  Future<void> savePreviewQuestion(Map<String, dynamic> question) async {
+    savedPreviews.add(Map.of(question));
+  }
+}
+
 class _ObservedBatchCommand extends BatchPracticeCommand {
   _ObservedBatchCommand({
     required super.store,
@@ -33,6 +51,8 @@ class _ObservedBatchCommand extends BatchPracticeCommand {
     required super.preferences,
     required super.ticketFactory,
     required super.judgeBatch,
+    super.globalPreferences,
+    super.judgeText,
   });
 
   Future<List<BatchPracticeSummary>>? nextSummary;
@@ -98,6 +118,8 @@ void main() {
   final filters = <int?>[];
   final sends = <List<String>>[];
   var strategy = PracticeStrategy.self;
+  var mode = PracticeMode.batch;
+  var manualRating = false;
   setUpAll(() {
     sqfliteFfiInit();
     databaseFactory = databaseFactoryFfiNoIsolate;
@@ -106,6 +128,8 @@ void main() {
     filters.clear();
     sends.clear();
     strategy = PracticeStrategy.self;
+    mode = PracticeMode.batch;
+    manualRating = false;
     db = await DatabaseHelper.instance.openPathForTesting(inMemoryDatabasePath);
     for (final question in _questions) {
       await db.insert('questions', question.toMap());
@@ -126,6 +150,12 @@ void main() {
         ]);
       },
       preferences: () async => (strategy: strategy, manualRating: false),
+      globalPreferences: () async =>
+          (mode: mode, strategy: strategy, manualRating: manualRating),
+      judgeText: (question, standard, input) async {
+        sends.add([input]);
+        return (verdict: PracticeVerdict.correct, feedback: '单题 AI 反馈');
+      },
       judgeBatch: (items) async {
         sends.add([for (final i in items) i.answer]);
         // Preserve the successful reply; the second item needs explicit retry.
@@ -169,6 +199,14 @@ void main() {
                 recordAttempt: RecordAnswerAttemptCommand(ports)))));
   }
 
+  PracticeCommandDependencies actionCommands(_ActionPracticePorts ports) =>
+      PracticeCommandDependencies(
+          batch: command,
+          questionMutation: QuestionMutationCommand(ports),
+          questionWriteMutation: QuestionWriteMutationCommand(ports),
+          practiceSessionMutation: PracticeSessionMutationCommand(ports),
+          recordAttempt: RecordAnswerAttemptCommand(ports));
+
   final compare = find.text('核对已保存进度');
   final reapply = find.text('将本地作答重新应用到此题');
   final discard = find.text('放弃本地修改，载入已保存进度');
@@ -205,6 +243,306 @@ void main() {
     await _tap(tester, button);
     await _wait(tester, () => find.text('只看错题').evaluate().isNotEmpty);
     await tester.pumpAndSettle();
+  }
+
+  testWidgets(
+      'prepared round opens at its saved position without selecting again',
+      (tester) async {
+    late BatchPracticeSession prepared;
+    await tester.runAsync(() async {
+      prepared = await command.open(_bank, null);
+      prepared = await command.move(prepared, 1);
+      prepared = await command.edit(
+          prepared, prepared.items.last.id, answer('已准备的作答'));
+    });
+    filters.clear();
+    await tester.pumpWidget(MaterialApp(
+        home: BatchPracticePage(
+            bankName: _bank, initialSession: prepared, command: command)));
+    await _wait(
+        tester, () => find.text('第 2 / 2 题 · 已答').evaluate().isNotEmpty);
+    expect(
+        tester.widget<EditableText>(find.byType(EditableText)).controller.text,
+        '已准备的作答');
+    expect(filters, isEmpty);
+    expect(sends, isEmpty);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+      'immediate card saves input and keeps confirmed positions read-only',
+      (tester) async {
+    mode = PracticeMode.immediate;
+    late BatchPracticeSession initial;
+    await tester.runAsync(() async {
+      initial = await command.openFormal(PracticeOrigin.bank(_bank, null),
+          bank: _bank);
+    });
+    await tester.pumpWidget(MaterialApp(
+        home: BatchPracticePage(
+            bankName: _bank, initialSession: initial, command: command)));
+    await _wait(tester, () => find.byType(TextFormField).evaluate().isNotEmpty);
+    await tester.enterText(find.byType(TextFormField), '即时第一题作答');
+    await _tap(tester, find.byTooltip('答题卡'));
+    await tester.pumpAndSettle();
+    await _tap(tester, find.text('2 · 未答'));
+    await _wait(
+        tester, () => find.text('第 2 / 2 题 · 未答').evaluate().isNotEmpty);
+    await _tap(tester, find.text('上一题'));
+    await _wait(
+        tester, () => find.text('第 1 / 2 题 · 已答').evaluate().isNotEmpty);
+    expect(
+        tester.widget<EditableText>(find.byType(EditableText)).controller.text,
+        '即时第一题作答');
+    await _tap(tester, find.text('查看答案并判定'));
+    await _wait(tester, () => find.text('标准答案').evaluate().isNotEmpty);
+    await _tap(tester, find.widgetWithText(ChoiceChip, '正确'));
+    final confirm = find.widgetWithText(FilledButton, '确认本题结果并继续');
+    await _wait(
+        tester, () => tester.widget<FilledButton>(confirm).onPressed != null);
+    await _tap(tester, confirm);
+    await _wait(
+        tester, () => find.text('第 2 / 2 题 · 未答').evaluate().isNotEmpty);
+    await _tap(tester, find.byTooltip('答题卡'));
+    await tester.pumpAndSettle();
+    await _tap(tester, find.text('1 · 正确 · 已确认'));
+    await _wait(
+        tester, () => find.text('本题已确认，回看不会再次结算。').evaluate().isNotEmpty);
+    expect(find.byType(TextFormField), findsNothing);
+    expect(find.widgetWithText(ChoiceChip, '正确'), findsNothing);
+    expect(confirm, findsNothing);
+    await tester.runAsync(() async {
+      expect(await db.query('answer_attempts'), hasLength(1));
+      expect(
+          (await db.query('answer_attempts')).single['duration_ms'],
+          isA<int>().having((value) => value, 'nonnegative duration',
+              greaterThanOrEqualTo(0)));
+      expect(await db.query('review_logs'), hasLength(1));
+    });
+    expect(sends, isEmpty);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('immediate short AI requires explicit send confirmation',
+      (tester) async {
+    strategy = PracticeStrategy.smart;
+    mode = PracticeMode.immediate;
+    late BatchPracticeSession initial;
+    await tester.runAsync(() async {
+      initial = await command.openFormal(PracticeOrigin.bank(_bank, null),
+          bank: _bank);
+    });
+    await tester.pumpWidget(MaterialApp(
+        home: BatchPracticePage(
+            bankName: _bank, initialSession: initial, command: command)));
+    await _wait(tester, () => find.byType(TextFormField).evaluate().isNotEmpty);
+    await tester.enterText(find.byType(TextFormField), '等待显式判题');
+    await tester.pump();
+    await _wait(
+        tester,
+        () =>
+            tester
+                .widget<OutlinedButton>(
+                    find.widgetWithText(OutlinedButton, '呼叫 AI 助教判卷'))
+                .onPressed !=
+            null);
+    expect(sends, isEmpty);
+    await _tap(tester, find.text('呼叫 AI 助教判卷'));
+    await tester.pumpAndSettle();
+    expect(sends, isEmpty);
+    await _tap(tester, find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(sends, isEmpty);
+    await _tap(tester, find.text('呼叫 AI 助教判卷'));
+    await tester.pumpAndSettle();
+    await _tap(tester, find.text('确认发送'));
+    await _wait(tester, () => find.text('单题 AI 反馈').evaluate().isNotEmpty);
+    expect(sends, [
+      ['等待显式判题']
+    ]);
+    await tester.runAsync(() async {
+      expect(await db.query('answer_attempts'), isEmpty);
+      expect(await db.query('review_logs'), isEmpty);
+    });
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+      'immediate fill uses local key and manual Again adds a fresh position',
+      (tester) async {
+    strategy = PracticeStrategy.smart;
+    mode = PracticeMode.immediate;
+    manualRating = true;
+    late BatchPracticeSession initial;
+    await tester.runAsync(() async {
+      const fill = Question(
+          id: 'fill',
+          bankName: _bank,
+          type: 2,
+          content: '填空题',
+          answer: '本地答案',
+          createdAt: 3);
+      await db.insert('questions', fill.toMap());
+      await db.insert('review_states', {'question_id': fill.id});
+      initial =
+          await command.openFormal(PracticeOrigin.bank(_bank, 2), bank: _bank);
+    });
+    await tester.pumpWidget(MaterialApp(
+        home: BatchPracticePage(
+            bankName: _bank, initialSession: initial, command: command)));
+    await _wait(tester, () => find.byType(TextFormField).evaluate().isNotEmpty);
+    expect(find.text('呼叫 AI 助教判卷'), findsNothing);
+    expect(find.text('拍照作答'), findsNothing);
+    await tester.enterText(find.byType(TextFormField), '本地答案');
+    await tester.pump();
+    await _tap(tester, find.text('查看答案并判定'));
+    await _wait(tester, () => find.text('原判：正确').evaluate().isNotEmpty);
+    final confirm = find.widgetWithText(FilledButton, '确认本题结果并继续');
+    expect(tester.widget<FilledButton>(confirm).onPressed, isNull);
+    await _tap(tester, find.widgetWithText(ChoiceChip, '重来'));
+    await _wait(
+        tester, () => tester.widget<FilledButton>(confirm).onPressed != null);
+    await _tap(tester, confirm);
+    await _wait(
+        tester, () => find.text('第 2 / 2 题 · 未答').evaluate().isNotEmpty);
+    expect(
+        tester.widget<EditableText>(find.byType(EditableText)).controller.text,
+        isEmpty);
+    await tester.runAsync(() async {
+      expect(await db.query('answer_attempts'), hasLength(1));
+      expect((await db.query('review_logs')).single['grade'], 1);
+    });
+    expect(sends, isEmpty);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+      'immediate More deletion preserves cancel then invalidates the original position',
+      (tester) async {
+    mode = PracticeMode.immediate;
+    late BatchPracticeSession initial;
+    final ports = _ActionPracticePorts(db);
+    await tester.runAsync(() async {
+      initial = await command.openFormal(PracticeOrigin.bank(_bank, null),
+          bank: _bank);
+    });
+    await tester.pumpWidget(MaterialApp(
+        home: BatchPracticePage(
+            bankName: _bank,
+            initialSession: initial,
+            command: command,
+            practiceCommands: actionCommands(ports))));
+    await _wait(tester, () => find.byType(TextFormField).evaluate().isNotEmpty);
+    await tester.enterText(find.byType(TextFormField), '删除前草稿');
+    Future<void> openDelete() async {
+      await _tap(tester, find.byTooltip('更多'));
+      await tester.pumpAndSettle();
+      await _tap(tester, find.text('删除题目'));
+      await _wait(tester, () => find.text('确认删除').evaluate().isNotEmpty);
+    }
+
+    await openDelete();
+    await _tap(tester, find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(ports.deleted, isEmpty);
+    expect(
+        tester.widget<EditableText>(find.byType(EditableText)).controller.text,
+        '删除前草稿');
+    await openDelete();
+    await _tap(tester, find.text('彻底删除'));
+    await _wait(
+        tester, () => find.text('第 2 / 2 题 · 未答').evaluate().isNotEmpty);
+    expect(ports.deleted, ['q1']);
+    await tester.runAsync(() async {
+      final round = await command.loadExisting(initial);
+      expect(round!.items, hasLength(2));
+      expect(round.items.first.invalid, isTrue);
+      expect(await db.query('answer_attempts'), isEmpty);
+    });
+    expect(sends, isEmpty);
+    expect(tester.takeException(), isNull);
+  });
+
+  for (final save in [false, true]) {
+    testWidgets(
+        'cross-bank variant preview ${save ? 'saves explicitly' : 'discards'} without changing the formal list',
+        (tester) async {
+      mode = PracticeMode.immediate;
+      const sourceBank = '实际来源题库';
+      late BatchPracticeSession initial;
+      final ports = _ActionPracticePorts(db);
+      var generations = 0;
+      await tester.runAsync(() async {
+        await db.update('questions', {'bank_name': sourceBank},
+            where: 'id=?', whereArgs: ['q1']);
+        initial =
+            await command.openFormal(PracticeOrigin.ordinary(_bank, 'mixed'),
+                bank: _bank,
+                select: () async => batchPracticeCandidates([
+                      for (final row
+                          in await db.query('questions', orderBy: 'created_at'))
+                        LegacyPersistedQuestion(question: Question.fromMap(row))
+                    ]));
+      });
+      await tester.pumpWidget(MaterialApp(
+          home: BatchPracticePage(
+              bankName: '混合训练展示名',
+              initialSession: initial,
+              command: command,
+              practiceCommands: actionCommands(ports),
+              variantGenerator: (source) async {
+                generations++;
+                expect(source.bankName, sourceBank);
+                expect(source.content, '题目甲');
+                return const Question(
+                    id: 'preview_new',
+                    type: 0,
+                    content: '生成的变种',
+                    options: '["A. One","B. Two"]',
+                    answer: 'A',
+                    createdAt: 3,
+                    bankName: '不应采纳的展示题库');
+              })));
+      await _wait(
+          tester, () => find.byType(TextFormField).evaluate().isNotEmpty);
+      expect(generations, 0);
+      await _tap(tester, find.byTooltip('答题卡'));
+      await tester.pumpAndSettle();
+      await _tap(tester, find.text('1 · 未答'));
+      await tester.pumpAndSettle();
+      expect(generations, 0);
+      await _tap(tester, find.byTooltip('更多'));
+      await tester.pumpAndSettle();
+      await _tap(tester, find.text('生成变种题'));
+      await _wait(tester, () => find.text('生成的变种').evaluate().isNotEmpty);
+      expect(generations, 1);
+      expect(ports.savedPreviews, isEmpty);
+      await _tap(tester, find.text('One'));
+      await tester.pumpAndSettle();
+      await _tap(tester, find.text('查看答案'));
+      await tester.pumpAndSettle();
+      await _tap(tester, find.text(save ? '收入题库' : '丢弃'));
+      await _wait(tester, () => find.text('返回首页').evaluate().isNotEmpty);
+      await _tap(tester, find.text('返回首页'));
+      await _wait(
+          tester,
+          () =>
+              find.byType(TextFormField).evaluate().isNotEmpty &&
+              tester
+                  .widget<PopupMenuButton<String>>(
+                      find.byKey(const ValueKey('formal-practice-more')))
+                  .enabled);
+      expect(ports.savedPreviews, hasLength(save ? 1 : 0));
+      if (save) expect(ports.savedPreviews.single['bank_name'], sourceBank);
+      await tester.runAsync(() async {
+        final round = await command.loadExisting(initial);
+        expect(round!.items.map((item) => item.questionId), ['q1', 'q2']);
+        expect(await db.query('answer_attempts'), isEmpty);
+        expect(await db.query('review_logs'), isEmpty);
+      });
+      expect(sends, isEmpty);
+      expect(tester.takeException(), isNull);
+    });
   }
 
   testWidgets(
@@ -633,8 +971,7 @@ void main() {
       await _tap(tester, compare);
       final reason = switch (change) {
         'freeze' => '此轮练习已提交，答案已锁定。',
-        'restart' => '已开始另一轮练习。',
-        _ => '此轮练习已清除。可以复制本地作答后退出。',
+        _ => '此轮练习已被替换或清除。可以复制本地作答后退出。',
       };
       await _wait(tester, () => find.text(reason).evaluate().isNotEmpty);
       expect(find.text('未保存答案'), findsOneWidget);
@@ -666,6 +1003,19 @@ void main() {
     final retry = find.text('重试保存');
     await _wait(tester, () => retry.evaluate().isNotEmpty);
     expect(compare, findsNothing);
+    await _tap(tester, find.text('下一题'));
+    await _wait(
+        tester,
+        () =>
+            tester
+                .widget<OutlinedButton>(
+                    find.widgetWithText(OutlinedButton, '下一题'))
+                .onPressed !=
+            null);
+    expect(find.text('第 1 / 2 题 · 已答'), findsOneWidget);
+    expect(
+        tester.widget<EditableText>(find.byType(EditableText)).controller.text,
+        '重试保留输入');
     await tester.runAsync(() => db.execute('DROP TRIGGER reject_draft'));
     await _tap(tester, retry);
     await _wait(tester, () => retry.evaluate().isEmpty);
@@ -678,10 +1028,12 @@ void main() {
   testWidgets(
       'bank type entry, persisted card navigation and explicit self settlement',
       (tester) async {
+    await tester.runAsync(() => command.open(_bank, 3));
     await renderBank(tester);
-    await _tap(tester, find.text('集中答题'));
     Future<void> enter() async {
-      await _tap(tester, find.byKey(const ValueKey('bank-practice-short')));
+      final entry = find.text('简答题 · 继续作答');
+      await _wait(tester, () => entry.evaluate().isNotEmpty);
+      await _tap(tester, entry);
       await _wait(
           tester, () => find.byType(TextFormField).evaluate().isNotEmpty);
       await tester.pumpAndSettle();

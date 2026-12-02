@@ -5,14 +5,27 @@ import 'package:flutter/material.dart';
 
 import '../../application/practice/batch_practice.dart';
 import '../../application/practice/immediate_practice.dart';
+import '../../application/practice/practice_origin.dart';
+import '../../application/practice/practice_question_view.dart';
+import '../../application/practice/photo_answer_judgement.dart';
+import '../../application/practice/photo_answer_history.dart';
 import '../../application/study_activity/study_activity_contracts.dart';
 import '../../domain/attempt/answer_attempt.dart';
+import '../../domain/content/content_node.dart';
+import '../../domain/content/rich_content.dart';
 import '../../domain/study_activity/study_activity_values.dart';
 import '../dependencies/study_activity_dependencies_scope.dart';
+import '../dependencies/ai_dependencies_scope.dart';
+import '../dependencies/practice_command_dependencies.dart';
+import '../models/practice_question_view.dart' show PracticeQuestionView;
 import '../study_activity/study_activity_route_binding.dart';
 import '../theme/design_tokens.dart';
 import '../widgets/batch_practice_content.dart';
+import '../widgets/photo_answer_transcription.dart';
+import '../widgets/practice_question_actions.dart';
 import 'batch_practice_recap_page.dart';
+import 'photo_capture_screen.dart';
+import 'practice_page.dart';
 
 enum _SubmitAction { firstBlank, freeze }
 
@@ -22,11 +35,19 @@ class BatchPracticePage extends StatefulWidget {
       required this.bankName,
       this.filterType,
       this.resumeSessionId,
+      this.initialSession,
+      this.studyActivity,
+      this.practiceCommands,
+      this.variantGenerator,
       required this.command});
   final String bankName;
   final int? filterType;
   final String? resumeSessionId;
+  final BatchPracticeSession? initialSession;
+  final StudyActivityRouteDescriptor? studyActivity;
   final BatchPracticeCommand command;
+  final PracticeCommandDependencies? practiceCommands;
+  final PracticeVariantGenerator? variantGenerator;
 
   @override
   State<BatchPracticePage> createState() => _BatchPracticePageState();
@@ -39,6 +60,7 @@ class _BatchPracticePageState extends State<BatchPracticePage>
   BatchPracticeSession? _session;
   StudyActivityRouteBinding? _activity;
   bool _busy = false;
+  bool _opened = false;
   bool _completedUnavailable = false;
   bool _judging = false;
   bool _closing = false;
@@ -48,14 +70,37 @@ class _BatchPracticePageState extends State<BatchPracticePage>
   String? _draft;
   Future<void>? _saving;
   String? _error;
+  ConfirmedPhotoAnswer? _pendingPhoto;
+  String? _pendingPhotoItemId;
+  String? _timedItemId;
+  int? _presentedAtMs;
+  final _elapsedByItem = <String, int>{};
+  int? _answerDuration(String itemId) {
+    final started = _presentedAtMs;
+    if (_timedItemId != itemId || started == null) return null;
+    return ((_elapsedByItem[itemId] ?? 0) +
+            DateTime.now().millisecondsSinceEpoch -
+            started)
+        .clamp(0, 86400000);
+  }
+
+  final _photoHistories = <String, Future<List<PhotoAnswerHistoryEntry>>>{};
   // _session keeps the original item and _draft keeps even an intentional clear.
   // A completed comparison can legitimately find no saved round after a purge.
   ({bool loaded, BatchPracticeSession? latest})? _comparison;
+  String get _returnLabel => _session?.origin?.isBank == false ? '返回' : '返回题库';
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_opened) return;
+    _opened = true;
     _open();
   }
 
@@ -86,10 +131,14 @@ class _BatchPracticePageState extends State<BatchPracticePage>
     });
     try {
       final resumeId = widget.resumeSessionId;
-      final session = resumeId == null
-          ? await widget.command.open(widget.bankName, widget.filterType)
-          : await widget.command.resumeUnfinished(
-              widget.bankName, widget.filterType, _session?.id ?? resumeId);
+      final session = _session != null
+          ? await widget.command.loadExisting(_session!)
+          : widget.initialSession ??
+              (resumeId == null
+                  ? await widget.command
+                      .open(widget.bankName, widget.filterType)
+                  : await widget.command.resumeUnfinished(
+                      widget.bankName, widget.filterType, resumeId));
       if (!mounted) return;
       if (session == null) {
         // The bank screen refreshes its summaries when this route returns.
@@ -119,6 +168,15 @@ class _BatchPracticePageState extends State<BatchPracticePage>
         _editorGeneration++;
       }
       _session = session;
+      final item = session.items.elementAtOrNull(session.currentIndex);
+      if (_timedItemId != item?.id) {
+        final previous = _timedItemId;
+        if (previous != null) {
+          _elapsedByItem[previous] = _answerDuration(previous) ?? 0;
+        }
+        _timedItemId = item?.id;
+        _presentedAtMs = DateTime.now().millisecondsSinceEpoch;
+      }
       _completedUnavailable = false;
       _error = null;
     });
@@ -128,12 +186,15 @@ class _BatchPracticePageState extends State<BatchPracticePage>
       _activity = null;
     } else if (session.items.isNotEmpty && _activity == null) {
       final service = StudyActivityDependenciesScope.maybeOf(context)?.service;
-      if (service != null) {
-        _activity = StudyActivityRouteBinding(
-            service: service,
-            descriptor: StudyActivityRouteDescriptor(
-                scene: StudyActivityScene.ordinaryPractice,
-                context: StudyActivityContext(bankName: widget.bankName)));
+      final descriptor = widget.studyActivity ??
+          (session.origin == null
+              ? StudyActivityRouteDescriptor(
+                  scene: StudyActivityScene.ordinaryPractice,
+                  context: StudyActivityContext(bankName: widget.bankName))
+              : null);
+      if (service != null && descriptor != null) {
+        _activity =
+            StudyActivityRouteBinding(service: service, descriptor: descriptor);
         unawaited(_activity!.begin());
       }
     }
@@ -378,6 +439,122 @@ class _BatchPracticePageState extends State<BatchPracticePage>
         judging: true);
   }
 
+  Future<void> _reveal(BatchPracticeItem item, {bool requestAi = false}) async {
+    final durationMs = _answerDuration(item.id);
+    if (requestAi) {
+      final accepted = await _ask(
+          '提交 AI 判题？', '将本题题干、参考答案和你的文字作答发送给已配置的文本模型。再次发送可能重复已处理的请求。', '确认发送');
+      if (!mounted || !accepted) return;
+    }
+    await _act(
+        (s) => widget.command.revealItem(s, item.id,
+            requestAi: requestAi, durationMs: durationMs),
+        judging: requestAi);
+  }
+
+  Future<void> _photo(BatchPracticeItem item) async {
+    final view = item.view!;
+    final dependencies = AiDependenciesScope.maybeOf(context);
+    final submission = dependencies?.photoAnswerSubmission;
+    if (dependencies == null || submission == null) return;
+    final question = view.isTyped
+        ? view.typedStem
+        : RichContent(nodes: [TextNode(view.legacyStem)]);
+    final reference = view.isTyped
+        ? view.typedAnswer
+        : RichContent(nodes: [TextNode(view.legacyAnswer)]);
+    if (question == null || reference == null) return;
+    await _act((session) async {
+      final photo = _pendingPhotoItemId == item.id ? _pendingPhoto : null;
+      final captured = photo ??
+          await _covered(() => Navigator.of(context).push<ConfirmedPhotoAnswer>(
+              MaterialPageRoute(
+                  builder: (_) => PhotoCaptureScreen.subjectiveAnswer(
+                      photoAnswerJudgement: dependencies.photoAnswerJudgement,
+                      questionKind: PhotoAnswerQuestionKind.shortAnswer,
+                      question: question,
+                      standardAnswer: reference))));
+      if (!mounted || captured == null || !captured.result.isSuccess) {
+        return session;
+      }
+      _pendingPhoto = captured;
+      _pendingPhotoItemId = item.id;
+      var saved = session;
+      await submission.submit(
+          photo: captured,
+          attemptId: item.id,
+          questionId: item.questionId,
+          sessionKind:
+              session.origin?.sessionKind ?? AnswerAttemptSessionKind.normal,
+          answeredAt: DateTime.now().millisecondsSinceEpoch ~/ 1000,
+          durationMs: _answerDuration(item.id),
+          replaceTextDraft: (attempt) async {
+            saved = await widget.command.savePhoto(session, item.id, attempt);
+          });
+      _pendingPhoto = null;
+      _pendingPhotoItemId = null;
+      _photoHistories.remove(item.questionId);
+      return saved;
+    });
+  }
+
+  Future<void> _variant(BatchPracticeItem item, PracticeQuestionView view) =>
+      _act((session) async {
+        final variant = await generatePracticeVariant(context, view,
+            generate: widget.variantGenerator);
+        if (!mounted || _closing) return session;
+        await _covered(() => Navigator.of(context).push<void>(MaterialPageRoute(
+            builder: (_) => PracticePage(
+                bankName: view.bankName,
+                initialQuestions: [variant],
+                practiceCommands: widget.practiceCommands))));
+        if (!mounted || _closing) return session;
+        return await widget.command.loadExisting(session) ??
+            (throw BatchPracticeConflict());
+      }, judging: true);
+
+  Future<void> _deleteQuestion(BatchPracticeItem item) => _act((session) async {
+        final accepted =
+            await _covered(() => confirmPracticeQuestionDeletion(context));
+        if (!mounted || _closing || !accepted) return session;
+        await widget.practiceCommands!.questionMutation
+            .deleteQuestion(item.questionId);
+        if (!mounted || _closing) return session;
+        final latest = await widget.command.loadExisting(session);
+        if (latest == null) throw BatchPracticeConflict();
+        final deleted = latest.items.firstWhere((value) => value.id == item.id);
+        return deleted.invalid && !deleted.settled
+            ? widget.command.skipItem(latest, item.id)
+            : latest;
+      });
+
+  Widget _more(BatchPracticeSession session) {
+    final item = session.items[session.currentIndex];
+    final view = item.view;
+    final available = !_busy &&
+        !_closing &&
+        !item.invalid &&
+        !item.settled &&
+        view is PracticeQuestionView;
+    return PopupMenuButton<String>(
+        key: const ValueKey('formal-practice-more'),
+        tooltip: '更多',
+        enabled: available,
+        onSelected: (value) {
+          if (!available) return;
+          if (value == 'variant') _variant(item, view);
+          if (value == 'delete') _deleteQuestion(item);
+        },
+        itemBuilder: (_) => [
+              PopupMenuItem(
+                  value: 'variant',
+                  enabled: widget.variantGenerator != null ||
+                      AiDependenciesScope.maybeOf(context) != null,
+                  child: const Text('生成变种题')),
+              const PopupMenuItem(value: 'delete', child: Text('删除题目')),
+            ]);
+  }
+
   Future<void> _settings(BatchPracticeSession session) async {
     var strategy = session.strategy;
     var manual = session.manualRating;
@@ -455,7 +632,20 @@ class _BatchPracticePageState extends State<BatchPracticePage>
   String _status(
       BatchPracticeItem item, BatchPracticeSession session, String? payload) {
     if (item.invalid) return '已失效';
-    if (session.phase == BatchPracticePhase.answering) {
+    if (session.mode == PracticeMode.immediate) {
+      if (item.settled) {
+        if (item.finalCorrect == null) return '已跳过';
+        return item.finalCorrect == true ? '正确 · 已确认' : '错误 · 已确认';
+      }
+      if (!item.revealed) return payload == null ? '未答' : '已答';
+      if (item.finalCorrect != null) {
+        return session.needsReview(item)
+            ? '${item.finalCorrect! ? '正确' : '错误'} · 待评级'
+            : '${item.finalCorrect! ? '正确' : '错误'} · 待确认';
+      }
+    }
+    if (session.phase == BatchPracticePhase.answering &&
+        session.mode != PracticeMode.immediate) {
       return payload == null ? '未答' : '已答';
     }
     if (payload == null) return '跳过';
@@ -476,7 +666,8 @@ class _BatchPracticePageState extends State<BatchPracticePage>
   }
 
   Future<void> _card(BatchPracticeSession session) async {
-    final unfinished = session.phase == BatchPracticePhase.review
+    final unfinished = session.mode == PracticeMode.immediate ||
+            session.phase == BatchPracticePhase.review
         ? session.firstUnfinishedReview
         : -1;
     final index = await _covered(() => showModalBottomSheet<int>(
@@ -529,18 +720,31 @@ class _BatchPracticePageState extends State<BatchPracticePage>
         child: Scaffold(
             appBar: AppBar(
                 leading: BackButton(onPressed: _exit),
-                title: const Text('集中答题'),
+                title:
+                    Text(s?.mode == PracticeMode.immediate ? '即时答题' : '集中答题'),
                 actions: [
-                  if (active && s.phase == BatchPracticePhase.answering)
+                  if (active &&
+                      s.phase == BatchPracticePhase.answering &&
+                      (s.mode != PracticeMode.immediate ||
+                          !s.items
+                              .any((item) => item.revealed || item.settled)))
                     IconButton(
                         tooltip: '练习设置',
                         icon: const Icon(Icons.tune),
                         onPressed: _busy ? null : () => _settings(s)),
-                  if (active)
+                  if (active ||
+                      (s != null &&
+                          s.phase == BatchPracticePhase.completed &&
+                          !_completedUnavailable))
                     IconButton(
                         tooltip: '答题卡',
                         icon: const Icon(Icons.grid_view),
-                        onPressed: _busy ? null : () => _card(s)),
+                        onPressed:
+                            _busy ? null : () => active ? _card(s) : _recap(s)),
+                  if (active &&
+                      s.mode == PracticeMode.immediate &&
+                      widget.practiceCommands != null)
+                    _more(s),
                 ]),
             body: SafeArea(
                 child: Center(
@@ -571,7 +775,7 @@ class _BatchPracticePageState extends State<BatchPracticePage>
                                 const Text(batchPracticeRoundUnavailable),
                                 TextButton(
                                     onPressed: _exit,
-                                    child: const Text('返回题库')),
+                                    child: Text(_returnLabel)),
                               ] else if (s != null &&
                                   s.phase == BatchPracticePhase.completed) ...[
                                 Text('本次练习已结算',
@@ -588,20 +792,22 @@ class _BatchPracticePageState extends State<BatchPracticePage>
                                   FilledButton(
                                       onPressed: _busy ? null : () => _recap(s),
                                       child: const Text('查看本轮复盘')),
-                                  OutlinedButton(
-                                      onPressed: _busy
-                                          ? null
-                                          : () => _act(widget.command.restart),
-                                      child: const Text('开始下一轮')),
+                                  if (s.origin?.isBank ?? true)
+                                    OutlinedButton(
+                                        onPressed: _busy
+                                            ? null
+                                            : () =>
+                                                _act(widget.command.restart),
+                                        child: const Text('开始下一轮')),
                                   TextButton(
                                       onPressed: _exit,
-                                      child: const Text('返回题库')),
+                                      child: Text(_returnLabel)),
                                 ]),
                               ] else if (s != null && s.items.isEmpty) ...[
                                 const Text('当前没有可练习的题目'),
                                 TextButton(
                                     onPressed: _exit,
-                                    child: const Text('返回题库')),
+                                    child: Text(_returnLabel)),
                               ] else if (active)
                                 ..._question(s),
                             ]))))));
@@ -633,13 +839,15 @@ class _BatchPracticePageState extends State<BatchPracticePage>
               : batchPracticeAnswerText(saved.payload!, original.view)),
         ],
         if (latest == null)
-          const Text('此轮练习已清除。可以复制本地作答后退出。')
+          const Text('此轮练习已被替换或清除。可以复制本地作答后退出。')
         else ...[
           if (source.id != latest.id)
             const Text('已开始另一轮练习。')
           else if (saved == null || saved.invalid)
             const Text('原题已变更或删除。')
-          else if (latest.phase != BatchPracticePhase.answering)
+          else if (latest.phase != BatchPracticePhase.answering ||
+              saved.revealed ||
+              saved.settled)
             const Text('此轮练习已提交，答案已锁定。')
           else
             FilledButton(
@@ -657,7 +865,9 @@ class _BatchPracticePageState extends State<BatchPracticePage>
     final index = session.currentIndex;
     final item = session.items[index];
     final view = item.view;
-    final answering = session.phase == BatchPracticePhase.answering;
+    final immediate = session.mode == PracticeMode.immediate;
+    final answering = session.phase == BatchPracticePhase.answering &&
+        (!immediate || (!item.revealed && !item.settled));
     final payload = _dirty ? _draft : item.payload;
     final data = payload == null
         ? const <String, dynamic>{}
@@ -673,12 +883,13 @@ class _BatchPracticePageState extends State<BatchPracticePage>
     if (answering && !item.invalid && view != null) _renderedEditor = editor;
     void edit(String? payload) => _edit(editor, payload);
     return [
+      Text(widget.bankName, style: Theme.of(context).textTheme.titleSmall),
       Text(
           '第 ${index + 1} / ${session.items.length} 题 · ${_status(item, session, payload)}',
           style: Theme.of(context).textTheme.titleMedium),
       const SizedBox(height: 12),
       if (item.invalid || view == null) ...[
-        const Text('题目已变更或删除，本题跳过结算。'),
+        Text(item.settled ? '来源题当前无法展示，已确认的结果保持不变。' : '题目已变更或删除，本题跳过结算。'),
         if (payload != null)
           SelectableText('已保存的作答：${text.isEmpty ? choices.join('、') : text}'),
       ] else ...[
@@ -694,20 +905,27 @@ class _BatchPracticePageState extends State<BatchPracticePage>
               key: ValueKey(editor),
               initialValue: text,
               readOnly: !canEdit,
-              minLines: 2,
-              maxLines: 6,
+              minLines: view.kind == PracticeQuestionKind.fillBlank ? 1 : 2,
+              maxLines: view.kind == PracticeQuestionKind.fillBlank ? 1 : 5,
               decoration: const InputDecoration(
                   labelText: '我的作答', border: OutlineInputBorder()),
               onChanged: (value) => edit(value.trim().isEmpty
                   ? null
                   : AnswerAttemptPayload.text(text: value)))
         else
-          Text('我的作答：${text.isEmpty ? '未作答' : text}'),
+          Text(
+              '我的作答：${payload == null ? '未作答' : batchPracticeAnswerText(payload, view)}'),
         if (!answering) ...[
           ...batchPracticeReference(context, view),
-          if (payload != null) ..._decision(session, item),
+          if (payload != null && !item.settled) ..._decision(session, item),
         ],
       ],
+      if (immediate &&
+          view != null &&
+          item.modality != AnswerAttemptModality.choice)
+        _photoHistory(item),
+      if (item.settled)
+        Text(item.finalCorrect == null ? '本题已跳过，未写入学习记录。' : '本题已确认，回看不会再次结算。'),
       const SizedBox(height: 16),
       Wrap(spacing: 8, children: [
         OutlinedButton(
@@ -722,7 +940,52 @@ class _BatchPracticePageState extends State<BatchPracticePage>
             child: const Text('下一题')),
       ]),
       const Divider(),
-      if (answering)
+      if (immediate) ...[
+        if (answering) ...[
+          FilledButton(
+              onPressed: _busy || payload == null ? null : () => _reveal(item),
+              child: const Text('查看答案并判定')),
+          if (view != null &&
+              view.canJudgeShortAnswerAsText &&
+              session.strategy == PracticeStrategy.smart)
+            OutlinedButton(
+                onPressed: _busy || payload == null
+                    ? null
+                    : () => _reveal(item, requestAi: true),
+                child: const Text('呼叫 AI 助教判卷')),
+          if (view != null &&
+              view.kind == PracticeQuestionKind.shortAnswer &&
+              AiDependenciesScope.maybeOf(context)?.photoAnswerSubmission !=
+                  null)
+            OutlinedButton(
+                onPressed: _busy ? null : () => _photo(item),
+                child:
+                    Text(_pendingPhotoItemId == item.id ? '重试提交作答' : '拍照作答')),
+        ] else if (!item.invalid && !item.settled && payload != null) ...[
+          if (view != null &&
+              view.canJudgeShortAnswerAsText &&
+              session.strategy == PracticeStrategy.smart &&
+              item.finalCorrect == null)
+            OutlinedButton(
+                onPressed: _busy ? null : () => _reveal(item, requestAi: true),
+                child: const Text('呼叫 AI 助教判卷')),
+          FilledButton(
+              onPressed: _busy ||
+                      item.finalCorrect == null ||
+                      (session.manualRating && item.manualGrade == null)
+                  ? null
+                  : () => _act((s) => widget.command
+                      .confirmItem(s, item.id, manualGrade: item.manualGrade)),
+              child: const Text('确认本题结果并继续')),
+        ],
+        if (!item.settled &&
+            (item.invalid || (payload == null && !item.revealed)))
+          TextButton(
+              onPressed: _busy
+                  ? null
+                  : () => _act((s) => widget.command.skipItem(s, item.id)),
+              child: const Text('跳过本题')),
+      ] else if (answering)
         FilledButton(
             onPressed: _busy ? null : _freeze, child: const Text('统一提交'))
       else ...[
@@ -742,6 +1005,38 @@ class _BatchPracticePageState extends State<BatchPracticePage>
             child: const Text('确认全部结果并结算')),
       ],
     ];
+  }
+
+  Widget _photoHistory(BatchPracticeItem item) {
+    final history = AiDependenciesScope.maybeOf(context)?.photoAnswerHistory;
+    if (history == null) return const SizedBox.shrink();
+    final read = _photoHistories.putIfAbsent(
+        item.questionId, () => history.forQuestion(item.questionId));
+    return FutureBuilder<List<PhotoAnswerHistoryEntry>>(
+        future: read,
+        builder: (context, snapshot) {
+          if (snapshot.hasError) return const Text('无法加载作答图片记录，请稍后重试');
+          final entries = snapshot.data ?? const <PhotoAnswerHistoryEntry>[];
+          if (entries.isEmpty) return const SizedBox.shrink();
+          return ExpansionTile(title: const Text('拍照作答记录'), children: [
+            for (final entry in entries.reversed)
+              ListTile(
+                  title: Text(
+                      entry.evidenceAvailable ? '作答图片已保存至资料库' : '原始作答图片已清理'),
+                  subtitle: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(entry.attempt.correctness == null
+                            ? '无法可靠判断'
+                            : entry.attempt.correctness!
+                                ? '作答正确'
+                                : '作答不正确'),
+                        if (entry.transcription.isNotEmpty)
+                          PhotoAnswerTranscription(text: entry.transcription),
+                        if (entry.feedback.isNotEmpty) Text(entry.feedback),
+                      ])),
+          ]);
+        });
   }
 
   List<Widget> _decision(BatchPracticeSession session, BatchPracticeItem item) {

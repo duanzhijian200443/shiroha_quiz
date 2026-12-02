@@ -11,6 +11,7 @@ const r5aStorageHashExceptions = {
 /// Called only for the two explicitly user-authorized storage owners.
 String retainedR4StorageSource(String path, String source) {
   if (!r5aStorageHashExceptions.contains(path)) return source;
+  source = _retainedV39Source(path, source);
   final fixtures = jsonDecode(
       File('test/application/modules/fixtures/r5a_storage_additions.json')
           .readAsStringSync()) as Map;
@@ -68,6 +69,62 @@ String retainedR4StorageSource(String path, String source) {
     expect(source.split(after).length - 1, count,
         reason: 'Missing/duplicated R5A storage addition: $path');
     source = source.replaceAll(after, before);
+  }
+  return source;
+}
+
+/// The v40 owners replace the old batch DDL and validation calls. Verify each
+/// exact replacement before applying the earlier additive projection.
+String _retainedV39Source(String path, String source) {
+  final helper = path == 'lib/core/database/database_helper.dart';
+  const v39Migration = '''    if (oldVersion < snapshotReceiptSchemaVersion) {
+      await createSnapshotReceiptSchema(db);
+    }
+''';
+  const previousBatchMigration =
+      '''    if (oldVersion < batchPracticeSchemaVersion) {
+      await createBatchPracticeSchema(db);
+    }
+''';
+  const formalMigration = '''    if (oldVersion < formalPracticeSchemaVersion) {
+      await migrateFormalPracticeToV40(db, oldVersion: oldVersion);
+    }
+''';
+  final prefix = helper ? '' : '../../core/database/';
+  final indent = helper ? '    ' : '      ';
+  final replacements = [
+    (
+      "import '${prefix}formal_practice_v40_schema.dart';",
+      "import '${prefix}batch_practice_v38_schema.dart';",
+      1
+    ),
+    (
+      '${indent}await validateFormalPracticeSchema(db);',
+      '${indent}await validateBatchPracticeSchema(db);',
+      helper ? 2 : 1
+    ),
+    if (helper) ...[
+      (
+        '  static const int _dbVersion = formalPracticeSchemaVersion;',
+        '  static const int _dbVersion = snapshotReceiptSchemaVersion;',
+        1
+      ),
+      (
+        '    await createFormalPracticeSchema(db);',
+        '    await createBatchPracticeSchema(db);',
+        1
+      ),
+      (
+        v39Migration + formalMigration,
+        previousBatchMigration + v39Migration,
+        1
+      ),
+    ],
+  ];
+  for (final (current, previous, count) in replacements) {
+    expect(source.split(current).length - 1, count,
+        reason: 'Missing or duplicated v40 practice amendment in $path');
+    source = source.replaceAll(current, previous);
   }
   return source;
 }

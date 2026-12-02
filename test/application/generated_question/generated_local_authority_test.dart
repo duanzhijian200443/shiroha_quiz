@@ -2,7 +2,7 @@ import 'dart:async';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:uuid/uuid.dart';
-import 'package:shiroha_quiz/core/database/snapshot_receipt_v39_schema.dart';
+import 'package:shiroha_quiz/core/database/formal_practice_v40_schema.dart';
 import 'package:shiroha_quiz/application/backup/backup_restore_gate.dart';
 import 'package:shiroha_quiz/application/generated_question/generated_local_authority.dart';
 import 'package:shiroha_quiz/application/generated_question/generated_question_service.dart';
@@ -96,7 +96,7 @@ void main() {
     await h.reopen();
     expect(await contender().loadOrCreateOwner(), owners.first);
     expect(minted, 1);
-    expect(await h.db.getVersion(), snapshotReceiptSchemaVersion);
+    expect(await h.db.getVersion(), formalPracticeSchemaVersion);
   });
 
   test('missing setting with existing proposals stops without claiming them',

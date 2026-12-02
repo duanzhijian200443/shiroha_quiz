@@ -1,7 +1,9 @@
 # Photo answer v1
 
-Practice fillBlank and shortAnswer support both manual text answers and photo
-answers. Choice interactions expose no photo action. Manual text judging keeps
+Global formal practice grades choice and fill answers locally or by self-review.
+Immediate short-answer practice supports an explicitly requested photo answer.
+The independent legacy and preview photo surfaces retain their existing input
+contracts. Manual text judging on those surfaces keeps
 AiService.judgeAnswer; photo answers never pass transcription to that service.
 
 Presentation calls PhotoAnswerJudgementPort with the question kind, question,

@@ -20,13 +20,13 @@ import '../../core/review_engine_service.dart';
 import '../../data/models/persisted_question.dart';
 import '../../data/models/question.dart';
 import '../../domain/attempt/answer_attempt.dart';
-import '../../services/llm_service.dart';
 import '../dependencies/ai_dependencies_scope.dart';
 import '../dependencies/practice_command_dependencies.dart';
 import '../models/practice_question_view.dart';
 import 'photo_capture_screen.dart';
 import '../widgets/markdown_extensions.dart';
 import '../widgets/structured_content_renderer.dart';
+import '../widgets/practice_question_actions.dart';
 import '../theme/design_tokens.dart';
 
 typedef PhotoAnswerCaptureLauncher = Future<ConfirmedPhotoAnswer?> Function(
@@ -384,7 +384,6 @@ class _PracticePageState extends State<PracticePage> {
     final view = _currentQuestion!;
     setState(() => _isSubmittingGrade = true);
     try {
-      final preferences = await _immediateCommand.preferences();
       await _flushDraft();
       if (skip) {
         if (_savedRevision > 0) {
@@ -401,8 +400,6 @@ class _PracticePageState extends State<PracticePage> {
         if (result.grade == 1) _queue?.requeueQuestion(view.source!);
       }
       if (!mounted) return;
-      _preferredStrategy = preferences.strategy;
-      _manualRating = preferences.manualRating;
       _loadNextQuestion();
     } catch (_) {
       _message('本题未能完成，请重试或退出后恢复');
@@ -418,7 +415,7 @@ class _PracticePageState extends State<PracticePage> {
         context: context,
         builder: (ctx) => StatefulBuilder(
             builder: (ctx, update) => AlertDialog(
-                    title: const Text('练习设置'),
+                    title: const Text('本次练习设置'),
                     content: Column(mainAxisSize: MainAxisSize.min, children: [
                       DropdownButton<PracticeStrategy>(
                           value: strategy,
@@ -451,9 +448,6 @@ class _PracticePageState extends State<PracticePage> {
                     ]))));
     if (saved != true || !mounted) return;
     try {
-      await _immediateCommand
-          .setPreferences((strategy: strategy, manualRating: manual));
-      if (!mounted) return;
       setState(() {
         _preferredStrategy = strategy;
         if (!_isAnswerRevealed) _strategy = strategy;
@@ -1874,31 +1868,21 @@ class _PracticePageState extends State<PracticePage> {
   void _generateVariant() async {
     final view = _currentQuestion;
     if (view == null || _isGeneratingVariant) return;
-    final currentQuestion = view.interactionQuestion!;
 
     setState(() {
       _isGeneratingVariant = true;
     });
 
     try {
-      final newQuestion = await LLMService(
-        engineRepository: AiDependenciesScope.of(context).engineRepository,
-      ).generateVariantQuestion(currentQuestion);
+      final newQuestion = await generatePracticeVariant(context, view);
       if (!mounted) return;
 
-      if (newQuestion != null) {
-        // Enqueue the new variant to be shown immediately next!
-        _queue?.requeueQuestion(
-          LegacyPersistedQuestion(question: newQuestion),
-        );
-
-        ScaffoldMessenger.of(context).hideCurrentSnackBar();
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('✨ 变种题生成成功！已加入队列。')),
-        );
-      } else {
-        throw Exception('LLM service returned no question.');
-      }
+      // Enqueue the preview without writing it into the source bank.
+      _queue?.requeueQuestion(LegacyPersistedQuestion(question: newQuestion));
+      ScaffoldMessenger.of(context).hideCurrentSnackBar();
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('✨ 变种题生成成功！已加入队列。')),
+      );
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -1922,28 +1906,8 @@ class _PracticePageState extends State<PracticePage> {
     final qId = view.storageId;
     if (qId.isEmpty || view.isPreview) return;
 
-    final confirm = await _temporaryCover(() => showDialog<bool>(
-          context: context,
-          builder: (ctx) => AlertDialog(
-            title: const Text('确认删除'),
-            content: const Text(
-              '将删除此题以及相关的复习状态和复习日志；历史作答记录会保留，'
-              '来源文件不会被删除。如果题目仍被试卷引用，删除会被阻止。'
-              '此操作不可恢复。',
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.of(ctx).pop(false),
-                child: const Text('取消'),
-              ),
-              TextButton(
-                onPressed: () => Navigator.of(ctx).pop(true),
-                style: TextButton.styleFrom(foregroundColor: Colors.red),
-                child: const Text('彻底删除'),
-              ),
-            ],
-          ),
-        ));
+    final confirm =
+        await _temporaryCover(() => confirmPracticeQuestionDeletion(context));
 
     if (confirm != true) return;
 

@@ -1,9 +1,11 @@
+import 'dart:convert';
+
 import 'package:uuid/uuid.dart';
 
 import '../../application/practice/batch_practice.dart';
 import '../../application/practice/immediate_practice.dart';
 import '../models/practice_question_view.dart';
-import '../../core/database/batch_practice_v38_schema.dart';
+import '../../application/practice/practice_origin.dart';
 import '../../core/database/ordinary_training_bank_policy.dart';
 import '../../core/database/sqflite_runtime.dart';
 import '../../domain/attempt/answer_attempt.dart';
@@ -29,7 +31,8 @@ List<BatchPracticeCandidate> batchPracticeCandidates(
         )
     ];
 
-final class BatchPracticeRepository implements BatchPracticeStore {
+final class BatchPracticeRepository
+    implements BatchPracticeStore, FormalPracticeStore {
   BatchPracticeRepository(this._database);
 
   // A callback bound to the old composition cannot acquire the restored DB.
@@ -46,7 +49,7 @@ final class BatchPracticeRepository implements BatchPracticeStore {
                         AND (i.final_correct IS NULL OR (s.manual_rating=1 AND i.manual_grade IS NULL))
                         THEN 1 END) AS pending
       FROM $_sessions s JOIN $_items i ON i.session_id=s.id
-      WHERE s.bank=? AND s.phase IN ('answering', 'review')
+      WHERE s.bank=? AND s.mode='batch' AND substr(s.origin_key,1,8)='["bank",' AND s.phase IN ('answering', 'review')
       GROUP BY s.id, s.filter_type, s.phase ORDER BY s.filter_type
     ''', [bank]);
     return [
@@ -69,9 +72,14 @@ final class BatchPracticeRepository implements BatchPracticeStore {
     return (await _database).transaction((txn) async {
       final rows = await txn.query(_sessions,
           where: unfinishedId == null
-              ? 'bank=? AND filter_type=?'
-              : "bank=? AND filter_type=? AND id=? AND phase IN ('answering','review')",
-          whereArgs: [bank, filter, if (unfinishedId != null) unfinishedId]);
+              ? "bank=? AND filter_type=? AND mode='batch' AND origin_key=?"
+              : "bank=? AND filter_type=? AND mode='batch' AND origin_key=? AND id=? AND phase IN ('answering','review')",
+          whereArgs: [
+            bank,
+            filter,
+            PracticeOrigin.bank(bank, filter).key,
+            if (unfinishedId != null) unfinishedId
+          ]);
       return rows.isEmpty ? null : _read(txn, rows.single);
     });
   }
@@ -123,36 +131,85 @@ final class BatchPracticeRepository implements BatchPracticeStore {
   }
 
   @override
-  Future<BatchPracticeSession> start(String bank, int filter,
-      List<BatchPracticeCandidate> questions, PracticePreferences preferences,
-      {String? replacing}) async {
+  Future<BatchPracticeSession> start(
+          String bank,
+          int filter,
+          List<BatchPracticeCandidate> questions,
+          PracticePreferences preferences,
+          {String? replacing}) =>
+      _startFormal(PracticeOrigin.bank(bank, filter), bank, questions,
+          preferences, PracticeMode.batch,
+          replacing: replacing, retainCompleted: true);
+
+  @override
+  Future<BatchPracticeSession> startFormal(
+          PracticeOrigin origin,
+          String bank,
+          List<BatchPracticeCandidate> questions,
+          PracticePreferences preferences,
+          PracticeMode mode,
+          {String? replacing}) =>
+      _startFormal(origin, bank, questions, preferences, mode,
+          replacing: replacing);
+
+  Future<BatchPracticeSession> _startFormal(
+      PracticeOrigin origin,
+      String bank,
+      List<BatchPracticeCandidate> questions,
+      PracticePreferences preferences,
+      PracticeMode mode,
+      {String? replacing,
+      bool retainCompleted = false}) async {
+    final filter = origin.filterType;
+    if (origin.sourceBank != null && origin.sourceBank != bank) {
+      throw const FormatException('Practice source bank mismatch');
+    }
     return (await _database).transaction((txn) async {
       final previous = await txn.query(_sessions,
-          where: 'bank=? AND filter_type=?', whereArgs: [bank, filter]);
+          where: 'origin_key=?',
+          whereArgs: [origin.key],
+          orderBy: "CASE WHEN mode='${mode.name}' THEN 0 ELSE 1 END, id");
+      if (retainCompleted && replacing == null) {
+        final retained =
+            previous.where((row) => row['mode'] == mode.name).singleOrNull;
+        if (retained != null) return _read(txn, retained);
+      }
+      final active = previous
+          .where((row) => row['phase'] != BatchPracticePhase.completed.name)
+          .toList();
       if (replacing != null) {
-        if (previous.singleOrNull?['id'] != replacing ||
-            previous.single['phase'] != BatchPracticePhase.completed.name) {
+        final replaced =
+            previous.where((row) => row['id'] == replacing).singleOrNull;
+        if (replaced == null ||
+            replaced['phase'] != BatchPracticePhase.completed.name ||
+            active.isNotEmpty) {
           throw _conflict;
         }
-      } else if (previous.isNotEmpty) {
-        return _read(txn, previous.single);
+      } else if (active.isNotEmpty) {
+        return _read(txn, active.first);
       }
       if (questions.isEmpty) throw StateError('暂时没有可练习的题目');
-      final snapshot = await materializeExactQuestions(
+      final snapshot = await _materializeChunks(
           txn, [for (final question in questions) question.storageId],
-          maxIds: batchPracticeQuestionLimit,
           acceptsRow: (row) =>
-              (bank == globalWrongBookBankName || row['bank_name'] == bank) &&
+              (!origin.isBank ||
+                  bank == globalWrongBookBankName ||
+                  row['bank_name'] == bank) &&
               (filter == -1 ||
                   row['type'] == filter ||
                   (filter == 0 && row['type'] == 1)));
-      if (replacing != null) {
-        await txn.delete(_sessions, where: 'id=?', whereArgs: [replacing]);
+      for (final row in previous) {
+        if (row['mode'] == mode.name || row['id'] == replacing) {
+          await txn.delete(_sessions, where: 'id=?', whereArgs: [row['id']]);
+        }
       }
       final id = _uuid.v4();
       await txn.insert(_sessions, {
         'id': id,
         'bank': bank,
+        'origin_key': origin.key,
+        'mode': mode.name,
+        'session_kind': origin.sessionKind.name,
         'filter_type': filter,
         'strategy': preferences.strategy.name,
         'manual_rating': preferences.manualRating ? 1 : 0
@@ -160,7 +217,9 @@ final class BatchPracticeRepository implements BatchPracticeStore {
       for (var i = 0; i < snapshot.length; i++) {
         final question = snapshot[i];
         final fingerprint = question.practiceFingerprint;
-        if (fingerprint != questions[i].practiceFingerprint) throw _conflict;
+        if (fingerprint != questions[i].practiceFingerprint) {
+          throw _conflict;
+        }
         final view = PracticeQuestionViewAdapter.fromPersisted(question);
         final isChoice = view.kind == PracticeQuestionKind.singleChoice ||
             view.kind == PracticeQuestionKind.multipleChoice;
@@ -177,6 +236,214 @@ final class BatchPracticeRepository implements BatchPracticeStore {
     });
   }
 
+  @override
+  Future<bool> hasUnfinished(PracticeOrigin origin) async =>
+      (await (await _database).query(_sessions,
+              columns: ['id'],
+              where: "origin_key=? AND phase IN ('answering','review')",
+              whereArgs: [origin.key],
+              limit: 1))
+          .isNotEmpty;
+
+  @override
+  Future<BatchPracticeSession?> findUnfinished(
+          PracticeOrigin origin, PracticeMode preferred,
+          {String? id}) async =>
+      (await _database).transaction((txn) async {
+        final rows = await txn.query(_sessions,
+            where:
+                "origin_key=? AND phase IN ('answering','review')${id == null ? '' : ' AND id=?'}",
+            whereArgs: [origin.key, if (id != null) id],
+            orderBy:
+                "CASE WHEN mode='${preferred.name}' THEN 0 ELSE 1 END, id");
+        return rows.isEmpty ? null : _read(txn, rows.first);
+      });
+
+  @override
+  Future<BatchPracticeSession?> loadById(String id) async =>
+      (await _database).transaction((txn) async {
+        final rows = await txn.query(_sessions, where: 'id=?', whereArgs: [id]);
+        return rows.isEmpty ? null : _read(txn, rows.single);
+      });
+
+  @override
+  Future<BatchPracticeSession> revealItem(BatchPracticeSession session,
+          String itemId, PracticeJudgement judgement,
+          {int? durationMs}) =>
+      _change(session, {BatchPracticePhase.answering}, (txn, current) async {
+        final item = _item(current, itemId);
+        if (current.mode != PracticeMode.immediate ||
+            item.settled ||
+            item.invalid ||
+            item.payload == null ||
+            (item.revealed &&
+                !(current.strategy == PracticeStrategy.smart &&
+                    item.view?.canJudgeShortAnswerAsText == true &&
+                    item.finalCorrect == null &&
+                    (item.original == PracticeVerdict.none ||
+                        item.original == PracticeVerdict.failed)))) {
+          throw _conflict;
+        }
+        await _updateItem(txn, itemId, {
+          'revealed': 1,
+          if (!item.revealed && durationMs != null)
+            'duration_ms': durationMs.clamp(0, 86400000),
+          'original': judgement.verdict.name,
+          'feedback': String.fromCharCodes(judgement.feedback.runes.take(2048)),
+          'final_correct': _correctness(judgement.verdict),
+        });
+        return {};
+      });
+
+  @override
+  Future<BatchPracticeSession> savePhoto(
+          BatchPracticeSession session, String itemId, AnswerAttempt attempt) =>
+      _change(session, {BatchPracticePhase.answering}, (txn, current) async {
+        final item = _item(current, itemId);
+        if (current.mode != PracticeMode.immediate ||
+            item.settled ||
+            item.revealed ||
+            item.invalid ||
+            item.modality != AnswerAttemptModality.text ||
+            attempt.modality != AnswerAttemptModality.image ||
+            attempt.attemptId != item.id ||
+            attempt.questionId != item.questionId ||
+            attempt.sessionKind !=
+                (current.origin ??
+                        PracticeOrigin.bank(current.bank, current.filterType))
+                    .sessionKind) {
+          throw _conflict;
+        }
+        AnswerAttemptPayload.validateForModality(
+            attempt.modality, attempt.answerPayloadJson);
+        await txn.insert('answer_attempts', attempt.toMap());
+        await _updateItem(txn, item.id, {
+          'modality': 'image',
+          'payload': attempt.answerPayloadJson,
+          'answered_at': attempt.answeredAt,
+          'duration_ms': attempt.durationMs,
+          'revealed': 1,
+          'original': switch (attempt.correctness) {
+            true => 'correct',
+            false => 'incorrect',
+            null => 'none'
+          },
+          'final_correct': switch (attempt.correctness) {
+            true => 1,
+            false => 0,
+            null => null
+          },
+          'feedback': String.fromCharCodes(
+              ((jsonDecode(attempt.answerPayloadJson)
+                          as Map<String, dynamic>)['feedback'] as String? ??
+                      '')
+                  .runes
+                  .take(2048)),
+        });
+        return {};
+      });
+
+  @override
+  Future<BatchPracticeSession> confirmItem(BatchPracticeSession session,
+      String itemId, bool correct, int grade) async {
+    if (grade < 1 || grade > 4) throw RangeError.range(grade, 1, 4);
+    return (await _database).transaction((txn) async {
+      final header = await _header(txn, session.id);
+      final current = await _read(txn, header);
+      final item = _item(current, itemId);
+      if (current.mode != PracticeMode.immediate ||
+          current.origin?.key != session.origin?.key) {
+        throw _conflict;
+      }
+      if (item.settled) {
+        final receipt = await txn.rawQuery('''SELECT r.grade, a.correctness
+          FROM practice_confirmations r JOIN answer_attempts a ON a.attempt_id=r.attempt_id
+          WHERE r.attempt_id=?''', [item.id]);
+        if (receipt.singleOrNull?['grade'] != grade ||
+            item.finalCorrect != correct) {
+          throw _conflict;
+        }
+        return current;
+      }
+      if (current.revision != session.revision ||
+          current.phase != BatchPracticePhase.answering ||
+          item.invalid ||
+          !item.revealed ||
+          item.payload == null ||
+          item.finalCorrect != correct) {
+        throw _conflict;
+      }
+      final rows = await txn.query(_items, where: 'id=?', whereArgs: [item.id]);
+      final row = rows.single;
+      final attempt = AnswerAttempt(
+          attemptId: item.id,
+          questionId: item.questionId,
+          sessionKind: current.origin!.sessionKind,
+          modality: item.modality,
+          answerPayloadJson: item.payload!,
+          correctness: item.modality == AnswerAttemptModality.image
+              ? switch (item.original) {
+                  PracticeVerdict.correct => true,
+                  PracticeVerdict.incorrect => false,
+                  _ => null
+                }
+              : correct,
+          answeredAt: row['answered_at'] as int,
+          durationMs: row['duration_ms'] as int?);
+      await writePracticeConfirmation(txn, attempt,
+          revision: current.revision,
+          grade: grade,
+          strategy: current.strategy,
+          original: item.original,
+          feedback: item.feedback,
+          attemptExists: item.modality == AnswerAttemptModality.image);
+      await _updateItem(txn, item.id, {'settled': 1, 'manual_grade': grade});
+      if (grade == 1) {
+        final view = item.view!;
+        await txn.insert(_items, {
+          'id': _uuid.v4(),
+          'session_id': current.id,
+          'position': current.items.length,
+          'question_id': item.questionId,
+          'fingerprint': item.fingerprint,
+          'modality': view.kind == PracticeQuestionKind.singleChoice ||
+                  view.kind == PracticeQuestionKind.multipleChoice
+              ? 'choice'
+              : 'text',
+        });
+      }
+      await _advance(txn, current.id, current.revision,
+          await _nextImmediate(txn, current.id));
+      return _read(txn, await _header(txn, current.id));
+    });
+  }
+
+  @override
+  Future<BatchPracticeSession> skipItem(
+          BatchPracticeSession session, String itemId) =>
+      _change(session, {BatchPracticePhase.answering}, (txn, current) async {
+        final item = _item(current, itemId);
+        if (current.mode != PracticeMode.immediate ||
+            item.settled ||
+            (!item.invalid && (item.payload != null || item.revealed))) {
+          throw _conflict;
+        }
+        await _updateItem(txn, item.id, {'settled': 1});
+        return _nextImmediate(txn, current.id);
+      });
+
+  Future<_Row> _nextImmediate(Transaction txn, String id) async {
+    final next = await txn.query(_items,
+        columns: ['position'],
+        where: 'session_id=? AND settled=0',
+        whereArgs: [id],
+        orderBy: 'position',
+        limit: 1);
+    return next.isEmpty
+        ? {'phase': BatchPracticePhase.completed.name}
+        : {'current_index': next.single['position']};
+  }
+
   Future<_Row> _header(Transaction txn, String id) async {
     final rows = await txn.query(_sessions, where: 'id=?', whereArgs: [id]);
     return rows.singleOrNull ?? (throw _conflict);
@@ -187,7 +454,9 @@ final class BatchPracticeRepository implements BatchPracticeStore {
     final updated = await txn.update(
         _sessions, {...changes, 'revision': revision + 1},
         where: 'id=? AND revision=?', whereArgs: [id, revision]);
-    if (updated != 1) throw _conflict;
+    if (updated != 1) {
+      throw _conflict;
+    }
   }
 
   /// Materialize exact surviving identities in this transaction. Invalid items
@@ -205,17 +474,45 @@ final class BatchPracticeRepository implements BatchPracticeStore {
     ];
     final views = <String, PersistedQuestion>{};
     if (!completed && candidates.isNotEmpty) {
-      final placeholders = List.filled(candidates.length, '?').join(',');
-      final surviving = await txn.query('questions',
-          columns: ['id'],
-          where: 'id IN ($placeholders)',
-          whereArgs: candidates);
-      if (surviving.isNotEmpty) {
-        final questions = await materializeExactQuestions(
-            txn, [for (final row in surviving) row['id'] as String],
-            maxIds: batchPracticeQuestionLimit);
-        for (final question in questions) {
-          views[question.storageId] = question;
+      final unique = candidates.toSet().toList();
+      for (var offset = 0; offset < unique.length; offset += 64) {
+        final chunk = unique.skip(offset).take(64).toList();
+        final placeholders = List.filled(chunk.length, '?').join(',');
+        final surviving = await txn.query('questions',
+            columns: ['id'], where: 'id IN ($placeholders)', whereArgs: chunk);
+        if (surviving.isNotEmpty) {
+          final ids = [for (final row in surviving) row['id'] as String];
+          try {
+            for (final question in await materializeExactQuestions(txn, ids,
+                maxIds: 64, acceptsRow: _readableLegacy)) {
+              views[question.storageId] = question;
+            }
+          } on Object catch (error) {
+            if (error is! QuestionV2PayloadException &&
+                error is! FormatException) {
+              rethrow;
+            }
+            for (final questionId in ids) {
+              final active = rows.any((row) =>
+                  row['question_id'] == questionId &&
+                  row['invalid'] == 0 &&
+                  row['settled'] == 0);
+              try {
+                final question = (await materializeExactQuestions(
+                        txn, [questionId],
+                        maxIds: 1, acceptsRow: _readableLegacy))
+                    .single;
+                views[questionId] = question;
+              } on Object catch (error) {
+                if (active ||
+                    (error is! QuestionV2PayloadException &&
+                        error is! FormatException)) {
+                  rethrow;
+                }
+                // Settled facts remain readable when the optional current source is corrupt.
+              }
+            }
+          }
         }
       }
     }
@@ -228,7 +525,9 @@ final class BatchPracticeRepository implements BatchPracticeStore {
       // A completed answer card is a receipt. Later source changes cannot
       // revise its settled item count or its idempotent confirmation result.
       final invalid = row['invalid'] == 1 ||
-          (!completed && question?.practiceFingerprint != fingerprint);
+          (!completed &&
+              row['settled'] != 1 &&
+              question?.practiceFingerprint != fingerprint);
       var aiState = BatchAiState.values.byName(row['ai_state'] as String);
       var ticket = row['ticket'] as String?;
       if (invalid && row['invalid'] == 0) {
@@ -246,13 +545,17 @@ final class BatchPracticeRepository implements BatchPracticeStore {
           id: row['id'] as String,
           questionId: questionId,
           fingerprint: fingerprint,
-          view: invalid || completed
+          view: invalid ||
+                  completed ||
+                  question?.practiceFingerprint != fingerprint
               ? null
               : PracticeQuestionViewAdapter.fromPersisted(question!),
           modality:
               AnswerAttemptModality.fromDbValue(row['modality'] as String),
           payload: row['payload'] as String?,
           invalid: invalid,
+          revealed: row['revealed'] == 1,
+          settled: row['settled'] == 1,
           original: PracticeVerdict.values.byName(row['original'] as String),
           feedback: row['feedback'] as String,
           finalCorrect: switch (row['final_correct']) {
@@ -271,6 +574,8 @@ final class BatchPracticeRepository implements BatchPracticeStore {
     return BatchPracticeSession(
         id: id,
         bank: header['bank'] as String,
+        origin: PracticeOrigin.parse(header['origin_key'] as String),
+        mode: PracticeMode.values.byName(header['mode'] as String),
         filterType: header['filter_type'] as int,
         revision: revision,
         phase: phase,
@@ -292,7 +597,12 @@ final class BatchPracticeRepository implements BatchPracticeStore {
     return (await _database).transaction((txn) async {
       final header = await _header(txn, caller.id);
       if (header['bank'] != caller.bank ||
-          header['filter_type'] != caller.filterType) {
+          header['filter_type'] != caller.filterType ||
+          header['origin_key'] !=
+              (caller.origin ??
+                      PracticeOrigin.bank(caller.bank, caller.filterType))
+                  .key ||
+          header['mode'] != caller.mode.name) {
         throw _conflict;
       }
       final phase = BatchPracticePhase.values.byName(header['phase'] as String);
@@ -324,6 +634,10 @@ final class BatchPracticeRepository implements BatchPracticeStore {
       _change(session, {BatchPracticePhase.answering}, (txn, current) async {
         final item = _item(current, itemId);
         if (item.invalid) return null;
+        if (item.settled ||
+            (current.mode == PracticeMode.immediate && item.revealed)) {
+          throw _conflict;
+        }
         if (payload != null) {
           decodeBatchPracticePayload(item.modality, payload, view: item.view);
         }
@@ -333,7 +647,9 @@ final class BatchPracticeRepository implements BatchPracticeStore {
               ? 0
               : DateTime.now().millisecondsSinceEpoch ~/ 1000
         });
-        if (updated != 1) throw _conflict;
+        if (updated != 1) {
+          throw _conflict;
+        }
         return {};
       }, afterAdvance: (current) => _savedDraft(current, itemId, payload));
 
@@ -345,6 +661,8 @@ final class BatchPracticeRepository implements BatchPracticeStore {
       BatchPracticeSession(
           id: current.id,
           bank: current.bank,
+          origin: current.origin,
+          mode: current.mode,
           filterType: current.filterType,
           revision: current.revision + 1,
           phase: current.phase,
@@ -364,6 +682,8 @@ final class BatchPracticeRepository implements BatchPracticeStore {
                     modality: item.modality,
                     payload: payload,
                     invalid: item.invalid,
+                    revealed: item.revealed,
+                    settled: item.settled,
                     original: item.original,
                     feedback: item.feedback,
                     finalCorrect: item.finalCorrect,
@@ -384,17 +704,23 @@ final class BatchPracticeRepository implements BatchPracticeStore {
   @override
   Future<BatchPracticeSession> configure(BatchPracticeSession session,
           PracticeStrategy strategy, bool manualRating) =>
-      _change(
-          session,
-          {BatchPracticePhase.answering},
-          (txn, current) async => {
-                'strategy': strategy.name,
-                'manual_rating': manualRating ? 1 : 0
-              });
+      _change(session, {BatchPracticePhase.answering}, (txn, current) async {
+        if (current.mode == PracticeMode.immediate &&
+            current.items.any((item) => item.revealed || item.settled)) {
+          throw _conflict;
+        }
+        return {
+          'strategy': strategy.name,
+          'manual_rating': manualRating ? 1 : 0
+        };
+      });
 
   @override
   Future<BatchPracticeSession> freeze(BatchPracticeSession session) =>
       _change(session, {BatchPracticePhase.answering}, (txn, current) async {
+        if (current.mode != PracticeMode.batch) {
+          throw _conflict;
+        }
         for (final item in current.items) {
           final payload = item.payload;
           if (item.invalid ||
@@ -427,6 +753,8 @@ final class BatchPracticeRepository implements BatchPracticeStore {
             'ai_state': ai.name
           });
         }
+        await txn.update(_items, {'revealed': 1},
+            where: 'session_id=?', whereArgs: [current.id]);
         return {'phase': BatchPracticePhase.review.name};
       });
 
@@ -440,10 +768,19 @@ final class BatchPracticeRepository implements BatchPracticeStore {
   Future<BatchPracticeSession> decide(
           BatchPracticeSession session, String itemId, bool correct,
           {int? manualGrade}) =>
-      _change(session, {BatchPracticePhase.review}, (txn, current) async {
+      _change(session, {
+        BatchPracticePhase.review,
+        if (session.mode == PracticeMode.immediate) BatchPracticePhase.answering
+      }, (txn, current) async {
         final item = _item(current, itemId);
+        if (item.settled ||
+            (current.mode == PracticeMode.immediate && !item.revealed)) {
+          throw _conflict;
+        }
         if (item.invalid) return null;
-        if (item.payload == null) throw _conflict;
+        if (item.payload == null) {
+          throw _conflict;
+        }
         if (manualGrade != null &&
             (!current.manualRating || manualGrade < 1 || manualGrade > 4)) {
           throw ArgumentError.value(manualGrade, 'manualGrade');
@@ -532,6 +869,9 @@ final class BatchPracticeRepository implements BatchPracticeStore {
   @override
   Future<BatchPracticeSession> confirm(BatchPracticeSession session) =>
       _change(session, {BatchPracticePhase.review}, (txn, current) async {
+        if (current.mode != PracticeMode.batch) {
+          throw _conflict;
+        }
         if (!current.readyToConfirm) {
           // Keep any newly discovered invalidation and show the remaining
           // undecided items even if this caller held an obsolete ready view.
@@ -567,6 +907,27 @@ final class BatchPracticeRepository implements BatchPracticeStore {
               original: item.original,
               feedback: item.feedback);
         }
+        await txn.update(_items, {'settled': 1, 'revealed': 1},
+            where: 'session_id=?', whereArgs: [current.id]);
         return {'phase': BatchPracticePhase.completed.name};
       }, replayCompleted: true);
 }
+
+Future<List<PersistedQuestion>> _materializeChunks(
+    DatabaseExecutor db, List<String> ids,
+    {bool Function(Map<String, Object?> row)? acceptsRow}) async {
+  if (ids.isEmpty || ids.toSet().length != ids.length) {
+    throw const FormatException('Invalid exact question selection.');
+  }
+  final result = <PersistedQuestion>[];
+  for (var offset = 0; offset < ids.length; offset += 64) {
+    result.addAll(await materializeExactQuestions(
+        db, ids.skip(offset).take(64).toList(),
+        maxIds: 64, acceptsRow: acceptsRow));
+  }
+  return result;
+}
+
+bool _readableLegacy(Map<String, Object?> row) =>
+    row[QuestionV2PersistenceMapper.payloadSchemaVersionAlias] != null ||
+    (row['type'] is int && row['created_at'] is int);

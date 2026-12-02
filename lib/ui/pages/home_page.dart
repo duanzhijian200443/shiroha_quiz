@@ -6,6 +6,10 @@ import 'import_settings_screen.dart';
 import 'photo_capture_screen.dart';
 import 'plan_config_screen.dart';
 import 'practice_page.dart';
+import 'batch_practice_page.dart';
+import '../../application/practice/batch_practice.dart';
+import '../../application/practice/practice_origin.dart';
+import '../../domain/training/category_key.dart';
 import '../../application/study_activity/study_activity_contracts.dart';
 import '../../domain/study_activity/study_activity_values.dart';
 import '../study_activity/study_activity_route_binding.dart';
@@ -110,6 +114,23 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   late final TodayController _controller;
   int? _taskBadge;
   int _badgeGeneration = 0;
+  int _resumeGeneration = 0;
+  Object? _resumeToken;
+  bool _resumeNew = false, _resumeReview = false, _resumePlan = false;
+  ActiveStudyPlan? get _displayedPlan => switch (_focusedState) {
+        StudyPlanFocusedReady(:final activePlan) => activePlan,
+        StudyPlanFocusedNoCandidates(:final activePlan) => activePlan,
+        StudyPlanFocusedPlanUnavailable(:final activePlan) => activePlan,
+        _ => null,
+      };
+
+  Object get _currentResumeToken => (
+        _controller.contextSnapshot.bankName,
+        _training?.selection.categoryKey,
+        _training?.selection.currentContent?.content.contentId,
+        _displayedPlan?.planId,
+        _displayedPlan?.bankName
+      );
   String get _currentBank => _controller.contextSnapshot.bankName ?? '点击修改选择题库';
   int get _newCount => _controller.contextSnapshot.newCount;
   int get _reviewCount => _controller.contextSnapshot.reviewCount;
@@ -155,6 +176,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   void _onControllerChanged() {
     if (mounted) setState(() {});
+    if (_resumeToken != _currentResumeToken) {
+      _resumeToken = _currentResumeToken;
+      _resumeNew = _resumeReview = _resumePlan = false;
+      unawaited(_loadResumeAvailability());
+    }
   }
 
   @override
@@ -174,6 +200,60 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       if (widget.homeTraining != null) _controller.loadWeek(),
       _loadFocusedState()
     ]);
+    await _loadResumeAvailability();
+  }
+
+  Future<void> _loadResumeAvailability() async {
+    final generation = ++_resumeGeneration;
+    final token = _currentResumeToken;
+    final command = widget.practiceCommands?.batch;
+    final bank = _controller.contextSnapshot.bankName;
+    final selection = _training?.selection;
+    final category = selection?.categoryKey;
+    final content = selection?.currentContent?.content;
+    final plan = _displayedPlan;
+    final origins = <PracticeOrigin?>[
+      widget.homeTraining == null
+          ? bank == null
+              ? null
+              : PracticeOrigin.ordinary(
+                  bank, StudySessionPool.newQuestions.name)
+          : category == null || content == null
+              ? null
+              : PracticeOrigin.trainingNew(
+                  const CategoryKeyCodec().encodeString(category),
+                  content.contentId),
+      widget.homeTraining == null
+          ? bank == null
+              ? null
+              : PracticeOrigin.ordinary(bank, StudySessionPool.dueReviews.name)
+          : category == null
+              ? null
+              : PracticeOrigin.categoryReview(
+                  const CategoryKeyCodec().encodeString(category)),
+      plan == null ? null : PracticeOrigin.plan(plan.bankName, plan.planId),
+    ];
+    final values = await Future.wait([
+      for (final origin in origins)
+        () async {
+          if (command == null || origin == null) return false;
+          try {
+            return await command.hasUnfinished(origin);
+          } catch (_) {
+            return false;
+          }
+        }()
+    ]);
+    if (!mounted ||
+        generation != _resumeGeneration ||
+        token != _currentResumeToken) {
+      return;
+    }
+    setState(() {
+      _resumeNew = values[0];
+      _resumeReview = values[1];
+      _resumePlan = values[2];
+    });
   }
 
   Future<void> _loadTaskBadge() async {
@@ -541,9 +621,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 count: newCount,
                 icon: Icons.add_rounded,
                 enabled: !busy &&
-                    snapshot?.selection.state ==
-                        TrainingCurrentContentState.usable &&
-                    positive(newCount),
+                    (_resumeNew ||
+                        (snapshot?.selection.state ==
+                                TrainingCurrentContentState.usable &&
+                            positive(newCount))),
                 onPressed: () => _startTraining(false))),
         const SizedBox(width: 10),
         Expanded(
@@ -554,7 +635,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 icon: Icons.sync_rounded,
                 enabled: !busy &&
                     snapshot?.selection.categoryKey != null &&
-                    positive(reviewCount),
+                    (positive(reviewCount) || _resumeReview),
                 onPressed: () => _startTraining(true))),
       ]),
     ]);
@@ -595,6 +676,45 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     final key = selection.categoryKey;
     if (key == null) return;
     await _controller.runFocusedStart(() async {
+      final content = selection.currentContent?.content;
+      final bank = content?.members.firstOrNull?.bankName ?? '分类复习';
+      final activity = StudyActivityRouteDescriptor(
+          scene: review
+              ? StudyActivityScene.categoryReview
+              : StudyActivityScene.ordinaryPractice,
+          context: StudyActivityContext(
+              categoryKey: key, contentId: review ? null : content?.contentId));
+      final origin = review
+          ? PracticeOrigin.categoryReview(
+              const CategoryKeyCodec().encodeString(key))
+          : content == null
+              ? null
+              : PracticeOrigin.trainingNew(
+                  const CategoryKeyCodec().encodeString(key),
+                  content.contentId);
+      if (origin != null &&
+          await _openFormalPractice(
+              origin: origin,
+              bank: bank,
+              activity: activity,
+              select: () async {
+                final result = review
+                    ? await ports.session.startCategoryReview(key)
+                    : await ports.session.startNew(TrainingContentTarget(
+                        contentId: content!.contentId,
+                        expectedRevision: content.revision));
+                if (result
+                    case TrainingSessionReady(:final preparedCandidates?)) {
+                  return preparedCandidates;
+                }
+                if (result is TrainingSessionEmpty) {
+                  throw const BatchPracticeEmpty();
+                }
+                throw StateError('Training preparation unavailable');
+              })) {
+        if (mounted) await _refresh();
+        return;
+      }
       TrainingSessionLaunchResult result;
       try {
         if (review) {
@@ -709,7 +829,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   Widget _trainingEntry(String key, String title, int count, IconData icon,
       StudySessionPool pool) {
     final enabled = _contextReady &&
-        count > 0 &&
+        (count > 0 ||
+            (pool == StudySessionPool.newQuestions
+                ? _resumeNew
+                : _resumeReview)) &&
         widget.studySessionLauncher != null &&
         !_controller.practiceStartPending;
     final colors = _visualTheme.colorScheme;
@@ -798,6 +921,24 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     final launcher = widget.studySessionLauncher;
     if (!_contextReady || bankName == null || launcher == null) return;
     await _controller.runFocusedStart(() async {
+      if (await _openFormalPractice(
+          origin: PracticeOrigin.ordinary(bankName, pool.name),
+          bank: bankName,
+          activity: StudyActivityRouteDescriptor(
+              scene: StudyActivityScene.ordinaryPractice,
+              context: StudyActivityContext(bankName: bankName)),
+          select: () async {
+            final prepared =
+                await launcher.launch(bankName: bankName, pool: pool);
+            if (prepared case StudySessionReady(:final preparedCandidates?)) {
+              return preparedCandidates;
+            }
+            if (prepared is StudySessionEmpty) throw const BatchPracticeEmpty();
+            throw StateError('Ordinary preparation unavailable');
+          })) {
+        if (mounted) await _refresh();
+        return;
+      }
       final result = await launcher.launch(bankName: bankName, pool: pool);
       if (!mounted) return;
       switch (result) {
@@ -831,6 +972,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         MaterialPageRoute(
             builder: (_) => CurrentPlanScreen(
                 controller: _controller,
+                allowResume: _resumePlan,
                 onStart: _handleFocusedStart,
                 onStop: _handleFocusedStop,
                 onAskAssistant: widget.onAskAssistant == null
@@ -849,6 +991,49 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     final launcher = widget.studyPlanSessionLauncher;
     if (service == null || launcher == null) return;
     await _controller.runFocusedStart(() async {
+      if (widget.practiceCommands?.batch != null &&
+          widget.practiceCommands?.immediate != null) {
+        try {
+          final plan = await service.loadActivePlanForPractice();
+          if (plan != null &&
+              await _openFormalPractice(
+                  origin: PracticeOrigin.plan(plan.bankName, plan.planId),
+                  bank: plan.bankName,
+                  activity: StudyActivityRouteDescriptor(
+                      scene: StudyActivityScene.studyPlanPractice,
+                      context: StudyActivityContext(
+                          bankName: plan.bankName, planId: plan.planId)),
+                  select: () async {
+                    final fresh = await service.loadFocusedState();
+                    if (fresh
+                        case StudyPlanFocusedReady(
+                          :final activePlan,
+                          :final selectedStorageIds
+                        )
+                        when activePlan.planId == plan.planId &&
+                            activePlan.bankName == plan.bankName) {
+                      final prepared =
+                          await launcher.launch(selectedStorageIds);
+                      if (prepared
+                          case StudyPlanPracticeLaunchSuccess(
+                            :final preparedCandidates?
+                          )) {
+                        return preparedCandidates;
+                      }
+                    }
+                    if (fresh is StudyPlanFocusedNoCandidates) {
+                      throw const BatchPracticeEmpty();
+                    }
+                    throw StateError('Plan preparation unavailable');
+                  })) {
+            if (mounted) await _refresh();
+            return;
+          }
+        } catch (_) {
+          if (mounted) _showFocusedMessage('特训暂时不可用，请稍后重试');
+          return;
+        }
+      }
       final StudyPlanFocusedState state;
       try {
         state = await service.loadFocusedState();
@@ -898,6 +1083,38 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           _showFocusedMessage('特训暂时不可用，请稍后重试');
       }
     });
+  }
+
+  /// Resume uses the original source before reading any fresh candidate pool.
+  /// New fixed rounds consume the launcher's exact ordered preparation once.
+  Future<bool> _openFormalPractice({
+    required PracticeOrigin origin,
+    required String bank,
+    required StudyActivityRouteDescriptor activity,
+    required Future<List<BatchPracticeCandidate>> Function() select,
+  }) async {
+    final command = widget.practiceCommands?.batch;
+    final settings = widget.practiceCommands?.immediate;
+    if (command == null || settings == null) return false;
+    try {
+      final session =
+          await command.openFormal(origin, bank: bank, select: select);
+      if (!mounted) return true;
+      await Navigator.push(
+          context,
+          MaterialPageRoute(
+              builder: (_) => BatchPracticePage(
+                  bankName: bank,
+                  command: command,
+                  initialSession: session,
+                  practiceCommands: widget.practiceCommands,
+                  studyActivity: activity)));
+    } on BatchPracticeEmpty {
+      if (mounted) _showFocusedMessage('当前没有可练习的题目');
+    } catch (_) {
+      if (mounted) _showFocusedMessage('训练准备暂不可用');
+    }
+    return true;
   }
 
   /// 停止计划: destructive action with explicit confirmation bound to the

@@ -9,7 +9,7 @@ import '../../core/database/answer_completion_v28_schema.dart';
 import '../../core/database/database_helper.dart';
 import '../../core/database/training_content_v29_schema.dart';
 import '../../core/database/study_activity_v30_schema.dart';
-import '../../core/database/batch_practice_v38_schema.dart';
+import '../../core/database/formal_practice_v40_schema.dart';
 import '../../core/database/snapshot_receipt_v39_schema.dart';
 import 'batch_practice_backup_validator.dart';
 import '../../core/database/practice_confirmation_v37_schema.dart';
@@ -251,7 +251,7 @@ final class BackupSnapshotRepository {
       await validateTrainingContentV29Schema(db);
       await validatePracticeConfirmationSchema(db);
       await validatePracticeConfirmationData(db);
-      await validateBatchPracticeSchema(db);
+      await validateFormalPracticeSchema(db);
       await validateBatchPracticeData(db);
       await validateTrainingContentV29Data(db);
       await validateImportTaskV31Schema(db);

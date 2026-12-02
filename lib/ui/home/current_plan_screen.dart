@@ -11,11 +11,13 @@ class CurrentPlanScreen extends StatelessWidget {
       required this.controller,
       required this.onStart,
       required this.onStop,
+      this.allowResume = false,
       this.onAskAssistant});
   final TodayController controller;
   final VoidCallback onStart;
   final ValueChanged<ActiveStudyPlan> onStop;
   final VoidCallback? onAskAssistant;
+  final bool allowResume;
 
   @override
   Widget build(BuildContext context) => Scaffold(
@@ -33,6 +35,7 @@ class CurrentPlanScreen extends StatelessWidget {
                           child: TodayPlanCard(
                               state: controller.focusedState,
                               detailed: true,
+                              allowResume: allowResume,
                               onRetry: controller.loadFocusedState,
                               onStart: controller.practiceStartPending
                                   ? null

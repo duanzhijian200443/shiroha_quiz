@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'practice_page.dart';
 import 'batch_practice_page.dart';
 import '../../application/practice/batch_practice.dart';
+import '../../application/practice/practice_origin.dart';
 import '../../application/study_activity/study_activity_contracts.dart';
 import '../../domain/study_activity/study_activity_values.dart';
 import '../study_activity/study_activity_route_binding.dart';
@@ -46,7 +47,6 @@ class BankDetailScreen extends StatefulWidget {
 
 class _BankDetailScreenState extends State<BankDetailScreen>
     with WidgetsBindingObserver {
-  bool _batch = false;
   bool _practiceOpen = false;
   int _queryGeneration = 0;
   List<BatchPracticeSummary> _unfinished = const [];
@@ -121,17 +121,31 @@ class _BankDetailScreenState extends State<BankDetailScreen>
     if (_practiceOpen) return;
     final bank = widget.bankName;
     final commands = widget.practiceCommands;
-    final batch = _batch || resumeId != null;
-    if (batch && commands?.batch == null) return;
     _practiceOpen = true;
     try {
-      if (batch) {
+      final batchCommand = commands?.batch;
+      final origin = PracticeOrigin.bank(bank, filterType);
+      if (batchCommand != null &&
+          (resumeId != null || commands?.immediate != null)) {
+        final session = resumeId == null
+            ? await batchCommand.openFormal(origin, bank: bank)
+            : await batchCommand.unfinished(origin, id: resumeId);
+        if (!context.mounted) return;
+        if (session == null) {
+          ScaffoldMessenger.of(context)
+              .showSnackBar(const SnackBar(content: Text('该轮练习已结束、被替换或清除。')));
+          return;
+        }
         final result = await Navigator.of(context).push<bool>(MaterialPageRoute(
             builder: (_) => BatchPracticePage(
                 bankName: bank,
                 filterType: filterType,
-                resumeSessionId: resumeId,
-                command: commands!.batch!)));
+                initialSession: session,
+                practiceCommands: commands,
+                studyActivity: StudyActivityRouteDescriptor(
+                    scene: StudyActivityScene.ordinaryPractice,
+                    context: StudyActivityContext(bankName: bank)),
+                command: batchCommand)));
         if (result == false && context.mounted && widget.bankName == bank) {
           ScaffoldMessenger.of(context)
               .showSnackBar(const SnackBar(content: Text('该轮练习已结束、被替换或清除。')));
@@ -147,6 +161,16 @@ class _BankDetailScreenState extends State<BankDetailScreen>
                   filterType: filterType,
                   practiceCommands: commands,
                 )));
+      }
+    } on BatchPracticeEmpty {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(const SnackBar(content: Text('当前没有可练习的题目')));
+      }
+    } catch (_) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(const SnackBar(content: Text('练习准备暂不可用，请重试')));
       }
     } finally {
       _practiceOpen = false;
@@ -271,27 +295,12 @@ class _BankDetailScreenState extends State<BankDetailScreen>
                           ],
                           const _BankDetailSection(
                               title: '开始练习', subtitle: '智能规划，高效提升'),
-                          if (widget.practiceCommands?.batch != null)
-                            Padding(
-                              padding: const EdgeInsets.only(bottom: 12),
-                              child: SegmentedButton<bool>(
-                                segments: const [
-                                  ButtonSegment(
-                                      value: false, label: Text('即时答题')),
-                                  ButtonSegment(
-                                      value: true, label: Text('集中答题')),
-                                ],
-                                selected: {_batch},
-                                onSelectionChanged: (values) =>
-                                    setState(() => _batch = values.single),
-                              ),
-                            ),
                           _BankDetailActionCard(
                               key: const ValueKey('bank-practice-all'),
                               prominent: true,
                               icon: Icons.track_changes_rounded,
-                              title: _batch ? '全类型集中答题' : '全类型自适应复习',
-                              subtitle: _batch ? '自由作答，统一提交' : '智能混排，全面提升',
+                              title: '全类型自适应复习',
+                              subtitle: '按全局练习设置开始或继续',
                               onTap: () => _startPractice(context, null)),
                           const SizedBox(height: DesignTokens.sectionGap),
                           const _BankDetailSection(

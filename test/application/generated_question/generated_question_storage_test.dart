@@ -2,7 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
-import 'package:shiroha_quiz/core/database/snapshot_receipt_v39_schema.dart';
+import 'package:shiroha_quiz/core/database/formal_practice_v40_schema.dart';
 import 'package:shiroha_quiz/core/database/database_helper.dart';
 import 'package:shiroha_quiz/core/database/generated_proposal_schema.dart';
 import 'package:shiroha_quiz/data/repositories/generated_proposal_reader.dart';
@@ -21,9 +21,9 @@ void main() {
   test(
       'fresh current schema uses package2 and strict shared schema/data validators',
       () async {
-    expect(DatabaseHelper.databaseVersion, snapshotReceiptSchemaVersion);
-    expect(await h.db.getVersion(), snapshotReceiptSchemaVersion);
-    expect(BackupValues.currentSchemaVersion, snapshotReceiptSchemaVersion);
+    expect(DatabaseHelper.databaseVersion, formalPracticeSchemaVersion);
+    expect(await h.db.getVersion(), formalPracticeSchemaVersion);
+    expect(BackupValues.currentSchemaVersion, formalPracticeSchemaVersion);
     expect(BackupValues.currentPackageVersion, 2);
     await validateGeneratedProposalSchema(h.db);
     await validateGeneratedProposalData(h.db);
@@ -48,7 +48,7 @@ void main() {
     expect(await probe.getVersion(), 31);
     await probe.close();
     h.db = await h.helper.database;
-    expect(await h.db.getVersion(), snapshotReceiptSchemaVersion);
+    expect(await h.db.getVersion(), formalPracticeSchemaVersion);
     expect(await h.db.query('bank_folders'), before);
     final after = await h.db.rawQuery(
         "SELECT name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY name");

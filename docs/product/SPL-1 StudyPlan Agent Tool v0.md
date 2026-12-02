@@ -205,22 +205,22 @@ Application StudyPlan selection
 → stable selected storage identities (ordered, deduplicated)
 → narrow materialization adapter (StudyPlanPracticeSessionLauncher)
 → exact ordered persisted-question materialization
-→ ReviewEngineService prepared session queue
-→ existing PracticePage normal review mode
+→ immutable prepared question identities and content fingerprints
+→ formal practice round for the adopted plan
 ```
 
-No second PracticePage, no second review writer, no second scheduler.
+The global practice mode selects per-item or whole-round confirmation.
+Both use the shared review writer and scheduler. A resumed plan round uses
+its persisted order, position and focused attribution.
 Materialization preserves the exact selected-ID order and reuses the existing
 typed/legacy question decoding authority (`QuestionV2PersistenceMapper`);
 corrupt sidecars and missing IDs fail the whole preparation boundedly with
 zero partial queue.
 
 `PracticePage.initialQuestions` is preview mode and intentionally bypasses
-normal review/FSRS mutation; it is NEVER used for 特训. U0 adds a narrow
-non-preview prepared-session seam instead: `PracticePage.usePreparedStudySession`
-consumes the queue already injected via `ReviewEngineService.initPreparedStudySession`,
-keeping the normal answer/grade/FSRS/requeue path active. Preview callers stay
-unchanged.
+normal review/FSRS mutation. The plan launcher supplies the already selected
+list to formal practice. Its durable origin contains the adopted plan identity
+and bank. The activity context retains the same plan ID and original scene.
 
 ## 10. Agent planning tool
 

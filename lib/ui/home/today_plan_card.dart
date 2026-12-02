@@ -15,6 +15,7 @@ class TodayPlanCard extends StatelessWidget {
       this.onAskAssistant,
       this.onRetry,
       this.onStart,
+      this.allowResume = false,
       this.onStop});
   final StudyPlanFocusedState? state;
   final bool detailed;
@@ -22,6 +23,7 @@ class TodayPlanCard extends StatelessWidget {
   final VoidCallback? onAskAssistant;
   final VoidCallback? onRetry;
   final VoidCallback? onStart;
+  final bool allowResume;
   final ValueChanged<ActiveStudyPlan>? onStop;
 
   @override
@@ -169,7 +171,8 @@ class TodayPlanCard extends StatelessWidget {
                   width: double.infinity,
                   child: FilledButton.icon(
                       key: const ValueKey('today-focused-start'),
-                      onPressed: state is StudyPlanFocusedPlanUnavailable
+                      onPressed: state is StudyPlanFocusedPlanUnavailable &&
+                              !allowResume
                           ? null
                           : onStart,
                       icon: const Icon(Icons.play_arrow_rounded),

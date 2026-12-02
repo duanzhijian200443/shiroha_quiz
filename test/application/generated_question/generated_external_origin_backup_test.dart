@@ -2,7 +2,7 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
-import 'package:shiroha_quiz/core/database/snapshot_receipt_v39_schema.dart';
+import 'package:shiroha_quiz/core/database/formal_practice_v40_schema.dart';
 import 'package:shiroha_quiz/application/capabilities/capability.dart';
 import 'package:shiroha_quiz/application/generated_question/generated_question_service.dart';
 import 'package:shiroha_quiz/application/external/external_authorization.dart';
@@ -133,7 +133,7 @@ void main() {
     await runtime().exportTo(path);
     expect((await BackupArchiveIo.readManifestOnly(path)).packageVersion, 2);
     expect((await BackupArchiveIo.readManifestOnly(path)).schemaVersion,
-        snapshotReceiptSchemaVersion);
+        formalPracticeSchemaVersion);
     expect(await h.db.query('external_grants'), originalAuth);
     await repo.change(externalFixtureProfile, 1, null, 2, true, () {});
     final restoring = runtime();
@@ -189,7 +189,7 @@ void main() {
           current.toJson());
       await restoring.commitPreparedRestore();
       h.db = await h.helper.database;
-      expect(await h.db.getVersion(), snapshotReceiptSchemaVersion);
+      expect(await h.db.getVersion(), formalPracticeSchemaVersion);
       expect((await h.repository.read(legacy.proposalId, h.local)).toJson(),
           legacy.toJson());
       await expectLater(h.repository.read(current.proposalId, h.local),

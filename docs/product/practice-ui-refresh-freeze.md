@@ -4,8 +4,8 @@
 
 This focused contract supersedes the historical UI-R1 reuse-only restriction
 for Practice presentation. Primary navigation and Today behavior remain governed
-by their existing contracts. This refresh changes no Application, Domain,
-persistence, provider, schema, or public Practice launch contract.
+by their existing contracts. The formal-round sections below govern the
+saved mode, launch identity, answer card and settlement behavior.
 
 ## Layout and actions
 
@@ -44,16 +44,35 @@ user initiated; relocating controls does not introduce a provider call.
 This is a presentation pass; unrelated grading/provider defects and broad
 Practice architecture decoupling require separate scope.
 
-## P1 bank practice confirmation
+## Formal practice and the global preference
 
-The bank detail all-types and type-filtered entries use immediate confirmation
-for text and choice answers. Each presentation saves its input and reveal in
-the active profile. Reopening the same bank and filter restores that one item
-ahead of a freshly selected queue. Changed content invalidates pending input.
-Each bank route owns its queue. Only the first successful confirmation consumes
-the next item or appends an Again revisit. Each revisit gets a fresh presentation
-identity. A generated preview in this queue keeps the discard/save actions.
-It produces no pending answer or learning records.
+In 我的 → 设置与数据 → 练习设置, the user chooses 即时答题 or 集中答题,
+the judging strategy and optional manual grading. Immediate mode, Smart
+judging and automatic grading are the defaults. A new round captures these
+preferences. Reopening an unfinished round restores its saved mode, current
+position, settings, answers and decisions even after the global preference changes.
+
+Bank all-types, type-specific practice and the wrong book use the bank and
+filter as the launch identity. Today's new questions use the category and
+training content ID, category reviews use the category, and plan practice
+uses the bank and adopted plan ID. Legacy ordinary pools retain their bank
+and pool identity. A launch resumes only a round of its own origin.
+Both modes use the ordered, typed-aware selection made by their launcher.
+Daily quotas, category eligibility and the plan target remain with that
+launcher. Concentrated practice imposes no additional question limit.
+
+The upper-right answer card shows the current position and each
+presentation's progress. Changing position saves any pending input first.
+A failed save keeps the editor and its input at the current position.
+Question previews and mock exams retain their own interaction and scoring.
+
+## Immediate confirmation
+
+Each position saves its input and reveal independently. The user can return
+to a confirmed position to read it. Its presentation ID identifies one
+settlement. Choosing Again appends a new presentation with its own identity
+in the same transaction as confirmation. Changes to an unconfirmed source
+invalidate that position.
 
 Smart uses local choice/fill keys and explicitly requested single short-answer
 text AI. Mixed uses the local keys and manual short-answer judgement. Full
@@ -72,24 +91,24 @@ Next confirms final correctness and applies Good (3) for correct or Again (1)
 for incorrect by default. Optional manual rating exposes all four existing
 grades; the chosen grade determines scheduling and requeue. A single transaction
 reads current FSRS state, appends the final AnswerAttempt, records the grade and
-receipt, and removes the pending answer. The receipt retains the original
+receipt, and marks the presentation settled. The receipt retains the original
 judgement. Revealing or editing alone does not affect wrong-book membership
 or statistics in these entries. A selected historical wrong-book item with
 no ReviewState receives its first state during confirmation. Resuming a draft
-uses its original strategy for that item. Fresh items use the current setting.
+uses its saved strategy.
 
 A pending text-model request is bound to its submitted input. An explicit
 switch to a photo keeps the text draft through cancellation or failure.
 Successful photo submission replaces that draft and appends its image Attempt
 in one database transaction. Its file ingestion and rating follow the existing
-photo contract. Prepared sessions retain their existing grading paths.
+photo contract. Choice and fill answers use local judgement or self-review.
 
-## Fixed-list bank practice
+<a id="fixed-list-bank-practice"></a>
 
-Bank detail opens immediate practice by default. For all types or a selected
-type, the user can instead start concentrated practice (集中答题). It selects
-up to 40 items once using the existing bank/filter selection. One saved session
-per bank and filter holds the fixed order, current position, strategy, rating
+## Concentrated practice
+
+One saved concentrated session per launch origin holds the selected order,
+current position, strategy, rating
 preference and each answer. The answer card shows entered/blank and current
 position and permits free navigation. Reference answers, explanations and
 correctness become visible only after explicit submission. The submission dialog
@@ -152,9 +171,10 @@ and original-verdict receipt. Default grades are Good for correct and Again for
 incorrect. With manual rating enabled, each eligible item needs an explicit
 four-level grade. The completion flag commits with the records so a retry can
 recognize success after interruption. Again changes future scheduling. The
-submitted list stays fixed. Time on the route follows normal StudyActivity
-accounting. Navigation, editing, submission and judging create no formal
-attempts and confer no focused-training or StudyPlan credit.
+submitted list stays fixed. Both modes retain the original StudyActivity
+scene and context. Settled plan attempts carry focused attribution. Other
+formal practice carries normal attribution. Opening a round, navigating,
+changing settings and resuming never request model judgement.
 
 ### Results and read-only recap
 

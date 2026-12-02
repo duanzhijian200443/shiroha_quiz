@@ -414,15 +414,15 @@ R1–R8 and P5 are closed architecture stages. New features build on them rather
    `review_states`; changing or resetting scheduling state does not rewrite or
    delete answer history.
 
-Bank detail immediate text/choice practice uses the P1 confirmation boundary in
-`docs/product/practice-ui-refresh-freeze.md`. A pending presentation can survive
-exit. Final Attempt, FSRS state, ReviewLog and settlement receipt commit together.
-Automatic Good/Again uses final correctness; a manual grade can override the
-scheduling decision. Concentrated bank practice persists a fixed list and its frozen
-answers in v38. Its review command uses the same per-item settlement inside one
-transaction for the whole list, including the completion marker. B0 inclusion and
-restore validation of both practice flows are specified in
-`docs/architecture/b0-shiroha-backup-restore.md`.
+Formal practice uses the global mode and grading preferences described in
+`docs/product/practice-ui-refresh-freeze.md`. Each round persists its launch
+origin, ordered presentations, position and original grading context. A new
+round uses the entire selection from its own launcher. StudyPlan attempts
+retain focused attribution. Immediate mode settles each presentation once and
+appends any Again revisit atomically. Concentrated mode freezes the answers and
+settles the accepted judgements with its completion marker in one transaction.
+Both use the same Attempt, FSRS, ReviewLog and receipt writer. Schema v40 and
+B0 validation are described in `docs/architecture/b0-shiroha-backup-restore.md`.
 
 ### RichContent Foundation Phase 0
 

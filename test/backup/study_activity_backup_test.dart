@@ -1,5 +1,6 @@
 import 'package:shiroha_quiz/data/repositories/answer_attempt_repository.dart';
-import 'package:shiroha_quiz/core/database/snapshot_receipt_v39_schema.dart';
+import 'package:shiroha_quiz/core/database/formal_practice_v40_schema.dart';
+import 'package:shiroha_quiz/application/practice/practice_origin.dart';
 import 'package:shiroha_quiz/application/practice/immediate_practice.dart';
 import 'package:shiroha_quiz/application/practice/batch_practice.dart';
 import 'package:shiroha_quiz/data/repositories/batch_practice_repository.dart';
@@ -131,6 +132,7 @@ void main() {
             .single;
     await db.insert('batch_practice_sessions', {
       'id': 'session',
+      'origin_key': PracticeOrigin.bank('B', null).key,
       'bank': 'B',
       'filter_type': -1,
       'strategy': 'smart',
@@ -189,6 +191,101 @@ void main() {
     });
   }
 
+  test('v40 portable roundtrip retains both source modes and focused receipts',
+      () async {
+    final db = await helper.database;
+    for (final id in ['formal-one', 'formal-two']) {
+      await db.insert('questions', {
+        'id': id,
+        'bank_name': id == 'formal-one' ? 'B' : 'C',
+        'type': 2,
+        'content': 'Synthetic',
+        'standard_answer': '2',
+        'created_at': 100,
+      });
+      await db.insert('review_states', {'question_id': id});
+    }
+    final candidates = batchPracticeCandidates(await materializeExactQuestions(
+        db, ['formal-two', 'formal-one'],
+        maxIds: 2));
+    const prefs = (strategy: PracticeStrategy.smart, manualRating: false);
+    final repo = BatchPracticeRepository(helper.database);
+    var batch = await repo.startFormal(
+        PracticeOrigin.trainingNew('["uncategorized"]', 'source-content'),
+        'Category',
+        candidates,
+        prefs,
+        PracticeMode.batch);
+    batch = await repo.edit(batch, batch.items.last.id,
+        AnswerAttemptPayload.text(text: 'saved draft'));
+    batch = await repo.move(batch, 1);
+    var immediate = await repo.startFormal(
+        PracticeOrigin.plan('B', 'source-plan'),
+        'B',
+        candidates,
+        prefs,
+        PracticeMode.immediate);
+    final answered = immediate.items.first.id;
+    immediate = await repo.edit(
+        immediate, answered, AnswerAttemptPayload.text(text: '2'));
+    immediate = await repo.revealItem(immediate, answered,
+        (verdict: PracticeVerdict.correct, feedback: 'local'));
+    immediate = await repo.confirmItem(immediate, answered, true, 3);
+    await db
+        .insert('app_settings', {'key': 'practice_mode_v1', 'value': 'batch'});
+    final before = {
+      for (final table in [
+        'batch_practice_sessions',
+        'batch_practice_items',
+        'answer_attempts',
+        'practice_confirmations',
+        'review_logs',
+        'review_states',
+      ])
+        table: await db.query(table,
+            orderBy:
+                table == 'answer_attempts' || table == 'practice_confirmations'
+                    ? 'attempt_id'
+                    : table == 'review_states'
+                        ? 'question_id'
+                        : 'id'),
+    };
+    final archive = p.join(temp.path, 'formal-v40.shiroha');
+    await runtime().exportTo(archive);
+    await db.delete('batch_practice_sessions');
+    await db.delete('answer_attempts');
+    await db.delete('review_logs');
+    await db.delete('review_states');
+    final restoring = runtime();
+    await restoring.prepareRestore(archive);
+    await restoring.commitPreparedRestore();
+    final restored = await helper.database;
+    for (final entry in before.entries) {
+      expect(
+          await restored.query(entry.key,
+              orderBy: entry.key == 'answer_attempts' ||
+                      entry.key == 'practice_confirmations'
+                  ? 'attempt_id'
+                  : entry.key == 'review_states'
+                      ? 'question_id'
+                      : 'id'),
+          entry.value,
+          reason: entry.key);
+    }
+    final resumed = (await BatchPracticeRepository(helper.database)
+        .loadById(immediate.id))!;
+    expect(resumed.origin!.key, immediate.origin!.key);
+    expect(resumed.currentIndex, 1);
+    expect(resumed.items.first.settled, isTrue);
+    expect((await restored.query('answer_attempts')).single['session_kind'],
+        'focused');
+    expect(
+        (await restored.query('app_settings',
+                where: 'key=?', whereArgs: ['practice_mode_v1']))
+            .single['value'],
+        'batch');
+  });
+
   test(
       'v38 portable restore preserves batch drafts, review progress and outstanding requests',
       () async {
@@ -220,6 +317,7 @@ void main() {
     }
     await db.insert('batch_practice_sessions', {
       'id': 'editing',
+      'origin_key': PracticeOrigin.bank('drafts', 2).key,
       'bank': 'drafts',
       'filter_type': 2,
       'strategy': 'mixed',
@@ -242,7 +340,7 @@ void main() {
     await runtime().exportTo(archive);
     final manifest = await BackupArchiveIo.readManifestOnly(archive);
     expect(manifest.packageVersion, 2);
-    expect(manifest.schemaVersion, snapshotReceiptSchemaVersion);
+    expect(manifest.schemaVersion, formalPracticeSchemaVersion);
     await db.delete('batch_practice_sessions');
     expect(await db.query('batch_practice_items'), isEmpty);
     final restoring = runtime();
@@ -320,13 +418,17 @@ void main() {
     expect(await db.query('batch_practice_sessions'), hasLength(1));
     await restoring.commitPreparedRestore();
     final restored = await helper.database;
-    expect(await restored.getVersion(), snapshotReceiptSchemaVersion);
-    expect(await restored.query('batch_practice_sessions'), isEmpty);
-    expect(await restored.query('batch_practice_items'), isEmpty);
+    expect(await restored.getVersion(), formalPracticeSchemaVersion);
+    expect(await restored.query('batch_practice_sessions'), hasLength(1));
+    expect(await restored.query('batch_practice_items'), hasLength(1));
+    final migrated = await BatchPracticeRepository(helper.database)
+        .findUnfinished(PracticeOrigin.bank(waiting.bank, waiting.filterType),
+            PracticeMode.immediate);
+    expect(migrated!.items.single.id, waiting.id);
+    expect(migrated.items.single.payload, waiting.payload);
     final resumed = ImmediatePracticeCommand(
         PracticeConfirmationRepository(helper.database));
-    expect((await resumed.pending(waiting.bank, waiting.filterType))?.id,
-        waiting.id);
+    expect(await resumed.pending(waiting.bank, waiting.filterType), isNull);
     expect(await resumed.confirm(settled), (grade: 3, newlySettled: false));
     expect(await restored.query('answer_attempts'), hasLength(1));
     expect(await restored.query('review_logs'), hasLength(1));
@@ -343,7 +445,7 @@ void main() {
     await candidate.close();
     final archive = await package(path, 37, 'mismatched-version');
     await expectLater(runtime().prepareRestore(archive), _invalid);
-    expect(await live.getVersion(), snapshotReceiptSchemaVersion);
+    expect(await live.getVersion(), formalPracticeSchemaVersion);
     expect(await live.query('batch_practice_items'), hasLength(5));
   });
 
@@ -371,7 +473,7 @@ void main() {
       await candidate.execute(corrupt.value);
       await candidate.close();
       final archive =
-          await package(path, snapshotReceiptSchemaVersion, 'corrupt-batch');
+          await package(path, formalPracticeSchemaVersion, 'corrupt-batch');
       final before =
           await live.query('batch_practice_items', orderBy: 'position');
       await expectLater(runtime().prepareRestore(archive), _invalid);
@@ -420,7 +522,7 @@ void main() {
         where: 'attempt_id=?', whereArgs: [itemId]);
     await badDb.close();
     final bad =
-        await package(badPath, snapshotReceiptSchemaVersion, 'bad-receipt');
+        await package(badPath, formalPracticeSchemaVersion, 'bad-receipt');
     await expectLater(runtime().prepareRestore(bad), _invalid);
     expect((await db.query('practice_confirmations')).single['grade'], 3);
 
@@ -429,7 +531,7 @@ void main() {
     await missing.delete('answer_attempts');
     await missing.close();
     final missingAttempt =
-        await package(badPath, snapshotReceiptSchemaVersion, 'missing-attempt');
+        await package(badPath, formalPracticeSchemaVersion, 'missing-attempt');
     await expectLater(runtime().prepareRestore(missingAttempt), _invalid);
     expect((await db.query('answer_attempts')).single['attempt_id'], itemId);
 
@@ -476,7 +578,7 @@ void main() {
     await db.setVersion(36);
     await helper.close();
     db = await helper.database;
-    expect(await db.getVersion(), snapshotReceiptSchemaVersion);
+    expect(await db.getVersion(), formalPracticeSchemaVersion);
     expect(await db.query('practice_pending'), isEmpty);
     var command = ImmediatePracticeCommand(
         PracticeConfirmationRepository(helper.database));
