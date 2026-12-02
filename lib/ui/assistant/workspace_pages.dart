@@ -440,16 +440,17 @@ class _FileLibraryContentState extends State<_FileLibraryContent> {
   }
 
   Future<void> _openFile(BuildContext context, String fileId) async {
-    await controller.select(fileId);
+    final library = controller;
+    final request = await library.select(fileId);
     if (!context.mounted ||
-        (controller.selectedDetail == null &&
-            controller.errorMessage == null)) {
+        !identical(library, controller) ||
+        !library.isCurrentSelection(request) ||
+        ModalRoute.of(context)?.isCurrent != true) {
       return;
     }
     await Navigator.of(context).push(
       MaterialPageRoute<void>(
-        builder: (_) =>
-            _FileDetailScreen(controller: controller, fileId: fileId),
+        builder: (_) => _FileDetailScreen(controller: library, fileId: fileId),
       ),
     );
   }
@@ -578,48 +579,77 @@ class _FileArtifactCard extends StatelessWidget {
     };
   }
 
-  Future<void> _handleParse(BuildContext context) async {
-    if (controller.isArtifactBusy) return;
-    final state = await controller.ensureFileParsed(fileId);
+  Future<void> _handleParse(
+      BuildContext context, int? revision, int selection) async {
+    if (controller.isArtifactBusy ||
+        !controller.isCurrentSelection(selection)) {
+      return;
+    }
+    final state =
+        await controller.parseFile(fileId, expectedRevision: revision);
     if (!context.mounted) return;
 
     if (state.status == LibraryFileArtifactStatus.ocrRecommended) {
-      final confirmed = await showDialog<bool>(
-        context: context,
-        builder: (dialogContext) => AlertDialog(
-          key: const ValueKey<String>('ocr-confirmation-dialog'),
-          title: const Text('未检测到可提取文本'),
-          content: const Text(
-            '这个 PDF 可能是扫描版。\n'
-            '是否使用 OCR 识别文件内容？\n\n'
-            '继续后，文件内容会发送到当前配置的 OCR 服务。\n'
-            'OCR 只用于生成可检索的文件内容，不会自动生成或修改题目。',
-          ),
-          actions: [
-            TextButton(
-              key: const ValueKey<String>('ocr-dialog-cancel'),
-              onPressed: () => Navigator.pop(dialogContext, false),
-              child: const Text('取消'),
-            ),
-            FilledButton(
-              key: const ValueKey<String>('ocr-dialog-confirm'),
-              onPressed: () => Navigator.pop(dialogContext, true),
-              child: const Text('使用 OCR'),
-            ),
-          ],
-        ),
-      );
+      await _confirmOcr(context, revision, selection);
+    }
+  }
 
-      if (confirmed == true && context.mounted) {
-        await controller.ensureFileOcrPdf(fileId);
-      }
+  Future<void> _confirmOcr(
+      BuildContext context, int? revision, int selection) async {
+    final route = ModalRoute.of(context);
+    bool canConfirm() =>
+        route?.isCurrent == true &&
+        controller.isCurrentSelection(selection) &&
+        controller.selectedDetail?.file.fileId == fileId &&
+        controller.artifactState?.revision == revision &&
+        controller.artifactActionFailure?.status ==
+            LibraryFileArtifactStatus.ocrRecommended;
+
+    if (!canConfirm()) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        key: const ValueKey<String>('ocr-confirmation-dialog'),
+        title: const Text('未检测到可提取文本'),
+        content: const Text(
+          '这个 PDF 可能是扫描版。\n'
+          '是否使用 OCR 识别文件内容？\n\n'
+          '继续后，文件内容会发送到当前配置的 OCR 服务。\n'
+          'OCR 只用于生成可检索的文件内容，不会自动生成或修改题目。',
+        ),
+        actions: [
+          TextButton(
+            key: const ValueKey<String>('ocr-dialog-cancel'),
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            key: const ValueKey<String>('ocr-dialog-confirm'),
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('使用 OCR'),
+          ),
+        ],
+      ),
+    );
+
+    if (confirmed == true && context.mounted && canConfirm()) {
+      await controller.parseFile(fileId,
+          expectedRevision: revision, useOcr: true);
     }
   }
 
   @override
   Widget build(BuildContext context) {
     final state = controller.artifactState;
+    final failure = controller.artifactActionFailure;
     final isBusy = controller.isArtifactBusy;
+    final revision = state?.revision;
+    final selection = controller.currentSelection;
+    final needsRefresh =
+        failure?.status == LibraryFileArtifactStatus.revisionConflict ||
+            (state != null &&
+                state.status != LibraryFileArtifactStatus.none &&
+                revision == null);
 
     return Card(
       key: const ValueKey<String>('file-detail-artifact-section'),
@@ -653,17 +683,11 @@ class _FileArtifactCard extends StatelessWidget {
               ],
             ),
             const SizedBox(height: 12),
-            if (state == null ||
-                state.status == LibraryFileArtifactStatus.none) ...[
-              const Text('尚未解析文件内容'),
-              const SizedBox(height: 12),
-              FilledButton.tonalIcon(
-                key: const ValueKey<String>('file-detail-parse-button'),
-                onPressed: isBusy ? null : () => _handleParse(context),
-                icon: const Icon(Icons.document_scanner_outlined, size: 18),
-                label: const Text('解析内容'),
-              ),
-            ] else if (state.status == LibraryFileArtifactStatus.available) ...[
+            if (state == null)
+              const LinearProgressIndicator()
+            else if (state.status == LibraryFileArtifactStatus.none)
+              const Text('尚未解析文件内容')
+            else if (state.status == LibraryFileArtifactStatus.available) ...[
               Text(
                 state.parserRoute == 'ocr_pdf' ||
                         state.parserRoute == 'ocr_image'
@@ -673,7 +697,7 @@ class _FileArtifactCard extends StatelessWidget {
               ),
               const SizedBox(height: 4),
               Text(
-                '解析方式：${_formatRoute(state.parserRoute)} · 版本：revision ${state.revision ?? 1}',
+                '解析方式：${_formatRoute(state.parserRoute)} · 版本：revision ${state.revision}',
                 style: Theme.of(context).textTheme.bodySmall?.copyWith(
                       color: Theme.of(context).colorScheme.onSurfaceVariant,
                     ),
@@ -687,35 +711,39 @@ class _FileArtifactCard extends StatelessWidget {
                           builder: (_) => LibraryArtifactBodyPage(
                               load: () => controller.facade
                                   .getLibraryFileArtifactStatus(fileId))))),
-            ] else if (state.status ==
+            ] else if (state.errorMessage != null)
+              Text(state.errorMessage!,
+                  style: TextStyle(color: Theme.of(context).colorScheme.error)),
+            if (failure?.errorMessage case final message?)
+              Text(message,
+                  style: TextStyle(color: Theme.of(context).colorScheme.error)),
+            if (failure?.status ==
                 LibraryFileArtifactStatus.ocrRecommended) ...[
-              const Text(
-                '未检测到可提取文本，可能是扫描版 PDF。',
-                style: TextStyle(color: Colors.orange),
-              ),
-              const SizedBox(height: 12),
+              const Text('未检测到可提取文本，可能是扫描版 PDF。'),
               FilledButton.icon(
                 key: const ValueKey<String>('file-detail-ocr-button'),
-                onPressed: isBusy ? null : () => _handleParse(context),
+                onPressed: isBusy
+                    ? null
+                    : () => _confirmOcr(context, revision, selection),
                 icon: const Icon(Icons.psychology_outlined, size: 18),
                 label: const Text('使用 OCR 识别'),
               ),
-            ] else if (state.status == LibraryFileArtifactStatus.unavailable ||
-                state.status == LibraryFileArtifactStatus.failed) ...[
-              Text(
-                state.errorMessage ?? '文件解析不可用',
-                style: TextStyle(
-                  color: Theme.of(context).colorScheme.error,
-                ),
-              ),
-              const SizedBox(height: 12),
+            ] else if (needsRefresh)
+              TextButton.icon(
+                onPressed:
+                    isBusy ? null : () => controller.loadArtifactStatus(fileId),
+                icon: const Icon(Icons.refresh),
+                label: const Text('刷新解析状态'),
+              )
+            else if (state != null)
               FilledButton.tonalIcon(
                 key: const ValueKey<String>('file-detail-parse-button'),
-                onPressed: isBusy ? null : () => _handleParse(context),
-                icon: const Icon(Icons.refresh, size: 18),
-                label: const Text('重试解析'),
+                onPressed: isBusy
+                    ? null
+                    : () => _handleParse(context, revision, selection),
+                icon: const Icon(Icons.document_scanner_outlined, size: 18),
+                label: Text(revision != null ? '重新解析' : '解析内容'),
               ),
-            ],
           ],
         ),
       ),
@@ -809,37 +837,56 @@ class _LearningSpaceHomeWorkspaceState
     }
   }
 
-  Future<void> _addFile(LearningSpaceDetail detail) async {
-    await widget.fileController.load();
-    if (!mounted) return;
-    final attached = {for (final file in detail.files) file.fileId};
-    final candidates = widget.fileController.files
-        .where((file) => !attached.contains(file.fileId))
-        .toList();
-    await showModalBottomSheet<void>(
+  Future<void> _addFile() async {
+    final projectId = widget.projectId;
+    final facade = widget.fileController.facade;
+    late final candidates = facade.listAttachableLibraryFiles(projectId);
+    final fileId = await showModalBottomSheet<String>(
       context: context,
       builder: (context) => SafeArea(
-        child: ListView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
           children: [
             const ListTile(title: Text('添加文件')),
-            if (candidates.isEmpty)
-              const ListTile(title: Text('没有可添加的文件'))
-            else
-              for (final file in candidates)
-                ListTile(
-                  title: Text(file.displayName),
-                  onTap: () async {
-                    Navigator.pop(context);
-                    await widget.controller.attachFile(
-                      widget.projectId,
-                      file.fileId,
+            Flexible(
+                child: FutureBuilder<List<LibraryFileSummary>?>(
+              future: candidates,
+              builder: (context, snapshot) {
+                if (snapshot.hasError) {
+                  return const ListTile(title: Text('无法读取可添加的文件，请稍后重试'));
+                }
+                if (snapshot.connectionState != ConnectionState.done) {
+                  return const LinearProgressIndicator();
+                }
+                final files = snapshot.data;
+                if (files == null) {
+                  return const ListTile(title: Text('学习空间已不存在'));
+                }
+                if (files.isEmpty) {
+                  return const ListTile(title: Text('没有可添加的文件'));
+                }
+                return ListView.builder(
+                  shrinkWrap: true,
+                  itemCount: files.length,
+                  itemBuilder: (context, index) {
+                    final file = files[index];
+                    return ListTile(
+                      title: Text(file.displayName),
+                      onTap: () => Navigator.pop(context, file.fileId),
                     );
                   },
-                ),
+                );
+              },
+            )),
           ],
         ),
       ),
     );
+    if (!mounted || widget.projectId != projectId || fileId == null) return;
+    final attached = await widget.controller.attachFile(projectId, fileId);
+    if (mounted && widget.projectId == projectId && !attached) {
+      _feedback(context, '未能添加文件，请确认文件和学习空间仍然存在后重试');
+    }
   }
 
   Future<void> _addBank(LearningSpaceDetail detail) async {
@@ -912,7 +959,7 @@ class _LearningSpaceHomeWorkspaceState
                 ListView(
                   padding: const EdgeInsets.all(20),
                   children: [
-                    _sectionHeader(context, '文件', () => _addFile(detail)),
+                    _sectionHeader(context, '文件', _addFile),
                     if (detail.files.isEmpty)
                       const ListTile(title: Text('尚未关联文件'))
                     else

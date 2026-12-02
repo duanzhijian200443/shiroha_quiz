@@ -32,7 +32,7 @@ OCR-UX v0 is NOT:
 
 ## 2. Deterministic-first parse flow
 
-When a user initiates parsing for a LibraryFile in File Detail ("解析内容"):
+When File Detail has observed no current artifact and the user selects "解析内容":
 
 1. **Auto Route**: The Application calls:
    ```dart
@@ -52,6 +52,13 @@ When a user initiates parsing for a LibraryFile in File Detail ("解析内容"):
 3. **Success / Cache Hit**: If text extraction succeeds (or existing valid artifact is cached),
    the artifact becomes `available` with safe metadata (parser route, revision).
 
+For a healthy or corrupt current generation, "重新解析" uses the same deterministic
+route selection with `reparseArtifact` and the observed `expectedRevision`.
+Generation failure preserves the current metadata and any readable body.
+If the file is reopened while generation runs, successful publication refreshes
+the reopened detail from F1. The new selection receives no earlier OCR prompt
+or consent.
+
 ---
 
 ## 3. Scanned-PDF detection and confirmation
@@ -63,7 +70,10 @@ For a PDF file:
 2. Presentation displays:
    > "未检测到可提取文本，可能是扫描版 PDF。"
    (Must not assert "这一定是扫描版 PDF".)
-3. Presentation displays an explicit Confirmation Dialog before any OCR call:
+3. Presentation displays an explicit Confirmation Dialog before any OCR call.
+   Opening it and acting on confirmation both require the same File Detail
+   selection and revision on the current route. When the body page covers the
+   detail, the recommendation remains available after returning to the detail.
    - **Title**: 未检测到可提取文本
    - **Body**:
      > 这个 PDF 可能是扫描版。
@@ -83,7 +93,7 @@ For a PDF file:
    - Zero artifact mutations;
    - File metadata remains intact and viewable.
 2. **Confirm**:
-   - Application calls:
+   - For an initial parse, Application calls:
      ```dart
      ensureParsedArtifact(
        fileId: fileId,
@@ -92,6 +102,9 @@ For a PDF file:
        ),
      );
      ```
+   - For explicit reparse, confirmation calls `reparseArtifact` with `ocrPdf`
+     and the **same** observed revision as the deterministic attempt. A version
+     conflict stops the action and offers a read-only refresh.
    - On success, artifact is published via F1 lifecycle CAS and becomes `available`.
    - Presentation updates status to "内容已通过 OCR 解析".
 

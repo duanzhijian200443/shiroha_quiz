@@ -143,6 +143,17 @@ final class U1WorkspaceFacade {
     }
   }
 
+  /// Returns null if the target space disappeared while reading its candidates.
+  Future<List<LibraryFileSummary>?> listAttachableLibraryFiles(
+      String projectId) async {
+    final files = await listLibraryFiles();
+    final attached =
+        (await _projectService.listProjectFileIds(projectId)).toSet();
+    if (await _projectService.getProject(projectId) == null) return null;
+    return List.unmodifiable(
+        files.where((file) => !attached.contains(file.fileId)));
+  }
+
   Future<List<LibraryFolderSummary>> listLibraryFolders() async {
     return List<LibraryFolderSummary>.unmodifiable(
       (await _folderService.listFolders()).map(_folderSummary),
@@ -357,8 +368,9 @@ final class U1WorkspaceFacade {
           ),
         ParsedArtifactLifecycleFailure.artifactCorrupt ||
         ParsedArtifactLifecycleFailure.payloadUnsupported =>
-          const LibraryFileArtifactState(
+          LibraryFileArtifactState(
             status: LibraryFileArtifactStatus.failed,
+            revision: e.observedRevision,
             errorMessage: '文件内容解析数据已损坏',
           ),
         ParsedArtifactLifecycleFailure.internalError ||
@@ -379,8 +391,26 @@ final class U1WorkspaceFacade {
     }
   }
 
-  Future<LibraryFileArtifactState> ensureLibraryFileParsed(
-      String fileId) async {
+  Future<LibraryFileArtifactState> ensureLibraryFileParsed(String fileId) =>
+      _parseLibraryFile(fileId, ParsedArtifactRouteSelection.auto, null);
+
+  Future<LibraryFileArtifactState> ensureLibraryFileOcrPdf(String fileId) =>
+      _parseLibraryFile(fileId, ParsedArtifactRouteSelection.ocrPdf, null);
+
+  Future<LibraryFileArtifactState> reparseLibraryFile(
+    String fileId, {
+    required int expectedRevision,
+    bool useOcr = false,
+  }) =>
+      _parseLibraryFile(
+          fileId,
+          useOcr
+              ? ParsedArtifactRouteSelection.ocrPdf
+              : ParsedArtifactRouteSelection.auto,
+          expectedRevision);
+
+  Future<LibraryFileArtifactState> _parseLibraryFile(String fileId,
+      ParsedArtifactRouteSelection route, int? expectedRevision) async {
     final lifecycle = _parsedArtifactLifecycle;
     if (lifecycle == null) {
       return const LibraryFileArtifactState(
@@ -388,55 +418,37 @@ final class U1WorkspaceFacade {
         errorMessage: '解析服务未初始化',
       );
     }
+    final options = ParsedArtifactParseOptions(routeSelection: route);
     try {
-      final result = await lifecycle.ensureParsedArtifact(
-        fileId: fileId,
-        options: const ParsedArtifactParseOptions(
-          routeSelection: ParsedArtifactRouteSelection.auto,
-        ),
-      );
+      final result = expectedRevision == null
+          ? await lifecycle.ensureParsedArtifact(
+              fileId: fileId, options: options)
+          : await lifecycle.reparseArtifact(
+              fileId: fileId,
+              options: options,
+              expectedRevision: expectedRevision);
       return LibraryFileArtifactState(
         status: LibraryFileArtifactStatus.available,
         parserRoute: result.snapshot.parserRoute,
         revision: result.snapshot.artifact.revision,
       );
     } on ParsedArtifactLifecycleException catch (e) {
+      if (e.failure == ParsedArtifactLifecycleFailure.publishConflict) {
+        return const LibraryFileArtifactState(
+          status: LibraryFileArtifactStatus.revisionConflict,
+          errorMessage: '解析版本已更改，请刷新后再操作。',
+        );
+      }
+      if (route == ParsedArtifactRouteSelection.ocrPdf) {
+        return _mapOcrParseFailure(e.failure);
+      }
       return _mapDeterministicParseFailure(fileId, e.failure);
     } catch (_) {
-      return const LibraryFileArtifactState(
-        status: LibraryFileArtifactStatus.failed,
-        errorMessage: '文件解析遇到错误，请稍后重试',
-      );
-    }
-  }
-
-  Future<LibraryFileArtifactState> ensureLibraryFileOcrPdf(
-      String fileId) async {
-    final lifecycle = _parsedArtifactLifecycle;
-    if (lifecycle == null) {
-      return const LibraryFileArtifactState(
-        status: LibraryFileArtifactStatus.unavailable,
-        errorMessage: '解析服务未初始化',
-      );
-    }
-    try {
-      final result = await lifecycle.ensureParsedArtifact(
-        fileId: fileId,
-        options: const ParsedArtifactParseOptions(
-          routeSelection: ParsedArtifactRouteSelection.ocrPdf,
-        ),
-      );
       return LibraryFileArtifactState(
-        status: LibraryFileArtifactStatus.available,
-        parserRoute: result.snapshot.parserRoute,
-        revision: result.snapshot.artifact.revision,
-      );
-    } on ParsedArtifactLifecycleException catch (e) {
-      return _mapOcrParseFailure(e.failure);
-    } catch (_) {
-      return const LibraryFileArtifactState(
         status: LibraryFileArtifactStatus.failed,
-        errorMessage: '文件 OCR 解析失败，请稍后重试。',
+        errorMessage: route == ParsedArtifactRouteSelection.ocrPdf
+            ? '文件 OCR 解析失败，请稍后重试。'
+            : '文件解析遇到错误，请稍后重试',
       );
     }
   }

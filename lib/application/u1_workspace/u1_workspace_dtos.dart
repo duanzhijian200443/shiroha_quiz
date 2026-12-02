@@ -116,6 +116,7 @@ enum LibraryFileArtifactStatus {
   none,
   available,
   ocrRecommended,
+  revisionConflict,
   unavailable,
   failed,
 }
