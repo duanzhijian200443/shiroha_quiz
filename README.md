@@ -47,8 +47,10 @@ practise new questions and review due items with spaced repetition.
   the toolchain for your target.
 - Windows desktop builds use Visual Studio 2022 with **Desktop development with
   C++**. The app uses the system `winsqlite3`.
-- Android builds use the Android SDK and JDK 17. To run the app, start an
-  emulator or connect an Android device with USB debugging enabled.
+- Android builds use the Android SDK and a full JDK 21. If Flutter selects a
+  different JDK, set `flutter config --jdk-dir "<path-to-jdk-21>"` on your
+  machine. To run the app, start an emulator or connect an Android device
+  with USB debugging enabled.
 
 ## Getting started
 

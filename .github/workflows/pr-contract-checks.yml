@@ -141,12 +141,14 @@ jobs:
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: '21'
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
           flutter-version: 3.41.9
           cache: true
+      - name: Select the runner JDK for Flutter
+        run: flutter config --jdk-dir "$JAVA_HOME"
       - name: Resolve locked Flutter packages
         run: flutter pub get --enforce-lockfile
       - name: Build the default Android APK

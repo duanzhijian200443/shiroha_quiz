@@ -161,6 +161,17 @@ class ClassificationTest(unittest.TestCase):
                 self.assertNotRegex(block, r"(?m)^        if:")
                 self.assertIn(f"RESULT_{job.upper()}: " + "${{ needs." + job + ".result }}", workflow)
 
+    def test_android_build_uses_the_host_jdk_without_a_project_java_home(self):
+        properties = (ROOT / "android/gradle.properties").read_text(encoding="utf-8")
+        project_override = re.search(r"(?m)^[ \t]*org\.gradle\.java\.home(?:\s|[:=]|$)", properties)
+        self.assertIsNone(project_override, "Select the Gradle JDK on the host")
+        workflow = (ROOT / ".github/workflows/pr-contract-checks.yml").read_text(encoding="utf-8")
+        block = re.search(r"(?ms)^  android_app:\n.*?(?=^  [a-z_]+:|\Z)", workflow)[0]
+        install = block.index("uses: actions/setup-java@v4")
+        version = block.index("java-version: '21'", install)
+        select = block.index('run: flutter config --jdk-dir "$JAVA_HOME"', version)
+        self.assertGreater(block.index("run: flutter build apk --debug --no-pub"), select)
+
 
 class GitInputTest(unittest.TestCase):
     def setUp(self):

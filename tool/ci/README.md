@@ -189,7 +189,9 @@ content digest of every tracked entry except the ordinary-document allowlist.
 The app jobs resolve `pubspec.lock` with Flutter 3.41.9 and build the default
 `lib/main.dart` entrypoint. Windows runs `flutter build windows --debug --no-pub`
 on the Windows 2022 runner. Android runs `flutter build apk --debug --no-pub`
-with JDK 17 and the Android SDK. The runners can download public toolchain and
+with the Android SDK and the full Temurin JDK 21 supplied by `setup-java`.
+Flutter selects that JDK from the runner's `JAVA_HOME`. The project leaves the
+Gradle JVM location to each machine. The runners can download public toolchain and
 package dependencies. The jobs compile locally on the runner and leave the app
 and APK there. Device installation, provider calls and release signing are
 outside this gate.
