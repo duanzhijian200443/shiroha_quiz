@@ -685,6 +685,40 @@ void main() {
     expect(rows.single['standard_answer'], '鼠标');
   });
 
+  for (final (stem, local, footer, expected) in [
+    ('写出字段的赋值等式。', '2', '计算结果=2', '计算结果=2'),
+    ('写出字段的赋值等式。', '2', '计算结果＝2。', '计算结果＝2。'),
+    ('写出字段的赋值等式。', '2', '化简系数 = 2', '化简系数 = 2'),
+    ('写出完整名称。', '利益', '可得利益', '可得利益'),
+    ('写出完整名称。', '利益', '预期可得利益。', '预期可得利益。'),
+    ('写出完整名称。', '利益损失', '可得利益损失', '可得利益损失'),
+    ('写出完整名称。', '的值', '求得的值。', '求得的值。'),
+    ('求甲数。', '二', '从题意可知这个数是二。', '二'),
+    ('求甲数。', '二', '由条件可知其值为二', '二'),
+    ('求甲数。', '二', '代入条件可知这个数是二。', '二'),
+    ('求甲数。', '2', '根据题意计算可得2。', '2'),
+    ('求所得类别。', '利益', '由此可得利益。', '利益'),
+  ]) {
+    test('DOCX Review separates fields and terms from derivations ($footer)',
+        () async {
+      final task = await _reviewSyntheticDocx(manager, [
+        '1. $stem',
+        '答案',
+        '1. 答案：$local',
+        '解析',
+        '按已知条件确定。',
+        '2. 求乙数。',
+        '解析',
+        '1. $footer',
+        '2. 六',
+      ]);
+      final rows = task.parsedData!;
+      expect(rows.map((row) => row['q_num']), ['1', '2']);
+      expect(rows.map((row) => row['content']), [stem, '求乙数。']);
+      expect(rows.map((row) => row['standard_answer']), [expected, '六']);
+    });
+  }
+
   for (final (tail, thirdAnswer) in [
     (['1. B', '2. 乙', '3. 六'], '六'),
     (['1. B'], ''),
@@ -1232,6 +1266,132 @@ void main() {
     final rows = task.parsedData!;
     expect(rows.map((row) => row['q_num']), ['1', '2']);
     expect(rows.map((row) => row['standard_answer']), ['B', 'A']);
+  });
+  for (final (intro, sample, resume, expected) in [
+    ('下面两行是学生的错误作答，仅作解析：', 'B', false, '见下文'),
+    ('下面两行是学生的错误作答，不能作为标准答案：', 'B', false, '见下文'),
+    ('下列两行不能作为标准答案：', 'B', false, '见下文'),
+    ('以下是学生的错误示范：', 'B', false, '见下文'),
+    ('学生误答示例：', 'B', false, '见下文'),
+    ('学生的错误作答如下，仅作解析：', '正确答案：B', false, '见下文'),
+    ('下面仅作解析：', 'B', false, '见下文'),
+    ('下面两行是反例：', 'B', true, 'A'),
+    ('上面是学生的错误作答，下面给出标准答案：', 'B', false, 'B'),
+    ('上述两行是学生的错误作答，仅作解析。', 'B', false, 'B'),
+    ('下面两行是正式的标准答案：', 'B', false, 'B'),
+  ]) {
+    test('DOCX Review follows the declared ownership of an example ($intro)',
+        () async {
+      final task = await _reviewSyntheticDocx(manager, [
+        ...twoChoiceQuestions,
+        '参考答案',
+        '1. 见下文',
+        '2. A',
+        intro,
+        '选择题答案如下：',
+        '1. $sample',
+        if (resume) ...['示例到此结束。', '选择题答案如下：', '1. A'],
+      ]);
+      final rows = task.parsedData!;
+      expect(rows.map((row) => row['q_num']), ['1', '2']);
+      expect(rows.map((row) => row['content']), ['第一题。', '第二题。']);
+      expect(rows.map((row) => row['options']), [
+        ['A. 甲', 'B. 乙'],
+        ['A. 丙', 'B. 丁']
+      ]);
+      expect(rows.map((row) => row['standard_answer']), [expected, 'A']);
+    });
+  }
+  test('DOCX Review ignores an example at the start of the answer section',
+      () async {
+    final task = await _reviewSyntheticDocx(manager, [
+      ...twoChoiceQuestions,
+      '参考答案',
+      '下面两行是学生的错误作答，仅作解析：',
+      '参考答案',
+      '1. 正确答案：B',
+      '选择题答案如下：',
+      '2. A',
+    ]);
+    final rows = task.parsedData!;
+    expect(rows.map((row) => row['q_num']), ['1', '2']);
+    expect(rows.map((row) => row['standard_answer']), ['', 'A']);
+  });
+  for (final heading in ['正式答案', '上面是学生的错误作答，下面给出标准答案：']) {
+    test(
+        'DOCX Review resumes at an official heading after an example ($heading)',
+        () async {
+      final task = await _reviewSyntheticDocx(manager, [
+        ...twoChoiceQuestions,
+        '参考答案',
+        '1. 见下文',
+        '2. A',
+        '以下是学生的错误示范：',
+        '参考答案',
+        '1. 正确答案：B',
+        heading,
+        '1. A',
+        '2. B',
+      ]);
+      final rows = task.parsedData!;
+      expect(rows.map((row) => row['q_num']), ['1', '2']);
+      expect(rows.map((row) => row['content']), ['第一题。', '第二题。']);
+      expect(rows.map((row) => row['standard_answer']), ['A', 'A']);
+    });
+  }
+  test(
+      'DOCX Review keeps both items unanswered when the footer contains only an example',
+      () async {
+    final task = await _reviewSyntheticDocx(manager, [
+      ...twoChoiceQuestions,
+      '参考答案',
+      '以下是学生的错误示范：',
+      '参考答案',
+      '1. 正确答案：B',
+    ]);
+    final rows = task.parsedData!;
+    expect(rows.map((row) => row['q_num']), ['1', '2']);
+    expect(rows.map((row) => row['content']), ['第一题。', '第二题。']);
+    expect(rows.map((row) => row['standard_answer']), ['', '']);
+  });
+  test(
+      'DOCX Review ends an uncounted answer example before the next source prompt',
+      () async {
+    final task = await _reviewSyntheticDocx(manager, const [
+      '1. 求甲数。',
+      '答案',
+      '1. 二',
+      '以下是学生的错误示范：',
+      '选择题答案如下：',
+      '1. B',
+      '第2题 计算三加三的结果。',
+      '解析',
+      '2. 六',
+    ]);
+    final rows = task.parsedData!;
+    expect(rows.map((row) => row['q_num']), ['1', '2']);
+    expect(rows.map((row) => row['content']), ['求甲数。', '计算三加三的结果。']);
+    expect(rows.map((row) => row['standard_answer']), ['二', '六']);
+  });
+  test('DOCX Review keeps a numbered source stem about a wrong answer',
+      () async {
+    final task = await _reviewSyntheticDocx(manager, const [
+      '1. 求甲数。',
+      '答案',
+      '1. 二',
+      '2. 学生的错误作答如下：',
+      'A. 甲',
+      'B. 乙',
+      '解析',
+      '1. 二',
+      '2. A',
+    ]);
+    final rows = task.parsedData!;
+    // Review sorts the choice item ahead of the subjective item.
+    expect(rows.map((row) => row['q_num']), ['2', '1']);
+    expect(rows.first['content'], '学生的错误作答如下：');
+    expect(rows.first['options'], ['A. 甲', 'B. 乙']);
+    expect(rows.map((row) => row['standard_answer']), ['A', '二']);
   });
   for (final (name, key, expected) in [
     (

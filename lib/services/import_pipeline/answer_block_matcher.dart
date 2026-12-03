@@ -31,7 +31,7 @@ class AnswerBlockMatcher {
     r'^\s*(?:$|[，,。;；]|[.．](?![0-9０-９])|\p{L})',
     unicode: true,
   );
-  static final RegExp _optionLine = RegExp(r'^[（(]?([A-BＡ-Ｂ])(?:[)）.．、])\s*\S');
+  static final RegExp _optionLine = RegExp(r'^[（(]?([A-DＡ-Ｄ])(?:[)）.．、])\s*\S');
   static final RegExp _sourceNumber = RegExp(
     r'^\s*(?:第\s*|[（(]\s*)?(\d{1,3})(?:\s*(?:(?:小\s*)?题|[)）.．、])\s*|\s+)',
   );
@@ -47,16 +47,18 @@ class AnswerBlockMatcher {
   // An answer heading introduces another group in the same key. An explanation
   // may mention an answer too, so require the whole paragraph to be a heading.
   static final RegExp _answerGroupHeading = RegExp(
-    r'^(?:(?:以下|下面|下列)\s*(?:是|为|给出|列出)?\s*)?'
+    '^(?:(?:以下|下面|下列)\\s*(?:$_count行)?(?:是|为|给出|列出)?\\s*)?'
     r'(?:(?:单项选择|多项选择|单选|多选|选择|判断|客观|填空|简答)(?:题)?(?:部分)?(?:的)?\s*)?'
-    r'(?:标准|正确|参考)?答案\s*(?:如下|见下表)?\s*[:：。]?$',
+    r'(?:正式(?:的)?)?(?:标准|正确|参考)?答案\s*(?:如下|见下表)?\s*[:：。]?$',
   );
-  static final RegExp _statedResult = RegExp(
-    r'(?:(?:算|推|求|可)得|(?:得|算|推|求)(?:到|出)|'
-    r'(?:答案|结果|结论)(?:是|为|等于))\s*$',
+  static final RegExp _resultLink = RegExp(
+    r'(?:(?:计算|算|推|求|可)得|(?:得|算|推|求)(?:到|出)|可知|等于|得|为|是|有)\s*$',
   );
-  static final RegExp _derivationStep = RegExp(r'计算|化简|代入|合并|相[加减乘除]|求[和差积商]');
-  static final RegExp _resultLink = RegExp(r'(?:得|为|是|有|等于|[=＝])\s*$');
+  static final RegExp _reasoningContext = RegExp(
+    r'^(?:(?:由|从|根据|依据|按照|结合|经过).+|'
+    r'(?:计算|化简|代入|合并|求[和差积商])(?:后|可知.*|.+(?:可知|推出).*)?|'
+    r'.+相[加减乘除](?:后)?|答案|结果|结论)$',
+  );
   static final RegExp _endPunctuation = RegExp(r'[。．.!！]$');
   static final RegExp _decimalAnswer = RegExp(r'^[0-9０-９]+[.．][0-9０-９]');
   static final RegExp _startsWithDigit = RegExp(r'^[0-9０-９]');
@@ -75,6 +77,22 @@ class AnswerBlockMatcher {
     '$_quoteVerb.*(?:如下|以下|下列)|^(?:现|再)?$_quoteVerb.*[:：]\$',
   );
   static final RegExp _commentPurpose = RegExp(r'解析|说明|分析|点评|示例|错误|误答');
+  static final RegExp _forwardExample = RegExp(
+    r'^(?:下面|以下|下列|下述|接下来)|如下\s*[:：]?$',
+  );
+  static final RegExp _exampleRole = RegExp(
+    r'反例|误答|错答|错误(?:的)?(?:作答|答案|答法|做法|示范|示例)|仅(?:作|供|用于)(?:解析|说明|分析|点评)|'
+    r'(?:不(?:能|可|应)|不得|不是|并非)(?:作|视|当)?(?:为|成)?(?:正式|正确|标准|参考)答案',
+  );
+  static final RegExp _exampleLabel = RegExp(
+    r'^(?:(?:学生|考生)(?:的)?)?(?:反例|误答|错答|错误)(?:示例|示范|作答)?\s*[:：]$',
+  );
+  static final RegExp _exampleEnd = RegExp(
+    r'^(?:上述|上文|上面|以上|前述|前面)|'
+    r'^(?:示例|反例|例子|举例)(?:到此)?结束',
+  );
+  static final RegExp _paragraph = RegExp(r'[^\r\n]+');
+  static final RegExp _clauseBreak = RegExp(r'[，,；;。]');
   static final RegExp _operandStructure = RegExp(
     r'[\s\p{N}\p{S}一二两三四五六七八九十零百千的与（(]',
     unicode: true,
@@ -85,14 +103,19 @@ class AnswerBlockMatcher {
     Map<int, String> answers,
     String answerBlockText
   }) splitAnswerBlock(String rawText, {List<DocxLocalSection>? localSections}) {
-    final matches = _answerStart.allMatches(rawText).toList();
-    if (matches.isEmpty) {
+    final headings = _answerStart.allMatches(rawText).toList();
+    if (headings.isEmpty) {
       return (
         questionBodyText: rawText,
         answers: const <int, String>{},
         answerBlockText: ''
       );
     }
+    final examples = _exampleParagraphs(rawText, headings.first.start);
+    final matches = headings
+        .where((heading) => !examples.containsKey(heading.start))
+        .toList();
+    final omitted = examples.values.toSet();
 
     _AnswerKey? lastValid;
     _AnswerKey? pendingLocal;
@@ -107,20 +130,31 @@ class AnswerBlockMatcher {
     final sectionParagraphs = <({int heading, int contents})>[];
     final laterKeys = <int, ({int section, String answer})>{};
     final sections = <List<String>>[];
+    final originalSections = <List<String>>[];
+    final lineParagraphs = <List<int>>[];
     for (var i = 0; i < matches.length; i++) {
       final end =
           i + 1 < matches.length ? matches[i + 1].start : rawText.length;
-      final lines = LineSplitter.split(rawText.substring(matches[i].end, end))
-          .map((line) => line.trim())
-          .where((line) => line.isNotEmpty)
-          .toList();
-      sections.add(lines);
+      final original =
+          LineSplitter.split(rawText.substring(matches[i].end, end))
+              .map((line) => line.trim())
+              .where((line) => line.isNotEmpty)
+              .toList();
       final headingLines = LineSplitter.split(matches[i][0]!)
           .where((line) => line.trim().isNotEmpty)
           .length;
       sectionParagraphs
           .add((heading: paragraph, contents: paragraph + headingLines));
-      paragraph += headingLines + lines.length;
+      final contents = paragraph + headingLines;
+      final retained = [
+        for (var j = 0; j < original.length; j++)
+          if (!omitted.contains(contents + j)) contents + j,
+      ];
+      final lines = [for (final row in retained) original[row - contents]];
+      originalSections.add(original);
+      lineParagraphs.add(retained);
+      sections.add(lines);
+      paragraph += headingLines + original.length;
       if (i > 0) {
         // Read each later section as a possible independent key. Use the same
         // entry rules as the final pass, including space-separated answers.
@@ -158,14 +192,10 @@ class AnswerBlockMatcher {
       key.inExplanation = nestedNote;
       final markers = lines.map(_sourceNumber.firstMatch).toList();
       final points = _ExplanationPoints(markers);
-      var quotedHeadingThrough = -1;
       for (var j = 0; j < lines.length; j++) {
         final afterResponse = j > 0 || nestedNote;
         final line = lines[j];
-        if (afterResponse &&
-            key.hasAnswers &&
-            j > quotedHeadingThrough &&
-            _answerGroupHeading.hasMatch(line)) {
+        if (afterResponse && key.hasAnswers && _opensAnswerGroup(line)) {
           // New entries may resolve previous text answers, but a choice already
           // confirmed in the preceding group keeps its authority.
           parentAnswers
@@ -240,13 +270,6 @@ class AnswerBlockMatcher {
           // numbered explanation can restart at 1 independently of the body.
           points.afterProse = true;
           points.count = _declaredCount(_pointCount, line) ?? points.count;
-          if (_quotationIntro.hasMatch(line) &&
-              _commentPurpose.hasMatch(line)) {
-            // An explicitly quoted span can itself contain an answer heading.
-            // Only suppress opening a group there. Content still goes through
-            // the usual numbered commentary and source-stem rules.
-            quotedHeadingThrough = j + (_declaredCount(_lineCount, line) ?? 1);
-          }
           parentAnswers.addAll(key.protectAnswers());
         }
         final readingNote = nestedNote || key.inExplanation;
@@ -275,14 +298,18 @@ class AnswerBlockMatcher {
         earlierAnswers.addAll(key.confirmedSourceAnswers);
         if (key.sourceNumbers.isNotEmpty) {
           final retained = <String>[];
+          final stemParagraph = lineParagraphs[i][newStem];
           for (var k = key.firstSection; k <= i; k++) {
             if (k != key.firstSection) retained.add(matches[k][1]!);
-            retained.addAll(k == i ? lines.take(newStem) : sections[k]);
+            retained.addAll(k == i
+                ? originalSections[k]
+                    .take(stemParagraph - sectionParagraphs[k].contents)
+                : originalSections[k]);
           }
           final owner = key.sourceNumbers.last;
           final local = _localSection(
               sectionParagraphs[key.firstSection].heading,
-              sectionParagraphs[i].contents + newStem,
+              stemParagraph,
               owner,
               retained,
               key);
@@ -315,6 +342,13 @@ class AnswerBlockMatcher {
       if (key.hasAnswers) {
         lastValid = key;
         pendingLocal = null;
+      } else if (i == matches.length - 1 &&
+          lines.isEmpty &&
+          originalSections[i].isNotEmpty &&
+          key.sourceNumbers.isNotEmpty) {
+        // A terminal example-only appendix has no eligible answers. Keep it
+        // out of the body too, where its labels could attach to a source item.
+        lastValid ??= key;
       } else if (key.context == _SectionContext.unnumbered) {
         pendingLocal = key;
       }
@@ -360,8 +394,103 @@ class AnswerBlockMatcher {
     // the same suffix is part of the new answer, including its punctuation.
     final prefix =
         statement.substring(0, statement.length - localAnswer.length);
-    return _statedResult.hasMatch(prefix) ||
-        (_derivationStep.hasMatch(prefix) && _resultLink.hasMatch(prefix));
+    final predicate = _resultLink.firstMatch(prefix);
+    if (predicate == null) return false;
+    // A result predicate needs its own reasoning context. It cannot consume
+    // part of a term (可得利益), or an assignment's field name (计算结果=2).
+    final context = prefix.substring(0, predicate.start).trim();
+    return _reasoningContext.hasMatch(context);
+  }
+
+  String? _exampleDirective(String line) {
+    // A source stem, option or numbered key may itself discuss a mistake.
+    // Only standalone prose can assign the following paragraphs to an example.
+    if (_sourceNumber.hasMatch(line) ||
+        _numberPrefix.hasMatch(line) ||
+        _optionLine.hasMatch(line)) {
+      return null;
+    }
+    // Scope belongs to the latest direction in the sentence. A reference to
+    // earlier mistakes can introduce an official answer in its next clause.
+    String? directive;
+    for (final clause in line.split(_clauseBreak)) {
+      final text = clause.trim();
+      if (_forwardExample.hasMatch(text) ||
+          _quotationIntro.hasMatch(text) ||
+          _exampleLabel.hasMatch(text) ||
+          _exampleEnd.hasMatch(text)) {
+        directive = text;
+      } else if (directive != null) {
+        directive += text;
+      }
+    }
+    if (directive == null || _exampleEnd.hasMatch(directive)) return null;
+    if (_exampleLabel.hasMatch(directive) ||
+        _exampleRole.hasMatch(directive) ||
+        (_quotationIntro.hasMatch(directive) &&
+            _commentPurpose.hasMatch(directive))) {
+      return directive;
+    }
+    return null;
+  }
+
+  bool _opensAnswerGroup(String line) {
+    if (_answerGroupHeading.hasMatch(line)) return true;
+    if (!_exampleEnd.hasMatch(line)) return false;
+    final finalClause = line
+        .split(_clauseBreak)
+        .map((part) => part.trim())
+        .where((part) => part.isNotEmpty)
+        .lastOrNull;
+    return finalClause != null && _answerGroupHeading.hasMatch(finalClause);
+  }
+
+  Map<int, int> _exampleParagraphs(String rawText, int firstHeading) {
+    // Keep the original paragraph ordinal for local Review explanations and
+    // the original character offset for ignoring headings inside the example.
+    final omitted = <int, int>{};
+    var paragraph = -1;
+    int? remaining = 0;
+    var sawEntry = false;
+    for (final match in _paragraph.allMatches(rawText)) {
+      final line = match[0]!.trim();
+      if (line.isEmpty) continue;
+      paragraph++;
+      if (match.start <= firstHeading) continue;
+      final directive = _exampleDirective(line);
+      if (directive != null) {
+        omitted[match.start] = paragraph;
+        remaining = _declaredCount(_lineCount, directive);
+        sawEntry = false;
+        continue;
+      }
+      if (remaining == 0) continue;
+      final heading = _answerStart.hasMatch(line) || _opensAnswerGroup(line);
+      final entry = _numberPrefix.firstMatch(line);
+      if (_exampleEnd.hasMatch(line) ||
+          remaining == null &&
+              sawEntry &&
+              (heading || entry == null || _startsSourcePrompt(line))) {
+        remaining = 0;
+        continue;
+      }
+      omitted[match.start] = paragraph;
+      if (remaining != null) remaining--;
+      if (!heading) sawEntry = true;
+    }
+    return omitted;
+  }
+
+  bool _startsSourcePrompt(String line) {
+    final source = _sourceNumber.firstMatch(line);
+    if (source == null) return false;
+    final value = line.substring(source.end);
+    if (_questionForm.hasMatch(value)) return true;
+    final command = _instruction.firstMatch(value);
+    return command != null &&
+        value.endsWith('。') &&
+        (line.startsWith('第') ||
+            _operandStructure.hasMatch(value.substring(command.end)));
   }
 
   int? _declaredCount(RegExp pattern, String line) {
