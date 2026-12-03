@@ -39,8 +39,9 @@ practise new questions and review due items with spaced repetition.
 - **Windows full backups.** In 我的 → 备份与数据管理, choose 导出全量备份 to save a
   `.shiroha` file or 从备份恢复 to restore one. Confirming a restore replaces
   the local learning data.
-- **Android full backups.** Export currently fails before the save dialog
-  opens. The restore picker requires Android to recognize the `.shiroha` file type.
+- **Android full backups.** Builds using the older filename-only save picker
+  cannot export. Restore pickers that filter on `.shiroha` require Android to
+  recognize that file type. [Backup and restore support for your version](docs/architecture/b0-shiroha-backup-restore.md)
 - **Local question packages.** In 我的 → 备份与数据管理 → 导入结构化题目包, select
   a `.shiroha-content` file and an existing target bank. Accept or reject
   each question before saving.
