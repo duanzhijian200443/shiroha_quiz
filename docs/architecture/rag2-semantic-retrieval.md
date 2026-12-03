@@ -123,22 +123,25 @@ leaves the effect unknown.
 Bind each semantic invocation and its fallback to the original in-memory
 request token and current LIVE data-instance generation. On close or
 cancellation, retire that token before waiting. At restore quiescence entry,
-close semantic admission and retire the LIVE generation and its requests/consents before
-waiting for work or touching LIVE. Keep admission closed across restore,
-raw rollback and startup recovery. Every continuation, including fallback,
-validates both original tokens at actual entry to a DB read/transaction,
-file I/O, encoder, remote send, cleanup, cache publication or output. Recheck
-at each irreversible send or transaction commit, including stage, fallback
-index and reclamation writes. It cannot borrow a new generation or start a
-child under a retired request's mutation lease.
+close semantic admission and retire the LIVE generation and its requests/consents
+before waiting for work or touching LIVE. Keep admission closed across restore,
+raw rollback and startup recovery. Starting business work requires both live
+tokens, including opening a file or transaction, reading, writing, encoding,
+fallback, reclamation, publishing or sending output. Recheck at each new
+irreversible send or commit. A retired request cannot borrow a new generation
+or use its old lease to start more work.
 
-Cancel queued work and join admitted source/encoder/transport I/O, actual
-transactions, stage writers, readers and cleanup through settlement. Abort
-work still reversible at withdrawal. An already-admitted irreversible
-commit or send can only settle under its original owner. A caller timeout
-or a dropped result cannot discharge this ownership. B0 may enter LIVE
-replacement only after that drain and its normal quiescence checks succeed.
-If settlement is unconfirmed, replacement
+Cancel queued work at withdrawal and drain all admitted I/O. The original
+owner retains its duty to release resources it already holds. Under the
+original ownership and any already-held mutation lease, it may close an
+open handle once or abort an uncommitted transaction once, including the
+I/O needed for that release after the tokens expire. If close, abort,
+an irreversible commit or a send is already in flight, join its actual
+settlement. Duplicate callbacks cannot initiate a second release, reopen
+a handle or reclaim a stage. Release the lease exactly once after the
+owned resources and admitted descendants settle. B0 waits for this drain
+and its normal quiescence checks before LIVE replacement. A caller timeout
+cannot confirm settlement. While settlement is unconfirmed, replacement
 stays blocked. After validated reopening, only fresh requests under a new
 in-memory generation and current authority may act. Restoring byte-identical
 F1 tuples, grants or index heads cannot revive an old callback. Terminal B0
@@ -224,13 +227,19 @@ index result stays internal. Ordinary lexical callers and the P6 wire keep
 their existing limits and outputs. On success report `lexicalV1` and the
 safe fallback reason. Retain any earlier egress effects.
 
-Terminal failures take precedence even if an encoder is unavailable. The
-offline seam distinguishes `accessDenied` (including missing or revoked
-consent), `scopeChanged`, `sourceChanged` or a specific F1 integrity failure,
-`selectionChanged`, `cancelled`, `deadlineExceeded`, `invalidEmbedding`
-(including a malformed batch), `resourceLimit`, `fallbackUnverified` and
-`outcomeUnknown`.
-All terminate the request and prohibit fallback.
+Count one fallback read when the lexical index search is entered. Each
+failed semantic request may enter that search at most once. Terminal
+outcomes stop the request at the state where they are observed. These
+include `accessDenied` (including missing or revoked consent), `scopeChanged`,
+`sourceChanged` or the specific F1 integrity failure, `selectionChanged`,
+`cancelled`, `deadlineExceeded`, `invalidEmbedding`, `resourceLimit`,
+`fallbackUnverified` and `outcomeUnknown`.
+
+| State at decision | Fallback reads | Read retries | Hit release |
+| --- | ---: | ---: | --- |
+| Before entry, fallback is disabled, the error is ineligible or a live check fails | 0 | 0 | None |
+| After entry, the read fails, evidence is missing, a byte limit is exceeded or final release is denied | 1 | 0 | None |
+| After entry, complete top-k is proven and final checks pass | 1 | 0 | Complete result under the existing recipient grant, or local display |
 
 ## 5. Durable cache requirements for a later offline implementation
 
@@ -247,9 +256,10 @@ package-format change is part of this contract delivery.
    mutation lease for the full physical lifetime of **every** durable write,
    including stage creation, writes/flush/close, publication, retry,
    quarantine, generation deletion and orphan reclamation. The invocation
-   owner joins their nested I/O under §2. After close, outstanding work can
-   only settle. Later orphan cleanup must rediscover unreachable builds
-   under its own current admission before an exact-build deletion. Validate
+   owner joins their nested I/O under §2, including the one-time release
+   of a held stage handle or transaction after withdrawal. Later orphan
+   cleanup must rediscover unreachable builds under its own current
+   admission before an exact-build deletion. Validate
    manifest, complete position coverage, dimensions, finite values, count
    and digest. Publish one complete head per file/space at a single atomic
    commit. Compare-and-swap (CAS) the observed head revision and expected
@@ -297,8 +307,9 @@ with fixed `doc.v1` and `query.v1` transforms.
 | B | 3 | 岩石 | [-1, 0] | -1 |
 
 Count document batches (D), query calls (Q), and body releases to each
-specific recipient (H). Use batch size two. A local fake may model distinct
-remote embedding and answer recipients to check transfers without network
+specific recipient (H). Use batch size two unless a case overrides it. A
+local fake may model distinct remote embedding and answer recipients to
+check transfers without network
 I/O. Pause it at call entry and completion to inject lifecycle changes.
 
 | Case | Observable assertion for an implementation |
@@ -308,9 +319,9 @@ I/O. Pause it at call entry and completion to inject lifecycle changes.
 | Inputs and empty projection | Add an out-of-scope file and excluded raw content to the fixtures. Neither reaches D or hits. With only excluded content, D=Q=H=0 and exclusions are reported. An empty scope fails. |
 | Egress | On a cold remote-fake route omit source consent, then query consent, then swap the authorized receiver. Each denies with D=Q=H=0. Both consents allow D/Q while H requires its own recipient grant. Exercise ordinary external P6 lexical file READ with a fileContent Grant and assert D=Q=0 and its original hit whitelist. |
 | Space and batch validation | Change model revision, transforms, input role, dimension or batch identity, including on a local encoder. Try duplicate, missing, extra and out-of-range positions, an empty vector, NaN, infinity and zero norm on documents and query. Fail the whole search, expose no hits and publish no invalid build. |
-| Resource limits | Exercise input and output limits at the limit and one over, lowering the per-hit cap to reach it with real chunks. Cover multibyte bodies and chunks across files. A file with 17 chunks produces batches of 16 and 1. At 257 projected chunks the encoder sees D=Q=0. Reject oversized replies before retaining them. No partial top-k. |
+| Resource limits | Exercise input and output limits at the limit and one over, lowering the per-hit cap to reach it with real chunks. Cover multibyte bodies and chunks across files. Set batch size to 16 for the 17-chunk case and expect batches of 16 and 1. At 257 projected chunks the encoder sees D=Q=0. Reject oversized replies before retaining them. No partial top-k. |
 | Access and source races | Pause between document batches, during Q and before result/cache release. Revoke the active consent, detach a selected file, corrupt or replace its F1 generation, change receiver/model, cancel or expire. Current gate rejects, no later dispatch, fallback, H or late publish. Releasing the paused fake only settles started work. |
-| Fallback | Inject each permitted error with fallback off and on. Expect the typed error or one labeled lexical attempt. During that attempt change a file generation or revoke delivery and assert no hits released. For any terminal error in §4, assert zero lexical attempts. |
+| Fallback | Inject both eligible errors with fallback off and on. Apply the §4 counts at the observed state. A terminal failure before search entry has zero reads. Change a generation or revoke delivery after entry and expect one read, zero retries and H=0. |
 | Later persistent index | Compete two builders, interrupt before/after commit, lose an acknowledgement, retry, delete/reparse during build and run delayed cleanup. Readers see only verified complete exact winners, with the retry bound in §5. On a warm remote-fake hit D=0 and Q still needs consent. Switch model revision at the same dimension and force a miss. |
 | Later portable backup | Populate a visible build and an invisible stage. Export, inspect and restore the portable copy. Assert zero derived rows/files, unchanged live cache, no automatic encoder calls, and refusal of a tampered staged copy containing vectors. |
 
@@ -331,7 +342,8 @@ I/O. Pause it at call entry and completion to inject lifecycle changes.
    fallback must return `resourceLimit` and release none in the second case.
    Also lower the per-hit cap below one body and supply only a legacy
    six-hit response in separate runs. Expect `resourceLimit` and
-   `fallbackUnverified`, respectively, with no hit release.
+   `fallbackUnverified`, respectively. Each failure in this fixture occurs
+   after one fallback read, with zero retries and H=0.
 3. **Paused work across raw rollback.** Pause the encoder after D=1 and
    retain its continuation. Request restore and observe immediate withdrawal.
    While its underlying I/O is unsettled, assert no LIVE swap. Settle and
@@ -343,6 +355,14 @@ I/O. Pause it at call entry and completion to inject lifecycle changes.
    nothing. Repeat while a stage flush or orphan deletion holds a lease
    and verify B0 waits for actual completion. Deliver the old callback
    after an ordinary request close as well, with the same zero new effects.
+4. **Withdrawal between flush and close.** Pause after an admitted stage
+   flush completes and before its owner's `finally` closes the held handle.
+   Withdraw admission, then resume. While close is pending, count one close
+   call and zero lease releases, including after a duplicate notification.
+   Once close settles, count one close and one lease release. A later
+   callback adds neither. Assert zero new business effects throughout.
+   Repeat with an open uncommitted transaction. Its original owner aborts
+   it once, commits nothing and releases the lease once.
 
 These fixtures establish mechanics only. A later real-model decision needs
 an explicitly selected local model or remote provider/model, compatible
