@@ -1,4 +1,6 @@
 $ErrorActionPreference = "Stop"
+# Report native failures with the original exit code in both PowerShell editions.
+$PSNativeCommandUseErrorActionPreference = $false
 
 function Invoke-CheckedCommand {
     param(
@@ -6,7 +8,10 @@ function Invoke-CheckedCommand {
         [string]$Name,
 
         [Parameter(Mandatory = $true)]
-        [scriptblock]$Command
+        [string]$Command,
+
+        [Parameter(Mandatory = $true)]
+        [string[]]$Arguments
     )
 
     Write-Host ""
@@ -16,21 +21,17 @@ function Invoke-CheckedCommand {
 
     $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
 
-    & $Command
-
+    & $Command @Arguments
     $exitCode = $LASTEXITCODE
     $stopwatch.Stop()
-
-    if ($null -eq $exitCode) {
-        $exitCode = 0
-    }
 
     Write-Host ""
     Write-Host "Duration: $($stopwatch.Elapsed)"
     Write-Host "Exit code: $exitCode"
 
     if ($exitCode -ne 0) {
-        throw "$Name failed with exit code $exitCode."
+        Write-Host "$Name failed with exit code $exitCode."
+        exit $exitCode
     }
 }
 
@@ -41,33 +42,15 @@ Write-Host "Repository: $repositoryRoot"
 
 Invoke-CheckedCommand `
     -Name "Checking Dart formatting" `
-    -Command {
-        dart format --output=none --set-exit-if-changed .
-    }
+    -Command dart -Arguments @('format', '--output=none', '--set-exit-if-changed', '.')
 
 Invoke-CheckedCommand `
     -Name "Running Flutter static analysis" `
-    -Command {
-        $oldEap = $ErrorActionPreference
-        $ErrorActionPreference = "SilentlyContinue"
-        $analysisText = (cmd.exe /c "flutter analyze 2>&1" | Out-String)
-        $ErrorActionPreference = $oldEap
-        Write-Host $analysisText
-        $hasErrors = $analysisText -split "`r?\n" | Where-Object { $_ -match '^\s*error\s*-' }
-        if ($hasErrors.Count -gt 0) {
-            Write-Host "Static analysis errors found!" -ForegroundColor Red
-            $global:LASTEXITCODE = 1
-        } else {
-            Write-Host "No static analysis errors found." -ForegroundColor Green
-            $global:LASTEXITCODE = 0
-        }
-    }
+    -Command flutter -Arguments @('analyze', '--no-fatal-warnings', '--no-fatal-infos')
 
 Invoke-CheckedCommand `
     -Name "Running full Flutter test suite (serial)" `
-    -Command {
-        flutter test -j 1 --reporter expanded
-    }
+    -Command flutter -Arguments @('test', '-j', '1', '--reporter', 'expanded')
 
 Write-Host ""
 Write-Host "============================================================"
