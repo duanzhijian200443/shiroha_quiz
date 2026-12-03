@@ -22,6 +22,7 @@ import 'package:shiroha_quiz/domain/assets/asset_ref.dart';
 import 'package:shiroha_quiz/domain/assets/parsed_artifact.dart';
 import 'package:shiroha_quiz/domain/assets/sourced_asset_ref.dart';
 import 'package:shiroha_quiz/domain/backup/backup_values.dart';
+import 'package:shiroha_quiz/domain/backup/restore_journal.dart';
 import 'package:shiroha_quiz/domain/content/content_node.dart';
 import 'package:shiroha_quiz/domain/content/rich_content.dart';
 import 'package:shiroha_quiz/domain/question/question_draft_v2.dart';
@@ -31,6 +32,7 @@ import 'package:shiroha_quiz/domain/source/source_document.dart';
 import 'package:shiroha_quiz/domain/source/source_part.dart';
 import 'package:shiroha_quiz/services/backup/backup_disk_space.dart';
 import 'package:shiroha_quiz/services/backup/backup_archive_io.dart';
+import 'package:shiroha_quiz/services/backup/backup_journal_store.dart';
 import 'package:shiroha_quiz/services/backup/backup_restore_runtime.dart';
 import 'package:shiroha_quiz/services/backup/sha256.dart';
 import 'package:shiroha_quiz/services/file_library/managed_content_asset_store.dart';
@@ -43,6 +45,13 @@ final class _InfiniteDisk implements BackupDiskSpaceProbe {
 
   @override
   Future<int?> availableBytes(String path) async => 1 << 40;
+}
+
+final class _RetainCommittedCopy extends BackupFaultInjector {
+  const _RetainCommittedCopy();
+  @override
+  Future<void> beforeCommittedCleanup() async =>
+      throw const FileSystemException('cleanup');
 }
 
 const _tinyPngBase64 =
@@ -120,7 +129,8 @@ void main() {
     if (await temp.exists()) await temp.delete(recursive: true);
   });
 
-  BackupRestoreRuntime buildRuntime() {
+  BackupRestoreRuntime buildRuntime(
+      {BackupFaultInjector faults = const BackupFaultInjector()}) {
     return BackupRestoreRuntime(
       databaseAuthority: SqliteBackupDatabaseAuthority(
         databaseHelper: helper,
@@ -132,8 +142,36 @@ void main() {
       restoreRoot: restoreRoot,
       managedFilesRoot: managedRoot,
       diskSpaceProbe: const _InfiniteDisk(),
+      faultInjector: faults,
     );
   }
+
+  test('same-size rollback image damage preserves the live referenced image',
+      () async {
+    final runtime = buildRuntime(faults: const _RetainCommittedCopy());
+    final package = p.join(temp.path, 'content.shiroha');
+    await runtime.exportTo(package);
+    await runtime.prepareRestore(package);
+    await runtime.commitPreparedRestore();
+    final store = BackupJournalStore(keyRoot: restoreRoot);
+    final journal = (await store.read())!;
+    final copy = File(p.join(store.resolveKey(journal.rollbackFilesKey),
+        'content_assets', 'source_001', 'asset_000001'));
+    final bytes = await copy.readAsBytes();
+    bytes[bytes.length - 1] ^= 1;
+    await copy.writeAsBytes(bytes, flush: true);
+    await (await helper.database).insert(
+        'app_settings', {'key': 'practice_mode_v1', 'value': 'corrupt'});
+    await helper.close();
+    final result = await buildRuntime().recoverStartupIfNeeded();
+    expect(result.blocked, isTrue);
+    expect((await store.read())!.state, RestoreJournalState.rollbackFailed);
+    expect(await copy.readAsBytes(), bytes);
+    expect(
+        contentStore.readAssetBytes(
+            sourceId: 'source_001', localAssetId: 'asset_000001'),
+        _tinyPngBytes());
+  });
 
   test('B0 package preserves referenced content bytes and typed payload',
       () async {
@@ -162,6 +200,17 @@ void main() {
     expect(asset.existsSync(), isFalse);
 
     await runtime.prepareRestore(packagePath);
+    await expectLater(
+        runtime.commitPreparedRestore(),
+        throwsA(isA<BackupException>().having((e) => e.failure,
+            'missing rollback asset', BackupFailure.integrityMismatch)));
+    expect(await BackupJournalStore(keyRoot: restoreRoot).read(), isNull);
+    expect(await (await helper.database).query('question_v2_payloads'),
+        hasLength(1));
+    expect(asset.existsSync(), isFalse);
+    // Remove the old reference as well, yielding a complete empty baseline.
+    // The staged package must restore both the typed question and its image.
+    await (await helper.database).delete('questions');
     final result = await runtime.commitPreparedRestore();
     expect(result.fileCount, 0);
     expect(

@@ -11,11 +11,14 @@ final class BackupRestoreCoordinator {
   BackupRestoreCoordinator({
     required BackupRestoreOperations operations,
     Future<void> Function()? compositionReload,
+    void Function(String diagnosticId)? onRollbackFailed,
   })  : _operations = operations,
-        _compositionReload = compositionReload;
+        _compositionReload = compositionReload,
+        _onRollbackFailed = onRollbackFailed;
 
   final BackupRestoreOperations _operations;
   final Future<void> Function()? _compositionReload;
+  final void Function(String diagnosticId)? _onRollbackFailed;
   bool _busy = false;
 
   bool get isBusy => _busy;
@@ -45,7 +48,17 @@ final class BackupRestoreCoordinator {
             await BackupRestoreMutationGate.instance.enterQuiescence();
             maintenanceEntered = true;
           }
-          return action();
+          try {
+            return await action();
+          } on BackupException catch (error) {
+            if (error.failure == BackupFailure.rollbackFailed) {
+              BackupRestoreMutationGate.instance.blockUntilRestart();
+              _onRollbackFailed?.call(
+                error.diagnosticId ?? TraceContext.correlationId!,
+              );
+            }
+            rethrow;
+          }
         },
       );
     } finally {
@@ -162,6 +175,9 @@ final class BackupRestoreCoordinator {
       operationKind: TraceOperationKind.backupRestore,
       action: () async {
         final result = await _operations.recoverStartupIfNeeded();
+        if (result.blocked) {
+          BackupRestoreMutationGate.instance.blockUntilRestart();
+        }
         LogWriter.info(
           'B0 startup recovery',
           module: 'Backup',

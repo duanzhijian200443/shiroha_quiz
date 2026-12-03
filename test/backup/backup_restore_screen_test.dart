@@ -2,6 +2,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shiroha_quiz/application/backup/backup_contracts.dart';
 import 'package:shiroha_quiz/application/backup/backup_restore_coordinator.dart';
+import 'package:shiroha_quiz/application/backup/backup_restore_gate.dart';
+import 'package:shiroha_quiz/domain/backup/backup_failure.dart';
+import 'package:shiroha_quiz/domain/backup/backup_manifest.dart';
 import 'package:shiroha_quiz/domain/backup/backup_values.dart';
 import 'package:shiroha_quiz/ui/pages/backup/backup_restore_screen.dart';
 
@@ -11,6 +14,7 @@ final class _ScreenOperations implements BackupRestoreOperations {
   int cancelCalls = 0;
   int commitCalls = 0;
   int inspectCalls = 0;
+  BackupException? commitFailure;
 
   @override
   PreparedRestoreState? get preparedRestore => prepared;
@@ -50,6 +54,7 @@ final class _ScreenOperations implements BackupRestoreOperations {
     Future<void> Function()? beforeCommitted,
   }) async {
     commitCalls++;
+    if (commitFailure case final error?) throw error;
     await beforeCommitted?.call();
     prepared = null;
     return const BackupRestoreSuccess(
@@ -99,6 +104,27 @@ Widget _screen(
 }
 
 void main() {
+  testWidgets('a terminal restore replaces the normal navigation root',
+      (tester) async {
+    addTearDown(BackupRestoreMutationGate.resetForTesting);
+    final operations = _ScreenOperations()
+      ..prepared = _preparedState
+      ..commitFailure =
+          const BackupException(BackupFailure.rollbackFailed, 'OBS-2222-2222');
+    final coordinator = BackupRestoreCoordinator(
+      operations: operations,
+      onRollbackFailed: BackupMaintenanceScreen.show,
+    );
+    await tester.pumpWidget(_screen(coordinator));
+    await tester.tap(find.text('开始恢复'));
+    await tester.pumpAndSettle();
+    expect(find.byType(BackupMaintenanceScreen), findsOneWidget);
+    expect(find.text('诊断编号：OBS-2222-2222'), findsOneWidget);
+    expect(find.byType(BackupRestoreScreen), findsNothing);
+    final navigator = tester.state<NavigatorState>(find.byType(Navigator));
+    expect(navigator.canPop(), isFalse);
+  });
+
   testWidgets('prepared projection survives screen recreation',
       (WidgetTester tester) async {
     final operations = _ScreenOperations()..prepared = _preparedState;

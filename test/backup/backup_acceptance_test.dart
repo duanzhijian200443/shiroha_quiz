@@ -343,6 +343,20 @@ void main() {
     return package;
   }
 
+  Future<void> replaceLiveFixture(Database db) async {
+    await db.delete('questions');
+    final file = storage.resolveManagedFile('library/file-1');
+    await file.writeAsBytes('replacement'.codeUnits, flush: true);
+    await db.update(
+        'library_files',
+        {
+          'size_bytes': await file.length(),
+          'sha256': BackupFilesystem.sha256File(file.path),
+        },
+        where: 'file_id=?',
+        whereArgs: ['file-1']);
+  }
+
   test(
       'populated current-schema round trip preserves durable state and excludes derived state',
       () async {
@@ -375,10 +389,7 @@ void main() {
 
     // Mutate live durable state before restore.
     final db = await helper.database;
-    await db.delete('questions');
-    await storage
-        .resolveManagedFile('library/file-1')
-        .writeAsBytes('destroyed'.codeUnits, flush: true);
+    await replaceLiveFixture(db);
 
     final restoring = BackupRestoreRuntime(
       databaseAuthority: SqliteBackupDatabaseAuthority(
@@ -455,10 +466,7 @@ void main() {
     }
 
     // Restore the same package again; durable state must be identical.
-    await restored.delete('questions');
-    await storage
-        .resolveManagedFile('library/file-1')
-        .writeAsBytes('destroyed'.codeUnits, flush: true);
+    await replaceLiveFixture(restored);
     final second = BackupRestoreRuntime(
       databaseAuthority: SqliteBackupDatabaseAuthority(
         databaseHelper: helper,

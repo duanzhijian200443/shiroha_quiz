@@ -7,6 +7,29 @@ import 'p7_capability_baseline.dart';
 import 'r7_runtime_baseline.dart';
 
 void main() {
+  test('B0 recovery projects exact changes and retains unrelated source', () {
+    final fixture = jsonDecode(
+        File('test/application/modules/fixtures/b0_recovery_amendments.json')
+            .readAsStringSync()) as Map;
+    for (final entry in fixture.entries) {
+      final path = entry.key as String;
+      final current = File(path).readAsStringSync().replaceAll('\r\n', '\n');
+      final previous = retainedPreB0RecoverySource(path, current);
+      const addition = '\n// unrelated edit\n';
+      expect(retainedPreB0RecoverySource(path, current + addition),
+          previous + addition);
+      for (final op in entry.value as List) {
+        final fragment = op['after'] as String;
+        expect(current.split(fragment).length - 1, 1);
+        for (final replacement in ['', fragment + fragment]) {
+          expect(
+              () => retainedPreB0RecoverySource(
+                  path, current.replaceFirst(fragment, replacement)),
+              throwsA(isA<TestFailure>()));
+        }
+      }
+    }
+  });
   test(
       'AR-R3 lifecycle, Provider, receipts, storage and MCP wire retain hashes through exact R7 amendments',
       () {

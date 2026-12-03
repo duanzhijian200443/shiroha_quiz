@@ -17,6 +17,7 @@ import 'backup_archive_io.dart';
 import 'backup_disk_space.dart';
 import 'backup_filesystem.dart';
 import 'backup_journal_store.dart';
+import 'backup_rollback_files.dart';
 
 /// Thrown by fault hooks to simulate a process crash: the runtime must NOT
 /// roll back on this signal; the journal remains for startup recovery.
@@ -350,6 +351,7 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
     if (_staged != null) {
       throw const BackupException(BackupFailure.restoreBusy);
     }
+    await _ensureNoPendingJournal();
     final manifest = await BackupArchiveIo.readManifestOnly(packagePath);
     if (manifest.packageVersion > BackupValues.currentPackageVersion) {
       throw const BackupException(BackupFailure.unsupportedPackageVersion);
@@ -435,11 +437,12 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
       throw const BackupException(BackupFailure.invalidPackage);
     }
 
+    await _ensureNoPendingJournal();
     final operationId = _operationIdFactory();
-    final journalStore = BackupJournalStore(keyRoot: _restoreRoot);
+    final journalStore = _journalStoreOrCreate;
     final stagingKey = _relativeKey(staged.stagingPath);
     final rollbackKey = 'rollback/$operationId';
-    final rollbackDbKey = '$rollbackKey/db';
+    final rollbackDbKey = '$rollbackKey/db-with-digest';
     final rollbackFilesKey = '$rollbackKey/files';
     final rollbackDbPath = journalStore.resolveKey(rollbackDbKey);
     final rollbackFilesPath = journalStore.resolveKey(rollbackFilesKey);
@@ -450,6 +453,7 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
     var phase = _RestoreCommitPhase.preJournal;
     try {
       await _copyLiveToRollback(
+        operationId: operationId,
         liveDbPath: liveDbPath,
         liveManaged: liveManaged,
         rollbackDbPath: rollbackDbPath,
@@ -505,7 +509,7 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
       await _faultInjector.beforeReopenProduction();
       await _database.reopenProduction();
       await _database.validateOpenProduction();
-      await _database.validateOpenProductionScrubInvariants();
+      await _database.validateRestoredData(requirePortableState: true);
       await _verifyLiveLibraryState(staged.manifest);
       await _verifyLiveContentAssets(staged.manifest);
 
@@ -519,7 +523,6 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
       _stagedPackagePath = null;
       await _cleanupBestEffort(
         journalStore,
-        journal,
         stagingPath: staged.stagingPath,
         rollbackDbPath: rollbackDbPath,
         rollbackFilesPath: rollbackFilesPath,
@@ -548,6 +551,9 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
           _staged = null;
           _stagedPackagePath = null;
         case _RestoreCommitPhase.swapping:
+          // This stage is spent. Keep its files under journal ownership.
+          _staged = null;
+          _stagedPackagePath = null;
           await _rollbackFromJournalStore(
             journalStore: journalStore,
             liveDbPath: liveDbPath,
@@ -556,14 +562,13 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
             rollbackFilesPath: rollbackFilesPath,
             stagingPath: staged.stagingPath,
           );
-          _staged = null;
-          _stagedPackagePath = null;
       }
       rethrow;
     }
   }
 
   Future<void> _copyLiveToRollback({
+    required String operationId,
     required String liveDbPath,
     required Directory liveManaged,
     required String rollbackDbPath,
@@ -581,16 +586,56 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
     final rollbackDbFile = p.join(rollbackDbPath, 'shiroha_core_v1.db');
     await _faultInjector.beforeRollbackSnapshot();
     await _snapshots.createRawConsistentSnapshot(rollbackDbFile);
-    await _database.validateRollbackDatabaseFile(rollbackDbFile);
+    final inventory = await _inspectRollbackDatabase(rollbackDbFile,
+        scratchDirectory: rollbackDbPath);
     await _faultInjector.beforeRollbackManagedFileCopy();
+    final source =
+        await BackupRollbackFiles.measure(liveManaged, allowMissingRoot: true);
+    await Directory(rollbackFilesPath).create(recursive: true);
     await BackupFilesystem.copyDirectoryContents(
       source: liveManaged,
       target: Directory(rollbackFilesPath),
     );
-    await _verifyDirectoryCopy(
-      source: liveManaged,
-      copy: Directory(rollbackFilesPath),
-    );
+    final copy =
+        await BackupRollbackFiles.measure(Directory(rollbackFilesPath));
+    copy.verifyInventory(inventory);
+    final dbHash = BackupFilesystem.sha256File(rollbackDbFile);
+    final dbKey = _relativeKey(rollbackDbPath);
+    final filesKey = _relativeKey(rollbackFilesPath);
+    final digest = source.digest(operationId, dbKey, filesKey, dbHash);
+    if (copy.digest(operationId, dbKey, filesKey, dbHash) != digest) {
+      throw const BackupException(BackupFailure.integrityMismatch);
+    }
+    await File(p.join(rollbackDbPath, 'rollback.sha256'))
+        .writeAsString(digest, flush: true);
+  }
+
+  Future<RecoveryFileInventory> _inspectRollbackDatabase(String path,
+      {required String scratchDirectory}) async {
+    // The installed VACUUM INTO copy must be self-contained. A non-empty
+    // sidecar can belong to a live writer; wait for a verifiable main file.
+    for (final suffix in ['-wal', '-journal']) {
+      try {
+        if (await File('$path$suffix').length() > 0) {
+          throw const BackupException(BackupFailure.storageUnavailable);
+        }
+      } on PathNotFoundException {
+        continue;
+      } on FileSystemException {
+        throw const BackupException(BackupFailure.storageUnavailable);
+      }
+    }
+    return _database.inspectRecoveryDatabase(path,
+        scratchDirectory: scratchDirectory);
+  }
+
+  Future<void> _ensureNoPendingJournal() async {
+    final journal = await _journalStoreOrCreate.read();
+    if (journal != null) {
+      throw BackupException(journal.state == RestoreJournalState.rollbackFailed
+          ? BackupFailure.rollbackFailed
+          : BackupFailure.restoreBusy);
+    }
   }
 
   Future<RestoreJournal?> _readJournalOrNull(
@@ -674,48 +719,6 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
     }
   }
 
-  Future<void> _verifyDirectoryCopy({
-    required Directory source,
-    required Directory copy,
-  }) async {
-    if (!await source.exists()) {
-      if (!await copy.exists()) return;
-      final leftovers = await copy.list(recursive: true).length;
-      if (leftovers != 0) {
-        throw const BackupException(BackupFailure.integrityMismatch);
-      }
-      return;
-    }
-    final sourceFiles = <String>{};
-    await for (final entity in source.list(recursive: true)) {
-      if (entity is Link) {
-        throw const BackupException(BackupFailure.unsafeArchivePath);
-      }
-      if (entity is! File) continue;
-      final relative = p.relative(entity.path, from: source.path);
-      sourceFiles.add(relative);
-      final target = File(p.join(copy.path, relative));
-      if (!await target.exists() ||
-          await target.length() != await entity.length() ||
-          BackupFilesystem.sha256File(target.path) !=
-              BackupFilesystem.sha256File(entity.path)) {
-        throw const BackupException(BackupFailure.integrityMismatch);
-      }
-    }
-    final copyFiles = <String>{};
-    if (await copy.exists()) {
-      await for (final entity in copy.list(recursive: true)) {
-        if (entity is File) {
-          copyFiles.add(p.relative(entity.path, from: copy.path));
-        }
-      }
-    }
-    if (sourceFiles.length != copyFiles.length ||
-        !sourceFiles.containsAll(copyFiles)) {
-      throw const BackupException(BackupFailure.integrityMismatch);
-    }
-  }
-
   Future<void> _swapLiveState({
     required StagedRestore staged,
     required String liveDbPath,
@@ -762,45 +765,30 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
     required String rollbackFilesPath,
     required String stagingPath,
   }) async {
-    final current = await journalStore.read();
-    final journal = current == null
-        ? throw const BackupException(BackupFailure.rollbackFailed)
-        : current.copyWithState(RestoreJournalState.rollingBack);
-    await journalStore.write(journal);
+    final journal = await _readJournalOrNull(journalStore);
+    if (journal == null) {
+      throw BackupException(BackupFailure.rollbackFailed, _diagnosticId());
+    }
     try {
-      await _database.closeProduction();
-      await _faultInjector.beforeRollbackDbRestore();
-      await BackupFilesystem.copyAndMeasure(
-        sourcePath: p.join(rollbackDbPath, 'shiroha_core_v1.db'),
-        targetPath: liveDbPath,
-      );
-      await _faultInjector.beforeRollbackFilesRestore();
-      await BackupFilesystem.deleteDirectoryContents(liveManaged);
-      await BackupFilesystem.copyDirectoryContents(
-        source: Directory(rollbackFilesPath),
-        target: liveManaged,
-      );
-      await _faultInjector.failRollbackPermanently();
-      await _database.reopenProduction();
-      await _database.validateOpenProduction();
-      await journalStore
-          .write(journal.copyWithState(RestoreJournalState.rolledBack));
-      await _cleanupBestEffort(
-        journalStore,
-        journal.copyWithState(RestoreJournalState.rolledBack),
-        stagingPath: stagingPath,
+      await _restoreRollbackOnly(
+        journal: journal,
+        journalStore: journalStore,
+        liveDbPath: liveDbPath,
+        liveManaged: liveManaged,
         rollbackDbPath: rollbackDbPath,
         rollbackFilesPath: rollbackFilesPath,
+        stagingPath: stagingPath,
       );
-    } on BackupCrashSimulation {
-      rethrow;
-    } catch (_) {
-      final failed = current.copyWithState(
-        RestoreJournalState.rollbackFailed,
-      );
-      await journalStore.write(failed);
-      throw const BackupException(BackupFailure.rollbackFailed);
+    } on BackupException catch (error) {
+      if (error.failure != BackupFailure.storageUnavailable) rethrow;
+      // The in-process swap already failed. Keep business writes blocked
+      // even when the original durable journal can be retried on restart.
+      throw BackupException(BackupFailure.rollbackFailed, _diagnosticId());
     }
+    await _cleanupBestEffort(journalStore,
+        stagingPath: stagingPath,
+        rollbackDbPath: rollbackDbPath,
+        rollbackFilesPath: rollbackFilesPath);
   }
 
   @override
@@ -816,23 +804,25 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
         );
       }
       journal = value;
-    } on BackupException catch (error) {
+    } catch (error) {
       return BackupStartupRecovery(
         blocked: true,
-        diagnosticId: error.diagnosticId ?? _diagnosticId(),
-        failure: error.failure,
+        diagnosticId: error is BackupException
+            ? error.diagnosticId ?? _diagnosticId()
+            : _diagnosticId(),
+        failure: error is BackupException
+            ? error.failure
+            : BackupFailure.journalInvalid,
         recoveredJournalState: RestoreJournalState.rollbackFailed,
       );
     }
-    final liveDbPath = await _database.productionDatabasePath();
-    final liveManaged = _managedFilesRoot;
-    final rollbackDbPath = journalStore.resolveKey(journal.rollbackDbKey);
-    final rollbackFilesPath = journalStore.resolveKey(
-      journal.rollbackFilesKey,
-    );
-    final stagingPath = journalStore.resolveKey(journal.stagingKey);
-
     try {
+      final liveDbPath = await _database.productionDatabasePath();
+      final liveManaged = _managedFilesRoot;
+      final rollbackDbPath = journalStore.resolveKey(journal.rollbackDbKey);
+      final rollbackFilesPath =
+          journalStore.resolveKey(journal.rollbackFilesKey);
+      final stagingPath = journalStore.resolveKey(journal.stagingKey);
       switch (journal.state) {
         case RestoreJournalState.prepared:
           await _deleteIfExists(Directory(stagingPath));
@@ -846,68 +836,31 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
           );
         case RestoreJournalState.swapping:
         case RestoreJournalState.rollingBack:
-          await _restoreRollbackOnly(
-            journal: journal,
-            journalStore: journalStore,
-            liveDbPath: liveDbPath,
-            liveManaged: liveManaged,
-            rollbackDbPath: rollbackDbPath,
-            rollbackFilesPath: rollbackFilesPath,
-            stagingPath: stagingPath,
-          );
-          return BackupStartupRecovery(
-            blocked: false,
-            diagnosticId: _diagnosticId(),
-            recoveredJournalState: RestoreJournalState.rolledBack,
-          );
+          break;
         case RestoreJournalState.rolledBack:
+          final inventory = await _database.inspectRecoveryDatabase(liveDbPath,
+              scratchDirectory: stagingPath);
+          (await BackupRollbackFiles.measure(liveManaged,
+                  allowMissingRoot: true))
+              .verifyInventory(inventory);
           await _database.reopenProduction();
-          await _database.validateOpenProduction();
-          await _deleteIfExists(Directory(stagingPath));
-          await _deleteIfExists(Directory(rollbackDbPath));
-          await _deleteIfExists(Directory(rollbackFilesPath));
-          await journalStore.clear();
-          return BackupStartupRecovery(
-            blocked: false,
-            diagnosticId: _diagnosticId(),
-            recoveredJournalState: RestoreJournalState.rolledBack,
-          );
+          break;
         case RestoreJournalState.committed:
           try {
-            await _database.reopenProduction();
-            await _database.validateOpenProduction();
-            await _database.validateOpenProductionScrubInvariants();
-          } catch (_) {
-            if (Directory(rollbackDbPath).existsSync()) {
-              await _restoreRollbackOnly(
-                journal: journal,
-                journalStore: journalStore,
-                liveDbPath: liveDbPath,
-                liveManaged: liveManaged,
-                rollbackDbPath: rollbackDbPath,
-                rollbackFilesPath: rollbackFilesPath,
-                stagingPath: stagingPath,
-              );
-              return BackupStartupRecovery(
-                blocked: false,
-                diagnosticId: _diagnosticId(),
-                recoveredJournalState: RestoreJournalState.rolledBack,
-              );
-            }
-            await journalStore.write(
-              journal.copyWithState(RestoreJournalState.rollbackFailed),
-            );
-            return BackupStartupRecovery(
-              blocked: true,
-              diagnosticId: _diagnosticId(),
-              failure: BackupFailure.rollbackFailed,
-              recoveredJournalState: RestoreJournalState.rollbackFailed,
-            );
+            await _database.inspectRecoveryDatabase(liveDbPath,
+                scratchDirectory: stagingPath);
+          } on BackupException catch (error) {
+            if (error.failure == BackupFailure.databaseInvalid) break;
+            rethrow;
           }
-          await _deleteIfExists(Directory(stagingPath));
-          await _deleteIfExists(Directory(rollbackDbPath));
-          await _deleteIfExists(Directory(rollbackFilesPath));
-          await journalStore.clear();
+          // Reopen errors after a successful read-only inspection are retryable.
+          await _database.reopenProduction();
+          await _cleanupBestEffort(
+            journalStore,
+            stagingPath: stagingPath,
+            rollbackDbPath: rollbackDbPath,
+            rollbackFilesPath: rollbackFilesPath,
+          );
           return BackupStartupRecovery(
             blocked: false,
             diagnosticId: _diagnosticId(),
@@ -921,19 +874,38 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
             recoveredJournalState: RestoreJournalState.rollbackFailed,
           );
       }
-    } on BackupException catch (error) {
-      if (journal.state != RestoreJournalState.prepared) {
-        try {
-          await journalStore.write(
-            journal.copyWithState(RestoreJournalState.rollbackFailed),
-          );
-        } catch (_) {}
+      if (journal.state != RestoreJournalState.rolledBack) {
+        await _restoreRollbackOnly(
+          journal: journal,
+          journalStore: journalStore,
+          liveDbPath: liveDbPath,
+          liveManaged: liveManaged,
+          rollbackDbPath: rollbackDbPath,
+          rollbackFilesPath: rollbackFilesPath,
+          stagingPath: stagingPath,
+        );
       }
+      final cleaned = await _cleanupBestEffort(journalStore,
+          stagingPath: stagingPath,
+          rollbackDbPath: rollbackDbPath,
+          rollbackFilesPath: rollbackFilesPath);
+      return BackupStartupRecovery(
+          blocked: !cleaned,
+          diagnosticId: _diagnosticId(),
+          failure: cleaned ? null : BackupFailure.storageUnavailable,
+          recoveredJournalState: RestoreJournalState.rolledBack);
+    } on BackupCrashSimulation {
+      rethrow;
+    } catch (error) {
+      final failure = error is BackupException
+          ? error.failure
+          : BackupFailure.storageUnavailable;
+      final recorded = await _readJournalOrNull(journalStore);
       return BackupStartupRecovery(
         blocked: true,
-        diagnosticId: error.diagnosticId ?? _diagnosticId(),
-        failure: error.failure,
-        recoveredJournalState: RestoreJournalState.rollbackFailed,
+        diagnosticId: _diagnosticId(),
+        failure: failure,
+        recoveredJournalState: recorded?.state ?? journal.state,
       );
     }
   }
@@ -947,35 +919,96 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
     required String rollbackFilesPath,
     required String stagingPath,
   }) async {
-    await journalStore.write(
-      journal.copyWithState(RestoreJournalState.rollingBack),
-    );
-    await _database.closeProduction();
-    await _faultInjector.beforeRollbackDbRestore();
-    await BackupFilesystem.copyAndMeasure(
-      sourcePath: p.join(rollbackDbPath, 'shiroha_core_v1.db'),
-      targetPath: liveDbPath,
-    );
-    await _faultInjector.beforeRollbackFilesRestore();
-    await BackupFilesystem.deleteDirectoryContents(liveManaged);
-    await BackupFilesystem.copyDirectoryContents(
-      source: Directory(rollbackFilesPath),
-      target: liveManaged,
-    );
-    await _faultInjector.failRollbackPermanently();
-    await _database.reopenProduction();
-    await _database.validateOpenProduction();
-    await journalStore
-        .write(journal.copyWithState(RestoreJournalState.rolledBack));
-    await _deleteIfExists(Directory(stagingPath));
-    await _deleteIfExists(Directory(rollbackDbPath));
-    await _deleteIfExists(Directory(rollbackFilesPath));
-    await journalStore.clear();
+    final rollbackFile = p.join(rollbackDbPath, 'shiroha_core_v1.db');
+    var installing = false;
+    try {
+      final inventory = await _inspectRollbackDatabase(rollbackFile,
+          scratchDirectory: stagingPath);
+      final originals =
+          await BackupRollbackFiles.measure(Directory(rollbackFilesPath));
+      final dbHash = BackupFilesystem.sha256File(rollbackFile);
+      final digest = originals.digest(journal.operationId,
+          journal.rollbackDbKey, journal.rollbackFilesKey, dbHash);
+      String? witness;
+      try {
+        final receipt = File(p.join(rollbackDbPath, 'rollback.sha256'));
+        if (await receipt.length() != digest.length) {
+          throw const BackupException(BackupFailure.integrityMismatch);
+        }
+        witness = String.fromCharCodes(await receipt.readAsBytes());
+      } on PathNotFoundException {
+        // Only the original private directory layout predates this receipt.
+        // A missing receipt from a newer operation never downgrades its proof.
+        if (journal.rollbackDbKey != 'rollback/${journal.operationId}/db' ||
+            journal.rollbackFilesKey !=
+                'rollback/${journal.operationId}/files') {
+          throw const BackupException(BackupFailure.integrityMismatch);
+        }
+      }
+      if (witness != null && witness != digest) {
+        throw const BackupException(BackupFailure.integrityMismatch);
+      }
+      originals.verifyInventory(inventory, libraryOnly: witness == null);
+      await journalStore
+          .write(journal.copyWithState(RestoreJournalState.rollingBack));
+      await _database.closeProduction();
+      await _faultInjector.beforeRollbackDbRestore();
+      installing = true;
+      for (final suffix in ['-wal', '-shm', '-journal']) {
+        await _deleteIfExists(File('$liveDbPath$suffix'));
+      }
+      final installed = await BackupFilesystem.copyAndMeasure(
+          sourcePath: rollbackFile, targetPath: liveDbPath);
+      if (installed.sha256 != dbHash) {
+        throw const BackupException(BackupFailure.integrityMismatch);
+      }
+      await _faultInjector.beforeRollbackFilesRestore();
+      await BackupFilesystem.deleteDirectoryContents(liveManaged);
+      await BackupFilesystem.copyDirectoryContents(
+          source: Directory(rollbackFilesPath), target: liveManaged);
+      final restored = await BackupRollbackFiles.measure(liveManaged);
+      if (restored.digest(journal.operationId, journal.rollbackDbKey,
+              journal.rollbackFilesKey, installed.sha256) !=
+          digest) {
+        throw const BackupException(BackupFailure.integrityMismatch);
+      }
+      await _faultInjector.failRollbackPermanently();
+      await _database.reopenProduction();
+      await _database.validateOpenProduction();
+      await journalStore
+          .write(journal.copyWithState(RestoreJournalState.rolledBack));
+    } on BackupCrashSimulation {
+      rethrow;
+    } catch (error) {
+      if (installing) {
+        // Atomic publication can succeed before removal of its backup
+        // generation fails. The completed rollback already owns cleanup.
+        final recorded = await _readJournalOrNull(journalStore);
+        if (recorded?.operationId == journal.operationId &&
+            recorded?.state == RestoreJournalState.rolledBack) {
+          return;
+        }
+      }
+      if (!installing &&
+          !(error is BackupException &&
+              (error.failure == BackupFailure.databaseInvalid ||
+                  error.failure == BackupFailure.integrityMismatch))) {
+        // No LIVE rollback write started. A later startup can inspect the
+        // same inputs in COMMITTED, SWAPPING or ROLLING_BACK.
+        throw const BackupException(BackupFailure.storageUnavailable);
+      }
+      try {
+        await journalStore
+            .write(journal.copyWithState(RestoreJournalState.rollbackFailed));
+      } catch (_) {
+        // Preserve the last durable generation if the terminal write fails.
+      }
+      throw BackupException(BackupFailure.rollbackFailed, _diagnosticId());
+    }
   }
 
-  Future<void> _cleanupBestEffort(
-    BackupJournalStore journalStore,
-    RestoreJournal journal, {
+  Future<bool> _cleanupBestEffort(
+    BackupJournalStore journalStore, {
     required String stagingPath,
     required String rollbackDbPath,
     required String rollbackFilesPath,
@@ -986,8 +1019,9 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
       await _deleteIfExists(Directory(rollbackDbPath));
       await _deleteIfExists(Directory(rollbackFilesPath));
       await journalStore.clear();
+      return true;
     } catch (_) {
-      // Contract: COMMITTED cleanup is best effort and never inverts success.
+      return false;
     }
   }
 
