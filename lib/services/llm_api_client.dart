@@ -44,7 +44,7 @@ class LlmApiClient {
       );
     }
 
-    final provider = LlmProviderRegistry.clientForBaseUrl(request.baseUrl);
+    final provider = LlmProviderRegistry.clientForProfile(profile);
     return provider.callText(request);
   }
 
@@ -68,7 +68,7 @@ class LlmApiClient {
       );
     }
 
-    final provider = LlmProviderRegistry.clientForBaseUrl(request.baseUrl);
+    final provider = LlmProviderRegistry.clientForProfile(profile);
     return provider.callVision(request);
   }
 }

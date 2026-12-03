@@ -17,11 +17,18 @@ import 'package:shiroha_quiz/data/models/ai_engine_profile.dart';
 import 'package:shiroha_quiz/data/persistence/ai_engine_store.dart';
 import 'package:shiroha_quiz/data/persistence/engine_credential_store.dart';
 import 'package:shiroha_quiz/data/repositories/ai_engine_repository.dart';
+import 'package:shiroha_quiz/domain/ai_config/ai_config_contracts.dart';
 import 'package:shiroha_quiz/domain/content/content_node.dart';
 import 'package:shiroha_quiz/domain/content/rich_content.dart';
 import 'package:shiroha_quiz/domain/question/question_draft_v2.dart';
 import 'package:shiroha_quiz/domain/source/source_ref.dart';
 import 'package:shiroha_quiz/services/answers/ai_answer_provider_adapter.dart';
+import 'package:shiroha_quiz/application/import_review/latex_fragment_repair.dart';
+import 'package:shiroha_quiz/application/import_review/latex_fragment_repair_provider.dart';
+import 'package:shiroha_quiz/services/import_review/latex_fragment_repair_provider_adapter.dart';
+import 'package:shiroha_quiz/services/llm_api_client.dart';
+import 'package:shiroha_quiz/services/llm_providers/ai_provider_connection.dart';
+import 'package:shiroha_quiz/services/llm_providers/llm_provider_client.dart';
 
 const _apiKey = 'SENTINEL_API_KEY_9f8e7d';
 const _openAiBase = 'https://api.openai.com/v1';
@@ -1024,10 +1031,220 @@ void main() {
   });
 
   group('provider kinds', () {
-    test('OpenAI-compatible bounded fixture works', () async {
+    const compatible = AiProviderKind.openAiCompatible;
+    const deepseek = AiProviderKind.deepseek;
+    const host = 'https://fixture.invalid';
+    // Null kind exists only on legacy runtime profiles, outside catalog discovery.
+    for (final (kind, baseUrl, catalogPath, chatRoot) in const [
+      (compatible, host, '/models', '/v1'),
+      (compatible, '$host/', '/models', '/v1'),
+      (compatible, '$host/v1/', '/v1/models', '/v1'),
+      (compatible, '$host/tenant', '/tenant/models', '/tenant'),
+      (compatible, '$host/gateway/v1/', '/gateway/v1/models', '/gateway/v1'),
+      (
+        compatible,
+        '$_geminiBase/v1beta/openai/',
+        '/v1beta/openai/models',
+        '/v1beta/openai'
+      ),
+      (
+        compatible,
+        '$host/custom/gateway',
+        '/custom/gateway/models',
+        '/custom/gateway'
+      ),
+      (deepseek, host, '/models', '/v1'),
+      (deepseek, '$host/v1', '/v1/models', '/v1'),
+      (deepseek, '$host/tenant', '/tenant/models', '/tenant/v1'),
+      (deepseek, '$host/tenant/v1/', '/tenant/v1/models', '/tenant/v1'),
+      (null, host, null, '/v1'),
+      (null, '$host/v1', null, '/v1'),
+      (null, '$host/tenant', null, '/tenant/v1'),
+      (null, '$host/tenant/v1/', null, '/tenant/v1'),
+    ]) {
+      test(
+          '${kind?.name ?? "legacy"} catalog, text, vision, P7 and fragment at $baseUrl',
+          () async {
+        final profile = _profile(
+            baseUrl: baseUrl, providerKind: kind, model: 'Case-Sensitive');
+        final repository = AiEngineRepository(
+            store: _FakeEngineStore(profile),
+            credentialStore: _FakeCredentialStore());
+        final active = (await repository.getActiveTextEngine())!;
+        final requests = <http.Request>[];
+        MockClient returning(http.Response response) =>
+            MockClient((request) async {
+              requests.add(request);
+              return response;
+            });
+        if (kind != null) {
+          final catalog = HttpAiProviderConnection(
+              client: returning(
+                  http.Response('{"data":[{"id":"Case-Sensitive"}]}', 200)));
+          final found = await catalog.discoverModels(
+              providerKind: active.providerKind!,
+              baseUrl: active.baseUrl,
+              credential: active.apiKey);
+          expect(found.models.single.canonicalModelId, active.modelName);
+        }
+        await http.runWithClient(() async {
+          const llm = LlmApiClient();
+          expect(await llm.callText(profile: active, prompt: 'text'), 'ok');
+          expect(
+              await llm.callVision(profile: active, prompt: 'vision', assets: [
+                LlmVisionAsset.inline(
+                    mimeType: 'image/png', base64Data: 'AA=='),
+              ]),
+              'ok');
+        }, () => returning(_okChat('ok')));
+        final answer = await AiAnswerProviderAdapter(
+                engineRepository: repository,
+                httpClient: returning(_okChat(_contentEnvelope())))
+            .generateAnswer(_contentRequest());
+        expect(answer.answer, isA<ContentAnswer>());
+        final fragment = await LatexFragmentRepairProviderAdapter(
+                engineRepository: repository,
+                httpClient: returning(_okChat('x')))
+            .repair(
+          LatexFragmentProviderRequest(
+              nodeKind: LatexFragmentNodeKind.inlineMath,
+              originalLatex: 'x',
+              precedingContext: '',
+              followingContext: ''),
+        );
+        expect(fragment.correctedLatex, 'x');
+        final catalogGets =
+            requests.where((request) => request.method == 'GET');
+        expect(catalogGets.map((request) => request.url.path),
+            [if (catalogPath != null) catalogPath]);
+        final modelCalls =
+            requests.where((request) => request.method == 'POST');
+        expect(modelCalls, hasLength(4));
+        expect(requests, hasLength(catalogGets.length + 4));
+        for (final request in modelCalls) {
+          expect(request.url.path, '$chatRoot/chat/completions');
+          expect(jsonDecode(request.body)['model'], active.modelName);
+        }
+        for (final request in requests) {
+          expect(request.url.host, Uri.parse(baseUrl).host);
+          expect(request.url.hasQuery, isFalse);
+          expect(request.headers['Authorization'], 'Bearer $_apiKey');
+        }
+      });
+    }
+
+    test(
+        'bare compatible catalog retries one same-origin GET on a missing legacy path',
+        () async {
+      final requests = <http.Request>[];
+      final connection =
+          HttpAiProviderConnection(client: MockClient((request) async {
+        requests.add(request);
+        if (request.url.path == '/models') return http.Response('', 404);
+        return http.Response('{"data":[{"id":"Exact-Model"}]}', 200);
+      }));
+      final catalog = await connection.discoverModels(
+        providerKind: compatible,
+        baseUrl: 'https://fixture.invalid:9443/?route=a',
+        credential: _apiKey,
+      );
+      expect(catalog.models.single.canonicalModelId, 'Exact-Model');
+      expect(requests.map((request) => request.url.toString()), [
+        'https://fixture.invalid:9443/models?route=a',
+        'https://fixture.invalid:9443/v1/models?route=a',
+      ]);
+      expect(requests.last.followRedirects, isFalse);
+      for (final request in requests) {
+        expect(request.method, 'GET');
+        expect(request.headers['Authorization'], 'Bearer $_apiKey');
+      }
+    });
+
+    for (final (kind, baseUrl, statuses, failure) in const [
+      (compatible, host, [401], AiConfigFailure.connectionRejected),
+      (compatible, host, [403], AiConfigFailure.connectionRejected),
+      (compatible, host, [429], AiConfigFailure.syncFailed),
+      (compatible, host, [500], AiConfigFailure.syncFailed),
+      (compatible, host, [200], AiConfigFailure.dataCorrupt),
+      (compatible, host, [404, 401], AiConfigFailure.connectionRejected),
+      (compatible, host, [404, 429], AiConfigFailure.syncFailed),
+      (compatible, host, [404, 404], AiConfigFailure.syncFailed),
+      (compatible, host, [404, 302], AiConfigFailure.syncFailed),
+      (compatible, '$host/tenant/', [404], AiConfigFailure.syncFailed),
+      (deepseek, host, [404], AiConfigFailure.syncFailed),
+    ]) {
+      test('${kind.name} at $baseUrl keeps catalog failure $statuses bounded',
+          () async {
+        final requests = <http.Request>[];
+        final connection =
+            HttpAiProviderConnection(client: MockClient((request) async {
+          requests.add(request);
+          final status = statuses[requests.length - 1];
+          return http.Response('invalid fixture', status, headers: {
+            if (status == 302) 'location': 'https://other.invalid/target'
+          });
+        }));
+        await expectLater(
+            connection.testConnection(
+                providerKind: kind, baseUrl: baseUrl, credential: _apiKey),
+            throwsA(isA<AiConfigException>()
+                .having((error) => error.failure, 'failure', failure)));
+        expect(requests, hasLength(statuses.length));
+        expect(requests.map((r) => r.method), everyElement('GET'));
+        expect(
+            requests.map((r) => r.url.host), everyElement('fixture.invalid'));
+        if (requests.length == 2) {
+          expect(requests.last.followRedirects, isFalse);
+        }
+      });
+    }
+
+    test('a model 404 stays one POST for text, vision, P7 and fragment',
+        () async {
+      final profile = _profile(baseUrl: host, providerKind: compatible);
+      final repository = AiEngineRepository(
+        store: _FakeEngineStore(profile),
+        credentialStore: _FakeCredentialStore(),
+      );
+      final active = (await repository.getActiveTextEngine())!;
+      final requests = <http.Request>[];
+      MockClient missing() => MockClient((request) async {
+            requests.add(request);
+            return http.Response('missing', 404);
+          });
+      const llm = LlmApiClient();
+      final answer = AiAnswerProviderAdapter(
+          engineRepository: repository, httpClient: missing());
+      final fragment = LatexFragmentRepairProviderAdapter(
+          engineRepository: repository, httpClient: missing());
+      await http.runWithClient(() async {
+        for (final invoke in <Future<Object?> Function()>[
+          () => llm.callText(profile: active, prompt: 'text'),
+          () => llm.callVision(profile: active, prompt: 'vision', assets: [
+                LlmVisionAsset.inline(mimeType: 'image/png', base64Data: 'AA==')
+              ]),
+          () => answer.generateAnswer(_contentRequest()),
+          () => fragment.repair(LatexFragmentProviderRequest(
+              nodeKind: LatexFragmentNodeKind.inlineMath,
+              originalLatex: 'x',
+              precedingContext: '',
+              followingContext: '')),
+        ]) {
+          requests.clear();
+          await expectLater(invoke(), throwsA(isA<Exception>()));
+          expect(requests.single.method, 'POST');
+          expect(requests.single.url.toString(), '$host/v1/chat/completions');
+        }
+      }, missing);
+    });
+
+    test('explicit OpenAI-compatible profile on a Google host uses chat',
+        () async {
       final requests = <http.Request>[];
       final adapter = _adapter(
-        profile: _profile(),
+        profile: _profile(
+            providerKind: AiProviderKind.openAiCompatible,
+            baseUrl: '$_geminiBase/v1'),
         client: _recordingClient((request) async {
           requests.add(request);
           return _okChat(_contentEnvelope());
@@ -1035,7 +1252,9 @@ void main() {
       );
       final result = await adapter.generateAnswer(_contentRequest());
       expect(result.answer, isA<ContentAnswer>());
-      expect(requests.single.url.toString(), '$_openAiBase/chat/completions');
+      expect(
+          requests.single.url.toString(), '$_geminiBase/v1/chat/completions');
+      expect(requests.single.headers['Authorization'], 'Bearer $_apiKey');
       final body = jsonDecode(requests.single.body) as Map<String, dynamic>;
       expect(body['max_tokens'], 2048);
       expect(body['response_format'], {'type': 'json_object'});
@@ -1062,10 +1281,14 @@ void main() {
       expect(body.containsKey('reasoning_effort'), isFalse);
     });
 
-    test('Gemini generateContent fixture works with JSON MIME', () async {
+    test('custom Gemini endpoint receives one model prefix and JSON MIME',
+        () async {
       final requests = <http.Request>[];
       final adapter = _adapter(
-        profile: _profile(baseUrl: _geminiBase, model: 'gemini-x'),
+        profile: _profile(
+            providerKind: AiProviderKind.gemini,
+            baseUrl: 'https://fixture.invalid/v1beta',
+            model: 'models/Gemini-X'),
         client: _recordingClient((request) async {
           requests.add(request);
           return http.Response(
@@ -1087,7 +1310,8 @@ void main() {
       final result = await adapter.generateAnswer(_contentRequest());
       expect(result.answer, isA<ContentAnswer>());
       final url = requests.single.url.toString();
-      expect(url, contains(':generateContent'));
+      expect(
+          requests.single.url.path, '/v1beta/models/Gemini-X:generateContent');
       expect(url, contains('key=$_apiKey'));
       expect(requests.single.headers.containsKey('Authorization'), isFalse);
       final body = jsonDecode(requests.single.body) as Map<String, dynamic>;
@@ -1219,6 +1443,7 @@ http.Response _telemetryChat({
         200);
 
 AiEngineProfile _profile({
+  AiProviderKind? providerKind,
   String baseUrl = _openAiBase,
   String model = 'gpt-x',
 }) {
@@ -1226,6 +1451,7 @@ AiEngineProfile _profile({
     id: 'engine_001',
     engineType: AiEngineType.text,
     name: 'fixture engine',
+    providerKind: providerKind,
     apiKey: '', // scrubbed metadata; the secret comes from the credential store
     baseUrl: baseUrl,
     modelName: model,

@@ -13,7 +13,9 @@ import '../../data/repositories/ai_engine_repository.dart';
 import '../../domain/content/content_node.dart';
 import '../../domain/content/rich_content.dart';
 import '../../domain/question/question_draft_v2.dart';
+import '../llm_providers/gemini_generate_content_uri.dart';
 import '../llm_providers/llm_provider_registry.dart';
+import '../llm_providers/openai_compatible_endpoint.dart';
 
 /// Bounded production HTTP adapter for the P7 AI answer provider port.
 ///
@@ -95,7 +97,7 @@ final class AiAnswerProviderAdapter implements AiAnswerProviderPort {
     // credential) to the caller.
     try {
       telemetry.stage = 'request';
-      final kind = LlmProviderRegistry.kindForBaseUrl(profile.baseUrl);
+      final kind = LlmProviderRegistry.kindForProfile(profile);
       telemetry.providerKind = kind;
       final body = switch (kind) {
         LlmProviderKind.gemini => _buildGeminiBody(profile, request),
@@ -106,7 +108,7 @@ final class AiAnswerProviderAdapter implements AiAnswerProviderPort {
       final uri = _buildUri(kind, profile);
 
       telemetry.stage = 'http';
-      final streamed = await _send(uri, profile, body);
+      final streamed = await _send(uri, profile, kind, body);
       telemetry.httpStatus = streamed.statusCode;
       if (streamed.statusCode != 200) {
         await _discard(streamed);
@@ -278,19 +280,18 @@ final class AiAnswerProviderAdapter implements AiAnswerProviderPort {
   Uri _buildUri(LlmProviderKind kind, AiEngineProfile profile) {
     final base = profile.baseUrl;
     return switch (kind) {
-      LlmProviderKind.gemini => Uri.parse(
-          '$base/models/${profile.modelName}:generateContent?key=${profile.apiKey}',
+      LlmProviderKind.gemini => buildGeminiGenerateContentUri(
+          baseUrl: base,
+          model: profile.modelName,
+          apiKey: profile.apiKey,
         ),
       LlmProviderKind.zhipu => Uri.parse(
           base.endsWith('/v4')
               ? '$base/chat/completions'
               : '$base/v4/chat/completions',
         ),
-      LlmProviderKind.openAiCompatible => Uri.parse(
-          base.endsWith('/v1')
-              ? '$base/chat/completions'
-              : '$base/v1/chat/completions',
-        ),
+      LlmProviderKind.openAiCompatible =>
+        openAiCompatibleChatEndpoint(Uri.parse(base), profile.providerKind),
     };
   }
 
@@ -299,12 +300,12 @@ final class AiAnswerProviderAdapter implements AiAnswerProviderPort {
   Future<http.StreamedResponse> _send(
     Uri uri,
     AiEngineProfile profile,
+    LlmProviderKind kind,
     Map<String, dynamic> body,
   ) {
     final request = http.Request('POST', uri);
     request.headers['Content-Type'] = 'application/json';
-    if (LlmProviderRegistry.kindForBaseUrl(profile.baseUrl) !=
-        LlmProviderKind.gemini) {
+    if (kind != LlmProviderKind.gemini) {
       request.headers['Authorization'] = 'Bearer ${profile.apiKey}';
     }
     request.body = jsonEncode(body);

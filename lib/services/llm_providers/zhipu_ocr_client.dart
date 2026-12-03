@@ -53,7 +53,8 @@ class ZhipuOcrClient implements OcrDocumentClient {
   final http.Client? _httpClient;
   final int pdfPageChunkSize;
 
-  static const String model = 'glm-ocr';
+  static const String model = OcrDocumentClient.layoutParsingModel;
+
   static const int maxPdfBytes = 50 * 1024 * 1024;
   static const int maxImageBytes = 10 * 1024 * 1024;
 
@@ -97,6 +98,14 @@ class ZhipuOcrClient implements OcrDocumentClient {
       throw Exception(
         'AI OCR profile is incomplete: ${profile.missingFields.join(', ')}',
       );
+    }
+
+    // Legacy direct callers choose this client explicitly and have no kind.
+    final supported = profile.providerKind == null
+        ? profile.modelName == model
+        : OcrDocumentClient.supportsLayoutParsing(profile);
+    if (!supported) {
+      throw const ZhipuOcrRequestException();
     }
 
     final file = File(filePath);

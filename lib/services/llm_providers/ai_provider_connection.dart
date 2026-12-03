@@ -44,9 +44,7 @@ final class HttpAiProviderConnection implements AiProviderConnectionPort {
     };
     final http.Response response;
     try {
-      response = await _client
-          .get(uri, headers: headers)
-          .timeout(const Duration(seconds: 15));
+      response = await _getCatalog(providerKind, uri, headers);
     } catch (_) {
       throw const AiConfigException(AiConfigFailure.temporarilyUnavailable);
     }
@@ -91,22 +89,54 @@ final class HttpAiProviderConnection implements AiProviderConnectionPort {
     }
   }
 
+  Future<http.Response> _getCatalog(
+    AiProviderKind kind,
+    Uri uri,
+    Map<String, String> headers,
+  ) async {
+    const timeout = Duration(seconds: 15);
+    final clock = Stopwatch()..start();
+    final first = await _client.get(uri, headers: headers).timeout(timeout);
+    if (kind != AiProviderKind.openAiCompatible ||
+        uri.path != '/models' ||
+        first.statusCode != 404) {
+      return first;
+    }
+
+    // Bare compatible hosts historically exposed /models. An explicit 404
+    // may also mean this server uses the versioned catalog at the same origin.
+    final remaining = timeout - clock.elapsed;
+    if (remaining <= Duration.zero) {
+      throw const AiConfigException(AiConfigFailure.temporarilyUnavailable);
+    }
+    final fallback = http.Request('GET', uri.replace(path: '/v1/models'))
+      ..followRedirects = false
+      ..headers.addAll(headers);
+    return _client
+        .send(fallback)
+        .then(http.Response.fromStream)
+        .timeout(remaining);
+  }
+
   static Uri _modelEndpoint(AiProviderKind kind, String baseUrl) {
     final normalized = baseUrl.trim().replaceFirst(RegExp(r'/+$'), '');
-    final base = Uri.tryParse(normalized);
+    final base = Uri.tryParse(baseUrl.trim());
     if (base == null ||
         !base.hasScheme ||
         (base.scheme != 'https' && base.scheme != 'http') ||
         base.host.isEmpty) {
       throw const AiConfigException(AiConfigFailure.invalidInput);
     }
-    final suffix = switch (kind) {
-      AiProviderKind.gemini => '/models',
-      AiProviderKind.zhipu when normalized.endsWith('/v4') => '/models',
-      AiProviderKind.zhipu => '/v4/models',
-      AiProviderKind.deepseek || AiProviderKind.openAiCompatible => '/models',
+    final path = base.path.replaceFirst(RegExp(r'/+$'), '');
+    return switch (kind) {
+      AiProviderKind.openAiCompatible => base.replace(path: '$path/models'),
+      AiProviderKind.zhipu when !normalized.endsWith('/v4') =>
+        Uri.parse('$normalized/v4/models'),
+      AiProviderKind.zhipu ||
+      AiProviderKind.deepseek ||
+      AiProviderKind.gemini =>
+        Uri.parse('$normalized/models'),
     };
-    return Uri.parse('$normalized$suffix');
   }
 
   static Map<AiModelCapability, AiCapabilitySupport> _officialCapabilities(

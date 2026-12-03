@@ -1,3 +1,5 @@
+import '../../domain/ai_config/ai_config_contracts.dart';
+
 enum AiEngineType {
   text('text'),
   vision('vision'),
@@ -28,6 +30,7 @@ class AiEngineProfile {
     required this.name,
     required this.apiKey,
     required this.baseUrl,
+    this.providerKind,
     required this.modelName,
     required this.temperature,
     required this.reasoningEffort,
@@ -39,6 +42,9 @@ class AiEngineProfile {
   final String name;
   final String apiKey;
   final String baseUrl;
+
+  /// Supplied by the registry projection. Legacy engine rows have no kind.
+  final AiProviderKind? providerKind;
   final String modelName;
   final double temperature;
   final String reasoningEffort;

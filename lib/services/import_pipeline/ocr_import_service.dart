@@ -3,7 +3,6 @@ import '../../application/content/content_asset_reclamation_reset.dart';
 import '../../application/backup/backup_restore_gate.dart';
 import '../../data/repositories/ai_engine_repository.dart';
 import '../../core/observability/trace_context.dart';
-import '../llm_providers/llm_provider_registry.dart';
 import '../task_manager.dart';
 import 'package:uuid/uuid.dart';
 import 'final_question_latex_audit.dart';
@@ -106,9 +105,7 @@ class OcrImportService {
     }
 
     final profile = await _engineRepository.getActiveOcrEngine();
-    if (profile == null ||
-        LlmProviderRegistry.kindForBaseUrl(profile.baseUrl) !=
-            LlmProviderKind.zhipu) {
+    if (profile == null || !OcrDocumentClient.supportsLayoutParsing(profile)) {
       return const OcrImportResult(
         usedOcr: false,
         questions: <Map<String, dynamic>>[],

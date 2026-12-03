@@ -16,8 +16,12 @@ import '../import_pipeline/ocr_document_client.dart';
 import '../import_pipeline/ocr_request_scheduler.dart';
 import '../import_pipeline/ocr_request_executor.dart';
 import '../../application/import/import_advanced_preferences.dart';
-import '../llm_providers/llm_provider_registry.dart';
-import '../llm_providers/zhipu_ocr_client.dart';
+import '../llm_providers/zhipu_ocr_client.dart'
+    show
+        ZhipuOcrAuthenticationException,
+        ZhipuOcrInvalidPdfException,
+        ZhipuOcrRequestException,
+        ZhipuOcrResponseFormatException;
 
 /// Loads the currently active OCR engine profile, or null when none exists.
 typedef ActiveOcrProfileLoader = Future<AiEngineProfile?> Function();
@@ -300,8 +304,7 @@ final class OcrParsedArtifactGenerationAdapter
     if (profile == null ||
         !profile.isComplete ||
         profile.engineType != AiEngineType.ocr ||
-        LlmProviderRegistry.kindForBaseUrl(profile.baseUrl) !=
-            LlmProviderKind.zhipu) {
+        !OcrDocumentClient.supportsLayoutParsing(profile)) {
       throw const ParsedArtifactGenerationException(
         ParsedArtifactGenerationFailure.temporarilyUnavailable,
       );

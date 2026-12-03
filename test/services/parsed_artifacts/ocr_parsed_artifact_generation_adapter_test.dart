@@ -10,6 +10,8 @@ import 'package:shiroha_quiz/data/models/ai_engine_profile.dart';
 import 'package:shiroha_quiz/domain/assets/library_file.dart';
 import 'package:shiroha_quiz/domain/content/content_node.dart';
 import 'package:shiroha_quiz/domain/source/source_part.dart';
+import 'package:shiroha_quiz/domain/source/source_document.dart';
+import 'package:shiroha_quiz/domain/ai_config/ai_config_contracts.dart';
 import 'package:shiroha_quiz/services/file_library/managed_file_storage_adapter.dart';
 import 'package:shiroha_quiz/services/file_library/managed_content_asset_store.dart';
 import 'package:shiroha_quiz/services/import_pipeline/ocr_document.dart';
@@ -450,6 +452,36 @@ void main() {
         ParsedArtifactGenerationFailure.temporarilyUnavailable,
       );
     });
+
+    for (final model in ['glm-ocr', 'GLM-OCR', 'other-model']) {
+      test('custom Zhipu artifact admits only the exact layout model ($model)',
+          () async {
+        final result = await generateWithProfile(AiEngineProfile(
+          id: 'fixture',
+          engineType: AiEngineType.ocr,
+          name: 'Fixture',
+          apiKey: 'fixture',
+          baseUrl: 'https://custom.invalid/ocr',
+          providerKind: AiProviderKind.zhipu,
+          modelName: model,
+          temperature: 0,
+          reasoningEffort: '',
+          isActive: true,
+        ));
+        if (model == 'glm-ocr') {
+          expect(ocrClient.callCount, 1);
+          expect(result, isA<SourceDocument>());
+        } else {
+          expect(ocrClient.callCount, 0);
+          expect(
+              result,
+              isA<ParsedArtifactGenerationException>().having(
+                  (error) => error.failure,
+                  'failure',
+                  ParsedArtifactGenerationFailure.temporarilyUnavailable));
+        }
+      });
+    }
 
     test('incomplete profile is temporarilyUnavailable', () async {
       final incomplete = AiEngineProfile(

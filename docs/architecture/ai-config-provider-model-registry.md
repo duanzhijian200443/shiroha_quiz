@@ -53,8 +53,11 @@ model ids are invalid.
 
 Provider kind is one of `deepseek`, `zhipu`, `gemini`, or
 `openai_compatible`. Runtime adapter selection uses this stored kind; Base URL
-is only an endpoint. URL classification exists only as the frozen one-time
-legacy migration rule. In the product UI, `openai_compatible` may be
+is only an endpoint. The runtime engine projection carries that kind for both
+active bindings and listed profiles. Historical callers passing an unprojected
+engine with no kind retain the legacy URL classifier. The one-time migration
+records an explicit kind, so migrated bindings also use the stored kind.
+In the product UI, `openai_compatible` may be
 presented under the label “自定义模型提供商”: it reuses the existing
 OpenAI-compatible adapter to connect a provider that Shiroha does not preset.
 This is a presentation label only and implies no protocol support beyond the
@@ -130,6 +133,13 @@ written for new user selections. Resource-package, quota, entitlement,
 authentication, and rate-limit failures are runtime invocation errors and
 never produce capability claims or `unsupported` evidence.
 
+The production Zhipu document-recognition transport sends only the exact
+`glm-ocr` model through `layout_parsing`. A binding to a different model
+cannot authorize file transmission through that transport. Import and
+parsed-artifact generation check the same provider/model rule on the
+`OcrDocumentClient` contract before invoking OCR. Admission reads the
+runtime profile and requires no provider client or credentials lookup.
+
 ## 4. Credentials and Provider mutation
 
 S0 remains the credential authority. Its key is unchanged:
@@ -189,6 +199,28 @@ The additive v24-to-v25 migration runs in the same open transaction:
    Dart enum and SQLite CHECK are upgraded in the same change.
 
 ## 6. Discovery, tombstones and Agent compatibility
+
+Gemini catalog names such as `models/Gemini-X` and manually entered bare IDs
+retain their exact stored spelling and independent model refs. Only when
+building a Gemini `generateContent` request does the adapter supply the
+`models/` resource prefix for a bare ID. Refresh and binding continue to
+match the exact stored ID. Gemini text and vision failures expose only a
+fixed failure category and, for HTTP rejection, the numeric status code.
+The request URI, credentials and provider response body stay inside the
+adapter on failure.
+
+For explicit `openai_compatible` providers, a configured path is the API
+root for catalog and chat, with trailing slashes removed. A bare host keeps
+the historical `GET /models` catalog and `POST /v1/chat/completions` chat
+paths. Only a 404 from that bare-host catalog allows one same-origin
+`GET /v1/models` within the original timeout. The fallback disables
+redirects. Other failures and all model invocations retain a single attempt.
+
+DeepSeek and unprojected legacy engines using Chat Completions retain their
+versioned chat path. A configured `/tenant` calls `/tenant/v1/chat/completions`,
+and `/tenant/v1` calls the same endpoint. An explicit DeepSeek catalog
+continues to append `/models` directly to its configured path. Text, vision,
+P7 and LaTeX use the same chat routing rules.
 
 A successful sync transactionally owns only `providerCatalog` rows: it
 upserts the returned exact model ids (stamping `origin = providerCatalog`,

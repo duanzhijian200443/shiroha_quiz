@@ -903,8 +903,7 @@ $sourceBlock
       'Review repair response inspected',
       module: 'ReviewRepair',
       data: <String, Object?>{
-        'providerKind':
-            LlmProviderRegistry.kindForBaseUrl(profile.baseUrl).name,
+        'providerKind': LlmProviderRegistry.kindForProfile(profile).name,
         'modelId': profile.modelName,
         ...inspection.diagnosticData,
       },
