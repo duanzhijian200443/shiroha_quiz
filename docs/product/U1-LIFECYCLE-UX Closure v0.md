@@ -52,6 +52,10 @@ Non-goals:
   - If expanded, collapses smoothly;
   - If current workspace was viewing the deleted space home, falls back safely to default workspace without dangling state;
   - Lists and cache refresh safely.
+  - Confirmed deletion invalidates the selected Conversation's old scope, retry
+    binding and transient file approval. The Assistant re-reads that Conversation
+    through its Application service even when an attachment or list refresh is
+    pending. Navigating away from the deleted space home preserves this update.
 
 ### Conversation Delete
 - **Data Boundary**:

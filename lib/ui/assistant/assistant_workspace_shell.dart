@@ -142,6 +142,10 @@ class _AssistantWorkspaceShellState extends State<AssistantWorkspaceShell> {
       ..showSnackBar(SnackBar(content: Text(message)));
   }
 
+  void _returnToAssistant() {
+    setState(() => _destination = _WorkspaceDestination.conversation);
+  }
+
   Future<void> _openSpaceHome(String projectId) async {
     await _spacesController.select(projectId);
     if (!mounted) return;
@@ -152,8 +156,9 @@ class _AssistantWorkspaceShellState extends State<AssistantWorkspaceShell> {
   }
 
   Future<void> _openConversation(String conversationId) async {
-    await _conversationController.openConversation(conversationId);
-    if (!mounted || _conversationController.activeThread == null) return;
+    final opened =
+        await _conversationController.openConversation(conversationId);
+    if (!mounted || !opened) return;
     setState(() => _destination = _WorkspaceDestination.conversation);
   }
 
@@ -221,10 +226,11 @@ class _AssistantWorkspaceShellState extends State<AssistantWorkspaceShell> {
               controller: _spacesController,
               fileController: _fileController,
               projectId: _projectId!,
+              onProjectDeleted:
+                  _conversationController.refreshAfterProjectDeleted,
               onDeleted: () => setState(() {
                 _projectId = null;
                 _destination = _WorkspaceDestination.learningSpaces;
-                _conversationController.load();
               }),
             )
           : LearningSpacesScreen(
@@ -256,10 +262,16 @@ class _AssistantWorkspaceShellState extends State<AssistantWorkspaceShell> {
                   child: GlobalSidebar(
                     controller: _spacesController,
                     conversationController: _conversationController,
-                    onNewConversation: () => setState(() {
-                      _conversationController.startNew();
-                      _destination = _WorkspaceDestination.conversation;
-                    }),
+                    onReturnToAssistant:
+                        _destination == _WorkspaceDestination.conversation
+                            ? null
+                            : _returnToAssistant,
+                    onNewConversation: () {
+                      if (_conversationController.startNew()) {
+                        setState(() =>
+                            _destination = _WorkspaceDestination.conversation);
+                      }
+                    },
                     onOpenFileLibrary: () => setState(
                       () => _destination = _WorkspaceDestination.fileLibrary,
                     ),
@@ -291,8 +303,7 @@ class _AssistantWorkspaceShellState extends State<AssistantWorkspaceShell> {
                           child: TextButton.icon(
                             key: const ValueKey<String>(
                                 'u1-workspace-return-assistant'),
-                            onPressed: () => setState(() => _destination =
-                                _WorkspaceDestination.conversation),
+                            onPressed: _returnToAssistant,
                             icon: const Icon(Icons.arrow_back),
                             label: const Text('返回助手'),
                           ),

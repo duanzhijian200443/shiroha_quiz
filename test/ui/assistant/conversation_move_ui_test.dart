@@ -27,6 +27,7 @@ import 'package:shiroha_quiz/ui/assistant/workspace_controller.dart';
 import 'package:shiroha_quiz/ui/theme/app_theme.dart';
 
 final class _AgentConfigStore implements AgentConfigStorePort {
+  Completer<void>? readGate;
   String? encoded = const AgentConfigCodec().encode(
     AgentConfig(
       providerKind: AgentProviderKind.deepSeekResponses,
@@ -35,7 +36,10 @@ final class _AgentConfigStore implements AgentConfigStorePort {
   );
 
   @override
-  Future<String?> readAgentConfig() async => encoded;
+  Future<String?> readAgentConfig() async {
+    if (readGate != null) await readGate!.future;
+    return encoded;
+  }
 
   @override
   Future<void> writeAgentConfig(String encodedConfig) async {
@@ -57,6 +61,8 @@ final class _AgentProfiles implements AgentProfileCatalogPort {
 
 final class _MockConversationRepository extends Fake
     implements ConversationRepositoryPort {
+  final attachableFiles = <ConversationFileRef>[];
+  Completer<void>? attachGate;
   final Map<String, Conversation> conversations = <String, Conversation>{};
   final Map<String, List<ConversationMessage>> messagesByConv =
       <String, List<ConversationMessage>>{};
@@ -130,7 +136,20 @@ final class _MockConversationRepository extends Fake
   @override
   Future<List<ConversationFileRef>> listAttachableFiles(
           {required int limit}) async =>
-      const <ConversationFileRef>[];
+      attachableFiles;
+
+  @override
+  Future<AppendFileResult> attachFile({
+    required String conversationId,
+    required String fileId,
+    required DateTime attachedAt,
+  }) async {
+    if (attachGate != null) await attachGate!.future;
+    return AppendFileResult(
+        conversation: conversations[conversationId]!,
+        file: attachableFiles.singleWhere((file) => file.fileId == fileId),
+        attached: true);
+  }
 
   @override
   Future<List<Conversation>> listRecentConversations(
@@ -193,6 +212,7 @@ void main() {
   late LearningSpacesController spacesController;
   late FileLibraryController fileController;
   late ConversationController convController;
+  late _AgentConfigStore settings;
 
   setUp(() {
     convRepo = _MockConversationRepository();
@@ -229,10 +249,11 @@ void main() {
 
     spacesController = LearningSpacesController(facade);
     fileController = FileLibraryController(facade);
+    settings = _AgentConfigStore();
     convController = ConversationController(
       convService,
       agentSettingsService: AgentSettingsService(
-        configStore: _AgentConfigStore(),
+        configStore: settings,
         profileCatalog: _AgentProfiles(),
       ),
       startAgentTurn: ({required conversationId, required userMessageId}) {
@@ -256,6 +277,116 @@ void main() {
       ),
     );
   }
+
+  testWidgets(
+      'persisted attachment edit leaves input editable and gates the Send button',
+      (tester) async {
+    final created = await convService.startWithUserMessage(
+        scope: ConversationScope.global(), content: 'history');
+    await convController.openConversation(created.conversation.conversationId);
+    convRepo.attachableFiles.add(const ConversationFileRef(
+        fileId: 'notes',
+        displayName: 'Notes',
+        mimeType: 'text/plain',
+        sizeBytes: 1));
+    convRepo.attachGate = Completer<void>();
+    await tester.pumpWidget(buildApp());
+    await tester.tap(find.byKey(const ValueKey('u1-ux0-add-context')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('c0-context-file-notes')));
+    await tester.pumpAndSettle();
+    final send = find.byKey(const ValueKey('u1-ux0-send'));
+    expect(tester.widget<IconButton>(send).onPressed, isNull);
+    final composer = find.byKey(const ValueKey('u1-ux0-composer'));
+    await tester.enterText(composer, 'wait for notes');
+    await tester.tap(find.byKey(const ValueKey('u1-ux0-space-selector')));
+    await tester.pump();
+    expect(find.text('移动对话'), findsNothing);
+    expect(find.text('请等待当前对话的附件更新完成'), findsOneWidget);
+    convRepo.attachGate!.complete();
+    await tester.pumpAndSettle();
+    expect(tester.widget<IconButton>(send).onPressed, isNotNull);
+    expect(
+        tester.widget<TextField>(composer).controller!.text, 'wait for notes');
+    expect(convController.selectedFiles.single.fileId, 'notes');
+    expect(convController.retrievalApprovedForNextTurn, isFalse);
+  });
+
+  testWidgets(
+      'pending send keeps the composer and disables conversation switches in the drawer',
+      (tester) async {
+    final scope = ConversationScope.learningSpace('project');
+    final now = DateTime.utc(2026, 8, 14);
+    projRepo.projects['project'] = Project(
+      projectId: 'project',
+      displayName: 'Study space',
+      createdAt: now,
+    );
+    convRepo.conversations['history'] = Conversation(
+      conversationId: 'history',
+      title: 'History',
+      scope: scope,
+      createdAt: now,
+      updatedAt: now,
+    );
+    await spacesController.load();
+    await convController.load();
+    await tester.pumpWidget(buildApp());
+    final composer = find.byKey(const ValueKey('u1-ux0-composer'));
+    await tester.enterText(composer, 'my draft');
+    settings.readGate = Completer<void>();
+    await tester.tap(find.byKey(const ValueKey('u1-ux0-send')));
+    await tester.pump();
+    expect(convController.isSending, isTrue);
+    expect(convController.hasActiveTurn, isFalse);
+    expect(
+        tester
+            .widget<IconButton>(
+                find.byKey(const ValueKey('u1-ux0-new-conversation')))
+            .onPressed,
+        isNull);
+    expect(
+        tester
+            .widget<InkWell>(
+                find.byKey(const ValueKey('u1-ux0-space-selector')))
+            .onTap,
+        isNull);
+
+    await tester.tap(find.byKey(const ValueKey('u1-ux0-open-drawer')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    final newConversation =
+        find.byKey(const ValueKey('u1-ux01-new-conversation'));
+    expect(tester.widget<FilledButton>(newConversation).onPressed, isNull);
+    await tester.tap(newConversation);
+    Finder historyTile(String key) => find.descendant(
+        of: find.byKey(ValueKey(key)), matching: find.byType(ListTile));
+    final recent = historyTile('c0-recent-history');
+    expect(tester.widget<ListTile>(recent).onTap, isNull);
+    await tester.tap(recent);
+    final space = find.text('Study space');
+    await tester.ensureVisible(space);
+    await tester.tap(space);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    final projectHistory = historyTile('c0-space-conversation-history');
+    expect(tester.widget<ListTile>(projectHistory).onTap, isNull);
+    await tester.ensureVisible(projectHistory);
+    await tester.tap(projectHistory);
+    expect(convController.isDraft, isTrue);
+    expect(tester.widget<TextField>(composer).controller!.text, 'my draft');
+    expect(convRepo.messagesByConv, isEmpty);
+
+    // Failed configuration releases the controls and preserves the unsent text.
+    settings.encoded = null;
+    settings.readGate!.complete();
+    await tester.pumpAndSettle();
+    expect(tester.widget<ListTile>(projectHistory).onTap, isNotNull);
+    await tester.tap(projectHistory);
+    await tester.pumpAndSettle();
+    expect(convController.activeThread!.conversation.conversationId, 'history');
+    expect(tester.widget<TextField>(composer).controller!.text, 'my draft');
+  });
 
   testWidgets(
       'draft scope selector opens draft picker and changes draft scope without confirmation dialog',

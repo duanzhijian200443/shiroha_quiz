@@ -685,6 +685,52 @@ void main() {
     });
 
     testWidgets(
+        'home deletion updates the selected conversation after leaving the home',
+        (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1200, 800));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final repo = _MockConversationRepository()
+        ..seedConversation('history',
+            title: 'History', scope: ConversationScope.learningSpace('space'));
+      final projects = _MockProjectRepository()..seedProject('space', 'Space');
+      projects.onDeleteProject = (id) {
+        final active = repo.conversations['history']!;
+        repo.conversations['history'] = active.withScope(
+            scope: ConversationScope.unavailableLearningSpace(),
+            updatedAt: active.updatedAt);
+      };
+      final service = ConversationService(
+          repository: repo,
+          conversationIdFactory: () => 'unused',
+          messageIdFactory: () => 'unused');
+      await tester.pumpWidget(_buildTestApp(
+          facade: _buildFacade(projectRepo: projects), convService: service));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Space'));
+      await tester.pumpAndSettle();
+      await tester
+          .tap(find.byKey(const ValueKey('c0-space-conversation-history')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('u1-space-menu-space')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('进入主页'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('设置'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('删除学习空间'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('删除'));
+      await tester.pumpAndSettle();
+      expect(projects.deleteCalls, 1);
+      expect(find.byType(LearningSpaceHomeWorkspace), findsNothing);
+      await tester
+          .tap(find.byKey(const ValueKey('u1-workspace-return-assistant')));
+      await tester.pumpAndSettle();
+      expect(find.text('原学习空间已删除'), findsOneWidget);
+      expect(find.textContaining('历史仍可查看'), findsOneWidget);
+    });
+
+    testWidgets(
         '22-26. learning space delete: cancel/confirm; UI removal; safe fallback',
         (tester) async {
       await tester.binding.setSurfaceSize(const Size(1200, 800));

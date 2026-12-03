@@ -107,7 +107,8 @@ class _AssistantScreenState extends State<AssistantScreen> {
   static const double _nearBottomThreshold = 120;
   static const String _manageSpacesSelection = '__manage_spaces__';
 
-  final TextEditingController _composerController = TextEditingController();
+  TextEditingController get _composerController =>
+      widget.conversationController.composer;
   final ScrollController _messageScrollController = ScrollController();
   bool _followLatest = true;
   bool _scrollScheduled = false;
@@ -214,7 +215,6 @@ class _AssistantScreenState extends State<AssistantScreen> {
     widget.conversationController.streamingTextChanges
         .removeListener(_handleConversationChanged);
     _messageScrollController.dispose();
-    _composerController.dispose();
     super.dispose();
   }
 
@@ -266,9 +266,8 @@ class _AssistantScreenState extends State<AssistantScreen> {
   }
 
   void _startNewConversation() {
+    if (!widget.conversationController.startNew()) return;
     if (widget.showGlobalMenu) Navigator.maybePop(context);
-    widget.conversationController.startNew();
-    _composerController.clear();
   }
 
   Future<void> _openConversation(String conversationId) async {
@@ -334,6 +333,10 @@ class _AssistantScreenState extends State<AssistantScreen> {
     final controller = widget.conversationController;
     if (controller.hasActiveTurn || controller.isSending) {
       _feedback('请先停止当前生成');
+      return;
+    }
+    if (controller.isUpdatingAttachments) {
+      _feedback('请等待当前对话的附件更新完成');
       return;
     }
     if (controller.proposalActionPending ||
@@ -432,6 +435,8 @@ class _AssistantScreenState extends State<AssistantScreen> {
         builder: (_) => LearningSpacesScreen(
           controller: widget.spacesController,
           fileController: widget.fileController,
+          onProjectDeleted:
+              widget.conversationController.refreshAfterProjectDeleted,
           practiceCommands: widget.practiceCommands,
           questionListQuery: widget.questionListQuery,
         ),
@@ -484,10 +489,9 @@ class _AssistantScreenState extends State<AssistantScreen> {
         controller: widget.spacesController,
         fileController: widget.fileController,
         projectId: projectId,
-        onDeleted: () {
-          widget.conversationController.refreshAfterProjectDeleted(projectId);
-          Navigator.maybePop(context);
-        },
+        onDeleted: () => Navigator.maybePop(context),
+        onProjectDeleted:
+            widget.conversationController.refreshAfterProjectDeleted,
       ),
     );
   }
@@ -498,9 +502,9 @@ class _AssistantScreenState extends State<AssistantScreen> {
       _feedback('先写下你想问 Shiroha 的问题');
       return;
     }
-    final saved = await widget.conversationController.send(content);
-    if (saved) {
-      _composerController.clear();
+    final controller = widget.conversationController;
+    final saved = await controller.send(content);
+    if (mounted && saved && controller == widget.conversationController) {
       _scheduleScrollToLatest(force: true);
     }
   }
@@ -523,6 +527,8 @@ class _AssistantScreenState extends State<AssistantScreen> {
           LearningSpacesScreen(
             controller: widget.spacesController,
             fileController: widget.fileController,
+            onProjectDeleted:
+                widget.conversationController.refreshAfterProjectDeleted,
             practiceCommands: widget.practiceCommands,
             questionListQuery: widget.questionListQuery,
           ),
@@ -594,7 +600,10 @@ class _AssistantScreenState extends State<AssistantScreen> {
             InkWell(
               key: const ValueKey<String>('u1-ux0-space-selector'),
               borderRadius: BorderRadius.circular(20),
-              onTap: _showSpacePicker,
+              onTap:
+                  conversations.isDraft && !conversations.canChangeConversation
+                      ? null
+                      : _showSpacePicker,
               child: Container(
                 padding:
                     const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
@@ -627,11 +636,9 @@ class _AssistantScreenState extends State<AssistantScreen> {
           IconButton(
             key: const ValueKey<String>('u1-ux0-new-conversation'),
             tooltip: '新对话',
-            onPressed: (conversations.hasActiveTurn ||
-                    conversations.isSending ||
-                    conversations.isMovingConversation)
-                ? null
-                : _startNewConversation,
+            onPressed: conversations.canChangeConversation
+                ? _startNewConversation
+                : null,
             icon: const Icon(Icons.add_rounded),
           ),
           const SizedBox(width: 4),
@@ -664,6 +671,7 @@ class _AssistantScreenState extends State<AssistantScreen> {
                     isSending: conversations.isSending ||
                         conversations.isMovingConversation,
                     hasActiveTurn: conversations.hasActiveTurn,
+                    updatingAttachments: conversations.isUpdatingAttachments,
                     retrievalApproved:
                         conversations.retrievalApprovedForNextTurn,
                     onRetrievalApprovalChanged:
@@ -1267,6 +1275,7 @@ class _Composer extends StatelessWidget {
     required this.selectedFiles,
     required this.isSending,
     required this.hasActiveTurn,
+    required this.updatingAttachments,
     required this.retrievalApproved,
     required this.onRetrievalApprovalChanged,
     required this.onAddContext,
@@ -1279,6 +1288,7 @@ class _Composer extends StatelessWidget {
   final List<ConversationFileRef> selectedFiles;
   final bool isSending;
   final bool hasActiveTurn;
+  final bool updatingAttachments;
   final bool retrievalApproved;
   final ValueChanged<bool> onRetrievalApprovalChanged;
   final VoidCallback onAddContext;
@@ -1325,8 +1335,9 @@ class _Composer extends StatelessWidget {
                           label: Text(file.displayName),
                           avatar:
                               const Icon(Icons.description_outlined, size: 17),
-                          onDeleted:
-                              isSending ? null : () => onRemoveContext(file),
+                          onDeleted: isSending || updatingAttachments
+                              ? null
+                              : () => onRemoveContext(file),
                         ),
                     ],
                   ),
@@ -1345,7 +1356,7 @@ class _Composer extends StatelessWidget {
                 dense: true,
                 contentPadding: const EdgeInsets.symmetric(horizontal: 4),
                 value: retrievalApproved,
-                onChanged: isSending
+                onChanged: isSending || updatingAttachments
                     ? null
                     : (value) => onRetrievalApprovalChanged(value ?? false),
                 title: const Text('允许 Shiroha 在本轮读取所选文件内容'),
@@ -1357,7 +1368,8 @@ class _Composer extends StatelessWidget {
                 IconButton(
                   key: const ValueKey<String>('u1-ux0-add-context'),
                   tooltip: '添加上下文',
-                  onPressed: isSending ? null : onAddContext,
+                  onPressed:
+                      isSending || updatingAttachments ? null : onAddContext,
                   icon: const Icon(Icons.add_circle_outline_rounded),
                 ),
                 Expanded(
@@ -1386,7 +1398,7 @@ class _Composer extends StatelessWidget {
                   tooltip: hasActiveTurn ? '停止' : '发送',
                   onPressed: hasActiveTurn
                       ? onCancel
-                      : isSending
+                      : isSending || updatingAttachments
                           ? null
                           : onSend,
                   icon: hasActiveTurn
