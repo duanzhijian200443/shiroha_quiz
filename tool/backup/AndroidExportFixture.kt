@@ -121,6 +121,44 @@ private fun interruptedReplacement(published: Boolean, corrupt: Boolean = false)
     } finally { root.listFiles()?.forEach { it.delete() }; root.delete() }
 }
 
+private fun rejectedReservation(store: RetainedBackupStore, occupied: RetainedBackup, free: RetainedBackup) {
+    val io = BackupIoQueue()
+    val token = UUID.randomUUID().toString()
+    val other = UUID.randomUUID().toString()
+    val slot = BackupReservation(token, "development", store)
+    store.reserve(occupied.id, other)
+    val entered = CountDownLatch(1)
+    val exit = CountDownLatch(1)
+    io.execute {
+        reject("retentionFull") { store.reserve(null, token) }
+        entered.countDown()
+        check(exit.await(5, TimeUnit.SECONDS))
+    }
+    check(entered.await(5, TimeUnit.SECONDS))
+    val joined = CountDownLatch(2)
+    var withdrawn = 0
+    repeat(2) {
+        slot.drain(io, { withdrawn++ }) {
+            check(slot.settledReserveProof() == mapOf("token" to token, "profile" to "development", "reserve" to "settled"))
+            joined.countDown()
+        }
+    }
+    check(withdrawn == 1 && joined.count == 2L)
+    check(runCatching(slot::settledReserveProof).isFailure)
+    reject("canceled", slot.lease::check)
+    exit.countDown()
+    check(joined.await(5, TimeUnit.SECONDS))
+    reject("busy") { store.reserve(occupied.id, token) }
+    store.reserve(free.id, token)
+    // A late join for this old object cannot release a newer private claim.
+    val late = CountDownLatch(1)
+    slot.drain(io, { error("already withdrawn") }, late::countDown)
+    check(late.await(5, TimeUnit.SECONDS))
+    reject("busy") { store.reserve(free.id, other) }
+    store.release(token)
+    store.release(other)
+}
+
 fun main() {
     interruptedReplacement(false)
     interruptedReplacement(true)
@@ -155,6 +193,7 @@ fun main() {
         retained.release(token)
         check(retained.list().size == 2 && source.readBytes().contentEquals(bytes))
         reject("retentionFull") { retained.reserve(null, token) }
+        rejectedReservation(retained, original, second)
         val digest = retained.digest(original.id)
         fun run(store: MemoryStore, lease: BackupExportLease = BackupExportLease()): String {
             retained.reserve(original.id, token)
@@ -260,5 +299,5 @@ fun main() {
         root.listFiles()?.forEach { it.delete() }
         root.delete()
     }
-    println("PASS B0 two retained generations, checked replacement, serial drain, final bytes and Q/R ambiguity")
+    println("PASS B0 two retained generations, checked replacement, provisional reservation settlement, serial drain, final bytes and Q/R ambiguity")
 }

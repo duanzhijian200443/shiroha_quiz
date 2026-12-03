@@ -18,6 +18,37 @@ internal data class RetainedBackup(val id: String, val file: File, val state: St
     fun projection() = mapOf("id" to id, "state" to state, "name" to name, "createdAt" to file.lastModified())
 }
 
+/** One native reservation, including its provisional slot before reserve replies. */
+internal open class BackupReservation(val token: String, val profile: String, val packages: RetainedBackupStore) {
+    val lease = BackupExportLease()
+    var closing = false
+        private set
+    @Volatile private var released = false // written only on the serial I/O worker
+
+    fun drain(io: BackupIoQueue, withdraw: () -> Unit, settled: () -> Unit) {
+        io.revokeAndDrain({
+            if (!closing) {
+                closing = true
+                lease.cancel()
+                withdraw()
+            }
+        }) {
+            // A concurrent close and a failed reserve can both join this
+            // fence. Only this operation releases its private claims, once.
+            if (!released) {
+                packages.release(token)
+                released = true
+            }
+            settled()
+        }
+    }
+
+    fun settledReserveProof(): Map<String, String> {
+        check(released)
+        return mapOf("token" to token, "profile" to profile, "reserve" to "settled")
+    }
+}
+
 /** Private, installation/profile-local delivery copies. The archive is immutable.
  * Only the small state record is replaced. Unknown records never authorize delivery.
  */

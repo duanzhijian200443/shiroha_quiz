@@ -14,6 +14,7 @@ import 'package:shiroha_quiz/core/observability/log_writer.dart';
 import 'package:shiroha_quiz/core/observability/trace_context.dart';
 import 'package:shiroha_quiz/data/repositories/backup_database_authority.dart';
 import 'package:shiroha_quiz/data/repositories/backup_snapshot_repository.dart';
+import 'package:shiroha_quiz/data/repositories/settings_repository.dart';
 import 'package:shiroha_quiz/domain/backup/backup_failure.dart';
 import 'package:shiroha_quiz/domain/backup/backup_manifest.dart';
 import 'package:shiroha_quiz/services/backup/backup_archive_io.dart';
@@ -379,13 +380,17 @@ void main() {
   });
 
   const directoryChannel = MethodChannel('shiroha/backup_directory_export');
-  _DirectoryPlatform platform() {
-    final backend = _DirectoryPlatform(temp);
+  void directoryHandler(Future<Object?> Function(MethodCall)? handler) {
     final messenger =
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
-    messenger.setMockMethodCallHandler(directoryChannel, backend.handle);
+    messenger.setMockMethodCallHandler(directoryChannel, handler);
     addTearDown(
         () => messenger.setMockMethodCallHandler(directoryChannel, null));
+  }
+
+  _DirectoryPlatform platform() {
+    final backend = _DirectoryPlatform(temp);
+    directoryHandler(backend.handle);
     return backend;
   }
 
@@ -393,6 +398,242 @@ void main() {
       operations: runtime,
       createDirectoryExport: () =>
           AndroidBackupDirectoryExport(profile: 'development'));
+
+  Matcher failsWith(BackupFailure failure) => throwsA(isA<BackupException>()
+      .having((error) => error.failure, 'failure', failure));
+
+  Future<void> checkPersistenceAndBackup(
+      BackupRestoreCoordinator coordinator) async {
+    await SettingsRepository().setAppTheme('dark');
+    expect(await SettingsRepository().getAppTheme(), 'dark');
+    final path = p.join(temp.path, 'after-reserve.shiroha');
+    await coordinator.exportTo(path);
+    expect((await coordinator.inspectPackage(path)).fileCount, 0);
+  }
+
+  test(
+      'an unregistered initial MethodChannel releases B0 with its original failure',
+      () async {
+    directoryHandler(null);
+    final coordinator = android();
+    final request = coordinator.beginDirectoryExport()!;
+    await expectLater(
+        request.prepare(null), failsWith(BackupFailure.storageUnavailable));
+    await request.close();
+    expect(coordinator.isBusy, isFalse);
+    expect(temp.listSync().whereType<File>(), isEmpty);
+    await checkPersistenceAndBackup(coordinator);
+    final backend = platform();
+    expect(await coordinator.retainedDirectoryBackups(), isEmpty);
+    expect(backend.closeCalls, 0);
+    final unknownProfile = AndroidBackupDirectoryExport(profile: 'unknown');
+    await expectLater(
+        unknownProfile.prepare(null, (_) => fail('unexpected private writer')),
+        failsWith(BackupFailure.canceled));
+    await unknownProfile.close();
+    expect(backend.reserved, 0);
+  });
+
+  test('a matching pre-owner rejection settles a concurrent close and reopen',
+      () async {
+    final entered = Completer<Map>();
+    final reject = Completer<void>();
+    final closing = Completer<void>();
+    final lateClose = Completer<Object?>();
+    var closeCalls = 0;
+    directoryHandler((call) async {
+      final args = call.arguments as Map;
+      switch (call.method) {
+        case 'reserve':
+          entered.complete(args);
+          await reject.future;
+          throw PlatformException(code: 'unsupportedPlatform', details: {
+            'token': args['token'],
+            'profile': args['profile'],
+            'reserve': 'notAdmitted',
+          });
+        case 'close':
+          if (++closeCalls == 1) closing.complete();
+          return lateClose.future;
+        case 'status':
+          return [];
+      }
+      fail('unexpected platform action');
+    });
+    final coordinator = android();
+    final request = coordinator.beginDirectoryExport()!;
+    final preparing = expectLater(request.prepare(null),
+        failsWith(BackupFailure.unsupportedExportPlatform));
+    final original = await entered.future;
+    final firstClose = request.close();
+    await closing.future;
+    final reopening = coordinator.retainedDirectoryBackups();
+    expect(coordinator.isBusy, isTrue);
+    reject.complete();
+    await preparing;
+    await firstClose;
+    expect(await reopening, isEmpty);
+    expect(lateClose.isCompleted, isFalse);
+    final settledCalls = closeCalls;
+    await request.close();
+    expect(await coordinator.retainedDirectoryBackups(), isEmpty);
+    expect(closeCalls, settledCalls);
+    lateClose.complete({
+      'token': original['token'],
+      'profile': original['profile'],
+      'drained': true
+    });
+    await checkPersistenceAndBackup(coordinator);
+  });
+
+  test(
+      'a matching settled provisional slot returns the capacity failure without another drain',
+      () async {
+    final calls = <String>[];
+    directoryHandler((call) async {
+      calls.add(call.method);
+      final args = call.arguments as Map;
+      if (call.method == 'reserve') {
+        throw PlatformException(code: 'retentionFull', details: {
+          'token': args['token'],
+          'profile': args['profile'],
+          'reserve': 'settled',
+        });
+      }
+      fail('unexpected platform action');
+    });
+    final coordinator = android();
+    final request = coordinator.beginDirectoryExport()!;
+    await expectLater(
+        request.prepare(null), failsWith(BackupFailure.exportRetentionFull));
+    await request.close();
+    expect(calls, ['reserve']);
+    await checkPersistenceAndBackup(coordinator);
+  });
+
+  test('unqualified and mismatched reserve refusals require the original fence',
+      () async {
+    final coordinator = android();
+    for (final (code, expected, mismatch) in [
+      ('busy', BackupFailure.restoreBusy, ''),
+      ('storage', BackupFailure.storageUnavailable, 'token'),
+      ('canceled', BackupFailure.canceled, 'profile'),
+      (
+        'unsupportedPlatform',
+        BackupFailure.unsupportedExportPlatform,
+        'reserve'
+      ),
+    ]) {
+      final closing = Completer<void>();
+      final release = Completer<void>();
+      directoryHandler((call) async {
+        final args = call.arguments as Map;
+        if (call.method == 'reserve') {
+          throw PlatformException(
+              code: code,
+              details: mismatch.isEmpty
+                  ? null
+                  : {
+                      'token': args['token'],
+                      'profile': args['profile'],
+                      'reserve': 'settled',
+                      mismatch: 'wrong',
+                    });
+        }
+        if (call.method == 'close') {
+          closing.complete();
+          await release.future;
+          return {
+            'token': args['token'],
+            'profile': args['profile'],
+            'drained': true
+          };
+        }
+        fail('unexpected platform action');
+      });
+      final request = coordinator.beginDirectoryExport()!;
+      final preparing = expectLater(request.prepare(null), failsWith(expected));
+      await closing.future;
+      await expectLater(SettingsRepository().setAppTheme('dark'),
+          failsWith(BackupFailure.restoreBlocked));
+      await expectLater(coordinator.inspectPackage('synthetic'),
+          failsWith(BackupFailure.restoreBusy));
+      release.complete();
+      await preparing;
+      await request.close();
+    }
+    await checkPersistenceAndBackup(coordinator);
+  });
+
+  test(
+      'a lost initial reserve reply requires a matching drain and cannot start a late writer',
+      () async {
+    final backend = _DirectoryPlatform(temp);
+    final entered = Completer<void>();
+    final lateReserve = Completer<void>();
+    directoryHandler((call) async {
+      final reply = await backend.handle(call);
+      if (call.method == 'reserve' && !entered.isCompleted) {
+        entered.complete();
+        await lateReserve.future;
+      }
+      return reply;
+    });
+    final coordinator = android();
+    final first = coordinator.beginDirectoryExport()!;
+    final preparing =
+        expectLater(first.prepare(null), failsWith(BackupFailure.canceled));
+    await entered.future;
+    final wrong = backend.wrongProof = Completer<void>();
+    final closing = first.close();
+    await wrong.future;
+    await expectLater(SettingsRepository().setAppTheme('dark'),
+        failsWith(BackupFailure.restoreBlocked));
+    await expectLater(coordinator.inspectPackage('synthetic'),
+        failsWith(BackupFailure.restoreBusy));
+    expect(await coordinator.retainedDirectoryBackups(), isEmpty);
+    await preparing;
+    await closing;
+    expect(backend.closeCalls, 2);
+    expect(lateReserve.isCompleted, isFalse);
+    final next = coordinator.beginDirectoryExport()!;
+    final fresh = await next.prepare(null);
+    await expectLater(next.prepare(null), failsWith(BackupFailure.restoreBusy));
+    expect(backend.reserved, 2);
+    lateReserve.complete();
+    await Future<void>.delayed(Duration.zero);
+    expect(backend.archives.keys, [fresh.id]);
+    expect(backend.owners.values.single.id, fresh.id);
+    expect(
+        temp.listSync().whereType<File>().map((file) => p.extension(file.path)),
+        ['.shiroha']);
+    await next.close();
+    await checkPersistenceAndBackup(coordinator);
+  });
+
+  test(
+      'a missing method after reserve keeps B0 until the original writer is drained',
+      () async {
+    final backend = _DirectoryPlatform(temp);
+    directoryHandler((call) async {
+      if (call.method == 'prepared') throw MissingPluginException();
+      return backend.handle(call);
+    });
+    final reached = backend.enteredDrain = Completer<void>();
+    final release = backend.allowDrain = Completer<void>();
+    final coordinator = android();
+    final request = coordinator.beginDirectoryExport()!;
+    final preparing = expectLater(
+        request.prepare(null), failsWith(BackupFailure.storageUnavailable));
+    await reached.future;
+    expect(backend.owners.values.single.candidate.existsSync(), isTrue);
+    await expectLater(SettingsRepository().setAppTheme('dark'),
+        failsWith(BackupFailure.restoreBlocked));
+    release.complete();
+    await preparing;
+    await request.close();
+    await checkPersistenceAndBackup(coordinator);
+  });
 
   test(
       'new snapshots preserve distinct LIVE contents and exact manual retry with safe OBS evidence',

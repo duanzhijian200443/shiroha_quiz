@@ -764,6 +764,15 @@ rename and MediaStore database write can fail independently. An old pending
 row does not establish that the final file is absent. Windows uses its
 existing selected-save-path sibling replacement and recovery procedure.
 
+Each directory export submits its initial reservation once. If Flutter has
+no handler for that first call, generation fails immediately. Android can
+also return the original failure with a token- and profile-bound receipt
+when it rejected the request before registering an owner, or after draining
+and releasing that request's provisional slot. Either outcome settles a
+concurrent close and releases the B0 command before any Dart archive write.
+An unanswered reservation, an unqualified platform error, or a missing
+method after admission still requires the original drain.
+
 Closing a directory export withdraws its original token from new native
 actions. A process-wide serial worker joins native work already admitted,
 including after Activity or Flutter engine replacement. The matching token

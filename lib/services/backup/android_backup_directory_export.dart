@@ -18,8 +18,8 @@ final class AndroidBackupDirectoryExport implements BackupDirectoryExport {
   File? _package;
   String? _generation;
   bool _closed = false;
-  bool _reserved = false;
-  final _drained = Completer<void>();
+  bool _reserveStarted = false;
+  final _drained = Completer<BackupFailure?>();
   Future<void>? _localPackageWork;
   static final _pendingDrains = <String, AndroidBackupDirectoryExport>{};
 
@@ -68,10 +68,19 @@ final class AndroidBackupDirectoryExport implements BackupDirectoryExport {
     Future<BackupExportSummary> Function(String path) writeVerifiedPackage, {
     String? replaceId,
   }) async {
+    if (_closed) throw const BackupException(BackupFailure.canceled);
+    if (_reserveStarted) throw const BackupException(BackupFailure.restoreBusy);
+    if (profile == null) {
+      throw const BackupException(BackupFailure.storageUnavailable);
+    }
+    if (profile != 'development' && profile != 'production') {
+      throw const BackupException(BackupFailure.canceled);
+    }
+    _reserveStarted = true;
     try {
       return await _prepare(retainedId, writeVerifiedPackage, replaceId);
     } catch (_) {
-      if (_reserved) await close();
+      await close();
       rethrow;
     }
   }
@@ -81,11 +90,6 @@ final class AndroidBackupDirectoryExport implements BackupDirectoryExport {
     Future<BackupExportSummary> Function(String path) writeVerifiedPackage,
     String? replaceId,
   ) async {
-    if (_closed) throw const BackupException(BackupFailure.canceled);
-    if (profile == null) {
-      throw const BackupException(BackupFailure.storageUnavailable);
-    }
-    _reserved = true;
     final reservation = await _reply<Map<Object?, Object?>>('reserve', {
       'id': retainedId,
       if (replaceId != null) 'replace': replaceId,
@@ -151,7 +155,7 @@ final class AndroidBackupDirectoryExport implements BackupDirectoryExport {
     try {
       return await _deliver();
     } catch (_) {
-      if (_reserved) await close();
+      if (_reserveStarted) await close();
       rethrow;
     }
   }
@@ -191,7 +195,8 @@ final class AndroidBackupDirectoryExport implements BackupDirectoryExport {
     if (_closed) throw BackupException(interrupted);
     return Future.any<T?>([
       _invoke<T>(method, fields),
-      _drained.future.then<T?>((_) => throw BackupException(interrupted)),
+      _drained.future.then<T?>((refusal) => throw BackupException(
+          method == 'reserve' ? refusal ?? interrupted : interrupted)),
     ]);
   }
 
@@ -200,7 +205,7 @@ final class AndroidBackupDirectoryExport implements BackupDirectoryExport {
       return await _channel.invokeMethod<T>(
           method, {'token': _token, 'profile': profile, ...?fields});
     } on PlatformException catch (e) {
-      throw BackupException(switch (e.code) {
+      final failure = switch (e.code) {
         'unsupportedDirectory' => BackupFailure.unsupportedExportDirectory,
         'unsupportedPlatform' => BackupFailure.unsupportedExportPlatform,
         'space' => BackupFailure.resourceLimitExceeded,
@@ -212,18 +217,32 @@ final class AndroidBackupDirectoryExport implements BackupDirectoryExport {
         _ => method == 'publish' || method == 'confirm'
             ? BackupFailure.exportUnconfirmed
             : BackupFailure.storageUnavailable,
-      });
+      };
+      final proof = e.details;
+      if (method == 'reserve' &&
+          proof is Map &&
+          proof['token'] == _token &&
+          proof['profile'] == profile &&
+          (proof['reserve'] == 'notAdmitted' ||
+              proof['reserve'] == 'settled')) {
+        _finishDrain(failure);
+      }
+      throw BackupException(failure);
     } on MissingPluginException {
-      throw BackupException(method == 'publish' || method == 'confirm'
+      final failure = method == 'publish' || method == 'confirm'
           ? BackupFailure.exportUnconfirmed
-          : BackupFailure.storageUnavailable);
+          : BackupFailure.storageUnavailable;
+      // The initial call was not implemented. Missing later methods cannot
+      // revoke a reservation that this token already acquired.
+      if (method == 'reserve') _finishDrain(failure);
+      throw BackupException(failure);
     }
   }
 
   @override
   Future<void> close() async {
     _closed = true;
-    if (!_reserved || _drained.isCompleted) return;
+    if (!_reserveStarted || _drained.isCompleted) return;
     _pendingDrains[_token] = this;
     unawaited(_probeDrain());
     await _drained.future;
@@ -237,14 +256,19 @@ final class AndroidBackupDirectoryExport implements BackupDirectoryExport {
       if (proof is Map &&
           proof['token'] == _token &&
           proof['profile'] == profile &&
-          proof['drained'] == true &&
-          !_drained.isCompleted) {
-        _pendingDrains.remove(_token);
-        _drained.complete();
+          proof['drained'] == true) {
+        _finishDrain();
       }
     } on BackupException {
       // Absence of a reply cannot release an outstanding native writer.
       // Reopening or closing again requests another fence for this token.
     }
+  }
+
+  void _finishDrain([BackupFailure? initialRefusal]) {
+    if (_drained.isCompleted) return;
+    _closed = true;
+    _pendingDrains.remove(_token);
+    _drained.complete(initialRefusal);
   }
 }
