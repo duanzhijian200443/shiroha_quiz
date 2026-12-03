@@ -6,72 +6,85 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.nio.file.Files
+import java.util.UUID
 
-private class MemoryStore(private val fault: String = "") : PendingBackupStore {
-    override val directory = BackupDirectory("Documents/Selected/", 34)
+private class MemoryStore(private val fault: String = "", private val cancel: () -> Unit = {},
+    sdk: Int = 30, private val rowId: Long = 19,
+    val documents: MutableMap<String, ByteArray> = mutableMapOf("existing.shiroha" to "old".toByteArray()),
+) : PendingBackupStore {
+    override val directory = BackupDirectory(
+        selectedRelativePath(if (sdk == 29) "primary:Download/Selected" else "primary:Documents/Selected", sdk), 34)
     var row: BackupRow? = null
-    var payload = ByteArray(0)
-    var wrote = false
+    var pendingBytes = ByteArray(0)
+    var writes = 0
     var updates = 0
-    var deletes = 0
-    var selections = 0
-    var beforeUpdate: () -> Unit = {}
-    val previous = linkedMapOf("existing.shiroha" to "old")
+    var finalReads = 0
+    var parentChecks = 0
     var finalName = ""
-
     override fun verifySelection() {
-        if (++selections == 2) {
-            beforeUpdate()
-            if (fault == "lostGrant") throw ExportFailure("unsupportedDirectory")
-        }
+        parentChecks++
+        if (fault == "lostGrant" && parentChecks == 2) throw IOException()
     }
     override fun insertPending(name: String): Long {
         check(name.endsWith(".part") && !name.contains(".shiroha"))
         row = BackupRow(
-            if (fault == "parent") directory.copy(parentId = 35)
-            else if (fault == "path") directory.copy(path = "Documents/Other/") else directory,
+            when (fault) {
+                "parent" -> directory.copy(parentId = 35)
+                "path" -> directory.copy(path = "Documents/Other/")
+                else -> directory
+            },
             if (fault == "volume") "external_sdcard" else "external_primary",
             fault != "owner", true, name,
         )
-        return 19
+        return rowId
     }
     override fun inspect(id: Long): BackupRow? {
-        check(id == 19L)
+        check(id == rowId)
         if (fault == "lostState" && updates > 0) throw IOException()
         return row
     }
     override fun writeAndSync(id: Long, requiredSpace: Long, write: (OutputStream) -> Unit) {
-        check(id == 19L && row?.pending == true && requiredSpace > 0)
+        check(id == rowId && row?.pending == true && requiredSpace > 0)
         if (fault == "space") throw ExportFailure("space")
-        wrote = true
+        writes++
         val out = ByteArrayOutputStream()
         write(out)
-        payload = out.toByteArray()
+        pendingBytes = out.toByteArray()
         if (fault == "write") throw IOException()
-        if (fault == "short") payload = payload.copyOf(payload.size - 1)
-        if (fault == "hash") payload[0] = payload[0].inc()
+        if (fault == "short") pendingBytes = pendingBytes.copyOf(pendingBytes.size - 1)
+        if (fault == "hash") pendingBytes[0] = pendingBytes[0].inc()
     }
-    override fun openRead(id: Long): InputStream = ByteArrayInputStream(payload)
+    override fun openRead(id: Long): InputStream = ByteArrayInputStream(pendingBytes)
     override fun publish(id: Long, part: String, name: String) {
-        check(id == 19L && row?.name == part && selections == 2)
+        check(id == rowId && row?.name == part && parentChecks == 2)
         updates++
         if (fault == "beforeCommit") throw IOException()
         finalName = name
         if (fault == "collision") {
-            previous[name] = "unrelated"
+            documents[name] = "unrelated".toByteArray()
             finalName = name.removeSuffix(".shiroha") + " (1).shiroha"
         }
+        // The filesystem rename and the MediaStore row update are distinct.
+        if (fault == "modifiedAfterPendingRead") pendingBytes[0] = pendingBytes[0].inc()
+        documents[finalName] = pendingBytes.copyOf()
+        if (fault == "renameBeforeRow") throw IOException()
         row = row!!.copy(pending = false, name = finalName)
         if (fault == "lostReply") throw IOException()
+        if (fault == "modifiedAfterPublish") documents[finalName]!![0] = pendingBytes[0].inc()
+        if (fault == "finalShort") documents[finalName] = pendingBytes.copyOf(2)
+        if (fault == "canceledAfterUpdate") cancel()
     }
-    override fun discardPending(id: Long, part: String) {
-        check(id == 19L)
-        deletes++
-        if (row?.owned == true && row?.pending == true && row?.name == part) row = null
+    override fun verifyFinalDocument(id: Long, name: String) {
+        require(id == rowId && name == finalName && documents.containsKey(name))
+        if (fault == "wrongFinalId") throw IOException()
+    }
+    override fun openFinalDocument(id: Long, name: String): InputStream {
+        finalReads++
+        return ByteArrayInputStream(documents.getValue(name))
     }
 }
 
-private fun rejects(code: String, run: () -> Unit) {
+private fun reject(code: String, run: () -> Unit) {
     check((runCatching(run).exceptionOrNull() as? ExportFailure)?.code == code)
 }
 
@@ -79,55 +92,108 @@ fun main() {
     check(selectedRelativePath("primary:Download/A", 29) == "Download/A/")
     check(selectedRelativePath("primary:Documents", 30) == "Documents/")
     check(selectedRelativePath("primary:Documents/学习资料/B", 36) == "Documents/学习资料/B/")
-    rejects("unsupportedPlatform") { selectedRelativePath("primary:Download/A", 28) }
-    rejects("unsupportedDirectory") { selectedRelativePath("primary:Documents/A", 29) }
+    reject("unsupportedPlatform") { selectedRelativePath("primary:Download/A", 28) }
+    reject("unsupportedDirectory") { selectedRelativePath("primary:Documents/A", 29) }
     for (id in listOf("primary:Download", "secondary:Download/A", "primary:Pictures",
         "primary:Documents/../Download", "primary:Documents//A", "primary:Documents/A\\B")) {
-        rejects("unsupportedDirectory") { selectedRelativePath(id, 30) }
+        reject("unsupportedDirectory") { selectedRelativePath(id, 30) }
     }
-    val source = Files.createTempFile("b0-fixture-", ".tmp").toFile()
+    val root = Files.createTempDirectory("b0-retained-jvm-").toFile()
     try {
+        val retained = RetainedBackupStore(root)
+        val token = UUID.randomUUID().toString()
+        val partial = root.resolve("$token.shiroha.${UUID.randomUUID()}.tmp").also { it.writeText("partial") }
+        val foreign = root.resolve("other.tmp").also { it.writeText("other") }
+        val original = retained.reserve(null, token)
+        check(!partial.exists() && foreign.exists())
+        val source = original.file
         val bytes = ByteArray(155_311) { (it * 3).toByte() }
         source.writeBytes(bytes)
-        fun run(store: MemoryStore, lease: BackupExportLease = BackupExportLease()) =
-            publishBackup(source, source.length(), source.length() + 512L * 1024 * 1024, store, lease)
-        for (fault in listOf("", "collision", "lostReply")) {
-            val store = MemoryStore(fault)
-            check(run(store) == store.finalName)
-            check(store.finalName.endsWith(".shiroha") && store.row?.pending == false)
-            check(store.payload.contentEquals(bytes) && store.updates == 1 && store.deletes == 0)
-            check(store.previous["existing.shiroha"] == "old")
-            if (fault == "collision") {
-                check(store.previous.size == 2 && store.finalName.endsWith(" (1).shiroha"))
-                check(store.finalName !in store.previous)
-            }
+        retained.seal(original)
+        retained.release(original, token)
+        check(RetainedBackupStore(root).latest()?.state == "generated")
+        val digest = retained.digest(original.id)
+        fun run(store: MemoryStore, lease: BackupExportLease = BackupExportLease()): String {
+            val own = retained.reserve(original.id, token)
+            try {
+                return publishBackup(source, source.length(), source.length() + 512L * 1024 * 1024,
+                    store, lease, digest) { retained.startAttempt(original.id, token) }
+            } finally { retained.release(own, token) }
         }
-        for (fault in listOf("parent", "volume", "path", "owner")) {
-            val store = MemoryStore(fault)
-            rejects("unsupportedDirectory") { run(store) }
-            check(!store.wrote && store.updates == 0)
-            if (fault == "owner") check(store.row?.owned == false) else check(store.row == null)
+
+        for (fault in listOf("parent", "volume", "path", "owner", "short", "hash", "space", "write",
+            "lostGrant", "beforeCommit", "renameBeforeRow", "lostReply", "modifiedAfterPendingRead", "modifiedAfterPublish",
+            "finalShort", "wrongFinalId", "lostState", "canceledAfterUpdate")) {
+            val lease = BackupExportLease()
+            val store = MemoryStore(fault, lease::cancel)
+            reject("unconfirmed") { run(store, lease) }
+            val resumed = RetainedBackupStore(root)
+            val saved = resumed.reserve(null, token)
+            check(saved.id == original.id && saved.state == "unconfirmed" && saved.file.readBytes().contentEquals(bytes))
+            resumed.release(saved, token)
+            check(String(store.documents.getValue("existing.shiroha")) == "old")
+            if (fault in setOf("parent", "path", "volume", "owner")) check(store.writes == 0)
+            if (fault == "renameBeforeRow") check(store.row?.pending == true && store.finalName in store.documents)
+            if (fault == "lostReply") check(store.row?.pending == false && store.finalName in store.documents)
+            if (fault == "modifiedAfterPendingRead" || fault == "finalShort") check(store.finalReads == 1)
         }
-        for ((fault, code) in mapOf("short" to "integrity", "hash" to "integrity",
-            "space" to "space", "lostGrant" to "unsupportedDirectory", "beforeCommit" to "storage")) {
-            val store = MemoryStore(fault)
-            rejects(code) { run(store) }
-            check(store.row == null && store.previous["existing.shiroha"] == "old")
-            check(store.updates == if (fault == "beforeCommit") 1 else 0)
+        for (sdk in listOf(29, 30)) {
+            val changed = MemoryStore("modifiedAfterPendingRead", sdk = sdk)
+            reject("unconfirmed") { run(changed) }
+            check(changed.finalReads == 1 && !changed.documents.getValue(changed.finalName).contentEquals(bytes))
+            val staleRow = MemoryStore("renameBeforeRow", sdk = sdk)
+            reject("unconfirmed") { run(staleRow) }
+            check(staleRow.row?.pending == true && staleRow.documents.getValue(staleRow.finalName).contentEquals(bytes))
         }
-        val writeFailure = MemoryStore("write")
-        check(runCatching { run(writeFailure) }.exceptionOrNull() is IOException)
-        check(writeFailure.row == null && writeFailure.updates == 0)
-        val cancelled = MemoryStore()
-        val lease = BackupExportLease()
-        cancelled.beforeUpdate = lease::cancel
-        rejects("canceled") { run(cancelled, lease) }
-        check(cancelled.row == null && cancelled.updates == 0)
-        val unknown = MemoryStore("lostState")
-        rejects("unconfirmed") { run(unknown) }
-        check(unknown.row?.pending == false && unknown.deletes == 0)
+
+        val older = MemoryStore("renameBeforeRow")
+        reject("unconfirmed") { run(older) }
+        val oldName = older.finalName
+        val olderBytes = older.documents.getValue(oldName).copyOf()
+        val freshAttempt = MemoryStore(rowId = 20, documents = older.documents)
+        val newName = run(freshAttempt)
+        check(oldName != newName && oldName.endsWith(".shiroha"))
+        check(older.documents.getValue(oldName).contentEquals(olderBytes))
+        check(older.documents.getValue(newName).contentEquals(bytes))
+        check(older.documents.size == 3 && String(older.documents.getValue("existing.shiroha")) == "old")
+
+        val canceled = BackupExportLease().also { it.cancel() }
+        val untouched = MemoryStore()
+        reject("canceled") { run(untouched, canceled) }
+        check(untouched.row == null)
+        val wrongSource = bytes.copyOf().apply { this[0] = this[0].inc() }
+        source.writeBytes(wrongSource)
+        reject("integrity") { run(untouched) }
+        check(untouched.row == null)
+        source.writeBytes(bytes)
+
+        val store = MemoryStore("collision")
+        val delivered = run(store)
+        check(delivered == store.finalName && delivered.endsWith(" (1).shiroha") && store.finalReads == 1)
+        check(store.documents.getValue(delivered).contentEquals(bytes))
+        check(store.documents.size == 3 && store.documents.values.any { String(it) == "unrelated" })
+        check(retained.latest()?.state == "unconfirmed") // native result hasn't reached the caller
+        val acknowledged = retained.reserve(original.id, token)
+        reject("unconfirmed") { retained.confirm(original.id, UUID.randomUUID().toString(), delivered) }
+        retained.confirm(original.id, token, delivered)
+        retained.release(acknowledged, token)
+        check(RetainedBackupStore(root).latest()?.name == delivered)
+        val failed = retained.reserve(null, token)
+        check(failed.id != original.id)
+        reject("storage") { retained.retireConfirmedAfterGeneration(failed.id) }
+        retained.release(failed, token)
+        val afterFailure = RetainedBackupStore(root).latest()!!
+        check(afterFailure.id == original.id && afterFailure.state == "confirmed" && afterFailure.file.readBytes().contentEquals(bytes))
+        val fresh = retained.reserve(null, token)
+        check(fresh.id != original.id && source.exists())
+        fresh.file.writeBytes("next snapshot".toByteArray())
+        retained.seal(fresh)
+        retained.retireConfirmedAfterGeneration(fresh.id)
+        check(!source.exists() && fresh.file.exists())
+        retained.release(fresh, token)
     } finally {
-        source.delete()
+        root.listFiles()?.forEach { it.delete() }
+        root.delete()
     }
-    println("PASS Android backup publication JVM fixture")
+    println("PASS retained B0 identity, post-publication bytes, Q/R ambiguity and manual retry JVM fixture")
 }

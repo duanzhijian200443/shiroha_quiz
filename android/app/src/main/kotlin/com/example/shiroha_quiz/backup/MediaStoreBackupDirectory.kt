@@ -137,7 +137,23 @@ internal class MediaStoreBackupDirectory private constructor(
         if (resolver.update(item(id), values, where, args) != 1) throw ExportFailure("storage")
     }
 
-    override fun discardPending(id: Long, part: String) {
-        resolver.delete(item(id), ownPending, arrayOf(part, context.packageName))
+    private fun finalDocument(id: Long, name: String): Uri {
+        if (!finalBackupName.matches(name)) throw ExportFailure("unconfirmed")
+        val childId = DocumentsContract.getTreeDocumentId(tree) + "/" + name
+        val document = DocumentsContract.buildDocumentUriUsingTree(tree, childId)
+        val info = arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE)
+        val exact = resolver.query(document, info, null, null, null)?.use {
+            it.moveToFirst() && it.getString(0) == childId && it.getString(1) == name &&
+                it.getString(2) != Document.MIME_TYPE_DIR && !it.moveToNext()
+        }
+        if (exact != true || MediaStore.getMediaUri(context, document) != filesUri(id)) {
+            throw ExportFailure("unconfirmed")
+        }
+        return document
     }
+
+    override fun verifyFinalDocument(id: Long, name: String) { finalDocument(id, name) }
+
+    override fun openFinalDocument(id: Long, name: String): InputStream =
+        resolver.openInputStream(finalDocument(id, name)) ?: throw ExportFailure("unconfirmed")
 }

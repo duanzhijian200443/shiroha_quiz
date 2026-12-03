@@ -76,11 +76,36 @@ final class _ScreenOperations implements BackupRestoreOperations {
   }
 }
 
+final class _PrivateCopy {
+  DirectoryBackupState? state;
+}
+
 final class _DirectorySelection implements BackupDirectoryExport {
+  _DirectorySelection([_PrivateCopy? copy]) : copy = copy ?? _PrivateCopy();
+  final _PrivateCopy copy;
   final selection = Completer<bool>();
   Completer<void>? publication;
+  bool failDelivery = false;
+  bool loseConfirmationReply = false;
   int picks = 0;
   bool closed = false;
+
+  @override
+  Future<DirectoryBackupState?> status() async => copy.state;
+
+  @override
+  Future<DirectoryBackupState> prepare(
+      String? retainedId,
+      Future<BackupExportSummary> Function(String path)
+          writeVerifiedPackage) async {
+    if (copy.state == null) {
+      await writeVerifiedPackage('synthetic-private-package');
+      copy.state = const DirectoryBackupState(
+          'original', DirectoryBackupStage.generated);
+    }
+    if (retainedId != null) expect(retainedId, copy.state!.id);
+    return copy.state!;
+  }
 
   @override
   Future<bool> select() {
@@ -89,12 +114,20 @@ final class _DirectorySelection implements BackupDirectoryExport {
   }
 
   @override
-  Future<BackupExportSummary> publish(
-    Future<BackupExportSummary> Function(String path) writeVerifiedPackage,
-  ) async {
-    final summary = await writeVerifiedPackage('synthetic-private-package');
+  Future<DirectoryBackupState> deliver() async {
+    copy.state = const DirectoryBackupState(
+        'original', DirectoryBackupStage.unconfirmed);
     await publication?.future;
-    return summary;
+    if (closed || failDelivery) {
+      throw const BackupException(BackupFailure.exportUnconfirmed);
+    }
+    copy.state = const DirectoryBackupState(
+        'original', DirectoryBackupStage.confirmed,
+        fileName: 'actual (1).shiroha');
+    if (loseConfirmationReply) {
+      throw const BackupException(BackupFailure.exportUnconfirmed);
+    }
+    return copy.state!;
   }
 
   @override
@@ -133,10 +166,12 @@ Widget _screen(
 }
 
 void main() {
-  testWidgets('one picker per tap sequence, cancel or unsupported can reselect',
+  testWidgets(
+      'generated, uncertain and confirmed states retain one copy through retry and recreation',
       (tester) async {
     final operations = _ScreenOperations();
-    var target = _DirectorySelection();
+    final disk = _PrivateCopy();
+    var target = _DirectorySelection(disk);
     final coordinator = BackupRestoreCoordinator(
       operations: operations,
       createDirectoryExport: () => target,
@@ -145,27 +180,48 @@ void main() {
     final button = find.byKey(const ValueKey('backup-export-button'));
     await tester.tap(button);
     await tester.tap(button);
+    await tester.pump();
     expect(target.picks, 1);
     expect(coordinator.isBusy, isFalse);
     target.selection.complete(false);
     await tester.pumpAndSettle();
-    expect(operations.exportCalls, 0);
+    expect(operations.exportCalls, 1);
+    expect(find.textContaining('备份已生成'), findsOneWidget);
     expect(target.closed, isTrue);
 
-    target = _DirectorySelection();
+    target = _DirectorySelection(disk);
     await tester.tap(button);
+    await tester.pump();
     target.selection.completeError(
-      const BackupException(BackupFailure.unsupportedExportDirectory),
-    );
+        const BackupException(BackupFailure.unsupportedExportDirectory));
     await tester.pumpAndSettle();
     expect(find.textContaining('请重新选择本机 Documents'), findsOneWidget);
-    expect(operations.exportCalls, 0);
-    target = _DirectorySelection();
+    expect(operations.exportCalls, 1);
+
+    target = _DirectorySelection(disk)..failDelivery = true;
+    await tester.tap(button);
+    target.selection.complete(true);
+    await tester.pumpAndSettle();
+    expect(find.text('另选目录重试导出'), findsOneWidget);
+    expect(find.textContaining('外部导出已确认'), findsNothing);
+    await tester
+        .pumpWidget(_screen(coordinator, key: const ValueKey('reopened')));
+    await tester.pumpAndSettle();
+    expect(find.text('另选目录重试导出'), findsOneWidget);
+    target = _DirectorySelection(disk);
     await tester.tap(button);
     target.selection.complete(true);
     await tester.pumpAndSettle();
     expect(operations.exportCalls, 1);
-    expect(find.textContaining('备份已导出'), findsOneWidget);
+    expect(find.text('外部导出已确认：actual (1).shiroha'), findsOneWidget);
+    expect(find.text('再次导出这份备份'), findsOneWidget);
+    target = _DirectorySelection(disk)..loseConfirmationReply = true;
+    await tester.tap(find.text('再次导出这份备份'));
+    target.selection.complete(true);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('外部导出已确认'), findsNothing);
+    expect(find.text('另选目录重试导出'), findsOneWidget);
+    expect(operations.exportCalls, 1);
   });
 
   testWidgets('disposing a picker ignores its late successful selection',
@@ -181,7 +237,8 @@ void main() {
     expect(target.closed, isTrue);
     target.selection.complete(true);
     await tester.pumpAndSettle();
-    expect(operations.exportCalls, 0);
+    expect(operations.exportCalls, 1);
+    expect(target.copy.state?.stage, DirectoryBackupStage.generated);
     expect(tester.takeException(), isNull);
   });
 
@@ -216,7 +273,8 @@ void main() {
     target.publication!.complete();
     await tester.pumpAndSettle();
     expect(find.text('home'), findsOneWidget);
-    expect(find.textContaining('备份已导出'), findsNothing);
+    expect(find.textContaining('外部导出已确认'), findsNothing);
+    expect(target.copy.state?.stage, DirectoryBackupStage.unconfirmed);
     expect(coordinator.isBusy, isFalse);
     expect(tester.takeException(), isNull);
   });

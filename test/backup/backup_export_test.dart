@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+import 'package:shiroha_quiz/application/backup/backup_contracts.dart';
 import 'package:shiroha_quiz/application/backup/backup_restore_coordinator.dart';
 import 'package:shiroha_quiz/application/backup/backup_restore_gate.dart';
 import 'package:shiroha_quiz/core/database/database_helper.dart';
@@ -243,65 +244,140 @@ void main() {
   });
 
   test(
-      'Android directory receives the verified B0 package under the original gate',
+      'Android keeps the verified B0 copy across cancellation, lost receipt and manual retry',
       () async {
     await populate(apiKeySentinel: 'SYNTHETIC_B0_KEY');
     final original = File(p.join(temp.path, 'source'))
       ..writeAsStringSync('abc123');
     await storage.copyIntoManagedStorage(
         externalPath: original.path, storageKey: 'library/file-1');
-
     const channel = MethodChannel('shiroha/backup_directory_export');
     final messenger =
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
-    final privateFile = File(p.join(temp.path, 'private', 'verified.shiroha'));
-    const publicName =
-        'shiroha_backup_00000000-0000-4000-8000-000000000001 (1).shiroha';
-    final publicFile = File(p.join(temp.path, publicName));
-    final calls = <String>[];
-    String? token;
+    const id = '00000000-0000-4000-8000-000000000001';
+    final privateFile = File(p.join(temp.path, 'private', '$id.shiroha'));
+    const nextId = '00000000-0000-4000-8000-000000000009';
+    final nextPrivateFile =
+        File(p.join(temp.path, 'private', '$nextId.shiroha'));
+    const first = 'shiroha_backup_00000000-0000-4000-8000-000000000002.shiroha';
+    const second =
+        'shiroha_backup_00000000-0000-4000-8000-000000000003 (1).shiroha';
+    var state = 'generated';
+    var sealed = false;
+    var picked = false;
+    var attempts = 0;
+    var preparations = 0;
+    final publishedNames = <String>[];
+    Map<String, Object?> view() => {
+          'id': id,
+          'state': state,
+          'name': state == 'confirmed' ? second : null
+        };
     messenger.setMockMethodCallHandler(channel, (call) async {
-      calls.add(call.method);
       final args = call.arguments as Map;
-      if (call.method == 'select') {
-        expect(BackupRestoreMutationGate.instance.isMaintenance, isFalse);
-        token = args['token'] as String;
-        return privateFile.path;
+      expect(args['profile'], 'development');
+      switch (call.method) {
+        case 'status':
+          return privateFile.existsSync() ? view() : null;
+        case 'reserve':
+          expect(BackupRestoreMutationGate.instance.isMaintenance, isTrue);
+          if (args['id'] == null && state == 'confirmed') {
+            return {
+              'id': nextId,
+              'state': 'generated',
+              'path': nextPrivateFile.path,
+              'exists': false,
+              'sealed': false,
+            };
+          }
+          if (privateFile.existsSync()) expect(args['id'], id);
+          return {
+            ...view(),
+            'path': privateFile.path,
+            'exists': privateFile.existsSync(),
+            'sealed': sealed
+          };
+        case 'prepared':
+          preparations++;
+          sealed = true;
+          return true;
+        case 'select':
+          expect(BackupRestoreMutationGate.instance.isMaintenance, isFalse);
+          return picked;
+        case 'publish':
+          final size = await privateFile.length();
+          expect(args.keys,
+              unorderedEquals(['token', 'size', 'requiredSpace', 'profile']));
+          expect(args['size'], size);
+          expect(args['requiredSpace'],
+              size + BackupFreeSpacePolicy.workingReserve(size));
+          state = 'unconfirmed';
+          final name = attempts++ == 0 ? first : second;
+          await privateFile.copy(p.join(temp.path, name));
+          publishedNames.add(name);
+          if (name == first) throw PlatformException(code: 'unconfirmed');
+          return name;
+        case 'confirm':
+          state = 'confirmed';
+          return view();
+        case 'close':
+          return null;
       }
-      expect(args['token'], token);
-      if (call.method == 'publish') {
-        expect(BackupRestoreMutationGate.instance.isMaintenance, isTrue);
-        final size = await privateFile.length();
-        expect(args.keys, unorderedEquals(['token', 'size', 'requiredSpace']));
-        expect(args['size'], size);
-        expect(args['requiredSpace'],
-            size + BackupFreeSpacePolicy.workingReserve(size));
-        await privateFile.copy(publicFile.path);
-        return publicName;
-      }
-      return null;
+      fail('unexpected native action');
     });
     addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
-    final coordinator = BackupRestoreCoordinator(
-      operations: runtime,
-      createDirectoryExport: AndroidBackupDirectoryExport.new,
-    );
-    final selection = coordinator.beginDirectoryExport()!;
-    try {
-      expect(await selection.select(), isTrue);
-      final summary = await selection.publish();
-      expect(summary.fileName, publicName);
-      expect(summary.fileCount, 1);
-    } finally {
-      await selection.close();
-    }
-    expect(calls, ['select', 'publish', 'close']);
-    expect(privateFile.parent.existsSync(), isFalse);
-
+    BackupRestoreCoordinator reopen() => BackupRestoreCoordinator(
+        operations: runtime,
+        createDirectoryExport: () =>
+            AndroidBackupDirectoryExport(profile: 'development'));
+    final generation = reopen().beginDirectoryExport()!;
+    expect(
+        (await generation.prepare(null)).stage, DirectoryBackupStage.generated);
+    expect(await generation.select(), isFalse);
+    await generation.close();
+    expect(publishedNames, isEmpty);
+    final bytes = await privateFile.readAsBytes();
+    // Any regeneration from LIVE would now fail B0's managed-file integrity check.
+    await storage.resolveManagedFile('library/file-1').delete();
+    picked = true;
+    final interrupted = reopen().beginDirectoryExport()!;
+    await interrupted.prepare(id);
+    expect(await interrupted.select(), isTrue);
+    await expectLater(
+        interrupted.deliver(),
+        throwsA(isA<BackupException>().having(
+            (e) => e.failure, 'failure', BackupFailure.exportUnconfirmed)));
+    await interrupted.close();
+    final resumedCoordinator = reopen();
+    final saved = await resumedCoordinator.retainedDirectoryBackup();
+    expect(saved?.id, id);
+    expect(saved?.stage, DirectoryBackupStage.unconfirmed);
+    expect(await privateFile.readAsBytes(), bytes);
+    final retry = resumedCoordinator.beginDirectoryExport()!;
+    await retry.prepare(saved!.id);
+    expect(await retry.select(), isTrue);
+    final delivered = await retry.deliver();
+    await retry.close();
+    expect(delivered.stage, DirectoryBackupStage.confirmed);
+    expect(delivered.fileName, second);
+    expect(preparations, 1);
+    expect(publishedNames, [first, second]);
+    expect(await File(p.join(temp.path, first)).readAsBytes(), bytes);
+    expect(await privateFile.readAsBytes(), bytes);
+    final fresh = reopen().beginDirectoryExport()!;
+    await expectLater(
+        fresh.prepare(null),
+        throwsA(isA<BackupException>().having(
+            (e) => e.failure, 'failure', BackupFailure.integrityMismatch)));
+    await fresh.close();
+    expect(nextPrivateFile.existsSync(), isFalse);
+    expect((await reopen().retainedDirectoryBackup())?.id, id);
+    expect(await privateFile.readAsBytes(), bytes);
+    expect(preparations, 1);
+    expect(publishedNames, [first, second]);
     final decoded = await BackupArchiveIo.extractAndValidate(
-      packagePath: publicFile.path,
-      stagingRoot: p.join(temp.path, 'verify'),
-    );
+        packagePath: p.join(temp.path, second),
+        stagingRoot: p.join(temp.path, 'verify'));
     expect(File(p.join(decoded.managedFilesRoot, 'file-1')).readAsStringSync(),
         'abc123');
     final db = await databaseFactory.openDatabase(decoded.databasePath);
@@ -314,19 +390,6 @@ void main() {
     final live = await DatabaseHelper.instance.database;
     expect(
         (await live.query('ai_engines')).single['api_key'], 'SYNTHETIC_B0_KEY');
-
-    calls.clear();
-    await storage.resolveManagedFile('library/file-1').delete();
-    final failed = coordinator.beginDirectoryExport()!;
-    try {
-      expect(await failed.select(), isTrue);
-      await expectLater(failed.publish(), throwsA(isA<BackupException>()));
-    } finally {
-      await failed.close();
-    }
-    expect(calls, ['select', 'close']);
-    expect(privateFile.parent.existsSync(), isFalse);
-    expect(publicFile.existsSync(), isTrue);
   });
 
   test('existing destination survives a verified sibling publish failure',

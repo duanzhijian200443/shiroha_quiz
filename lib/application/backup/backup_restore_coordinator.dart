@@ -10,8 +10,9 @@ import 'backup_restore_gate.dart';
 /// Presentation can select, publish or withdraw its own export. The private
 /// package path and exclusive B0 gate stay behind these actions.
 typedef BackupDirectoryExportRequest = ({
+  Future<DirectoryBackupState> Function(String? retainedId) prepare,
   Future<bool> Function() select,
-  Future<BackupExportSummary> Function() publish,
+  Future<DirectoryBackupState> Function() deliver,
   Future<void> Function() close,
 });
 
@@ -85,12 +86,23 @@ final class BackupRestoreCoordinator {
     return _export(() => _operations.exportTo(destinationPath));
   }
 
+  Future<DirectoryBackupState?> retainedDirectoryBackup() async =>
+      _createDirectoryExport?.call().status();
+
   BackupDirectoryExportRequest? beginDirectoryExport() {
     final target = _createDirectoryExport?.call();
     if (target == null) return null;
     return (
+      prepare: (id) => _runExclusive(
+            operationKind: TraceOperationKind.backupExport,
+            failFastQuiescence: true,
+            action: () => target.prepare(id, _operations.exportTo),
+          ),
       select: target.select,
-      publish: () => _export(() => target.publish(_operations.exportTo)),
+      deliver: () => _runExclusive(
+            operationKind: TraceOperationKind.backupExport,
+            action: target.deliver,
+          ),
       close: target.close,
     );
   }

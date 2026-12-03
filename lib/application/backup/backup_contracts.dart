@@ -22,13 +22,25 @@ final class BackupExportSummary {
   final int managedBytes;
 }
 
-/// One system directory selection. Only the adapter sees its temporary URI
-/// grant and private package location.
+enum DirectoryBackupStage { generated, unconfirmed, confirmed }
+
+final class DirectoryBackupState {
+  const DirectoryBackupState(this.id, this.stage, {this.fileName});
+  final String id;
+  final DirectoryBackupStage stage;
+  final String? fileName;
+}
+
+/// Private generation identity survives route and process recreation. Only
+/// the adapter sees the archive path or current tree grant.
 abstract interface class BackupDirectoryExport {
-  Future<bool> select();
-  Future<BackupExportSummary> publish(
+  Future<DirectoryBackupState?> status();
+  Future<DirectoryBackupState> prepare(
+    String? retainedId,
     Future<BackupExportSummary> Function(String path) writeVerifiedPackage,
   );
+  Future<bool> select();
+  Future<DirectoryBackupState> deliver();
   Future<void> close();
 }
 

@@ -293,8 +293,13 @@ void runShirohaQuiz({
       McpVnextWindowsAppRegistration? externalIntegration;
       AndroidAccessLifecycle? androidIntegration;
       final backupRestore = BackupRestoreCoordinator(
-        createDirectoryExport:
-            Platform.isAndroid ? AndroidBackupDirectoryExport.new : null,
+        createDirectoryExport: Platform.isAndroid
+            ? () => AndroidBackupDirectoryExport(
+                  profile: dataPaths == null
+                      ? appDataPaths.environment.directoryName
+                      : null,
+                )
+            : null,
         compositionReload: () => relaunchApp(),
         onRollbackFailed: BackupMaintenanceScreen.show,
         operations: BackupRestoreRuntime(

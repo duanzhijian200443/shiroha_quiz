@@ -40,16 +40,16 @@ internal interface PendingBackupStore {
     fun writeAndSync(id: Long, requiredSpace: Long, write: (OutputStream) -> Unit)
     fun openRead(id: Long): InputStream
     fun publish(id: Long, part: String, name: String)
-    fun discardPending(id: Long, part: String)
+    fun verifyFinalDocument(id: Long, name: String)
+    fun openFinalDocument(id: Long, name: String): InputStream
 }
 
-/** Cancel wins until the single provider update has been admitted. */
 internal class BackupExportLease {
     private val active = AtomicBoolean(true)
     fun cancel() { active.set(false) }
     fun check() { if (!active.get()) throw ExportFailure("canceled") }
-    fun beginCommit() {
-        if (!active.compareAndSet(true, false)) throw ExportFailure("canceled")
+    fun claimConfirmation() {
+        if (!active.compareAndSet(true, false)) throw ExportFailure("unconfirmed")
     }
 }
 
@@ -74,54 +74,60 @@ private fun measure(
 
 internal fun publishBackup(
     source: File, size: Long, requiredSpace: Long, store: PendingBackupStore,
-    lease: BackupExportLease,
+    lease: BackupExportLease, sealedDigest: String, startAttempt: () -> Unit,
 ): String {
     if (!source.isFile || size <= 0 || source.length() != size || requiredSpace < size) {
         throw ExportFailure("integrity")
     }
     lease.check()
+    val sourceDigest = source.inputStream().use { measure(it, size, lease) }
+    if (sourceDigest.joinToString("") { "%02x".format(it) } != sealedDigest) throw ExportFailure("integrity")
     store.verifySelection()
     val part = "shiroha-${UUID.randomUUID()}.part"
-    val id = store.insertPending(part)
-    var discard = true
-    fun checkPending() {
-        val row = store.inspect(id)
-        if (row == null || !row.isAt(store.directory) || !row.pending || row.name != part) {
-            throw ExportFailure("unsupportedDirectory")
-        }
-    }
+    // Persist uncertainty before the first externally observable mutation.
+    // Even an insert/update that throws can have affected the filesystem.
+    startAttempt()
     try {
+        lease.check()
+        val id = store.insertPending(part)
+        fun checkPending() {
+            val row = store.inspect(id)
+            if (row == null || !row.isAt(store.directory) || !row.pending || row.name != part) {
+                throw ExportFailure("unconfirmed")
+            }
+        }
         checkPending()
         var expected: ByteArray? = null
         store.writeAndSync(id, requiredSpace) { output ->
             expected = source.inputStream().use { measure(it, size, lease, output) }
         }
         val actual = store.openRead(id).use { measure(it, size, lease) }
-        if (!MessageDigest.isEqual(expected, actual)) throw ExportFailure("integrity")
+        if (!MessageDigest.isEqual(expected, sourceDigest) || !MessageDigest.isEqual(actual, sourceDigest)) {
+            throw ExportFailure("integrity")
+        }
         store.verifySelection()
         checkPending()
         val stem = "shiroha_backup_${UUID.randomUUID()}"
-        lease.beginCommit()
-        discard = false
-        try {
-            store.publish(id, part, "$stem.shiroha")
-        } catch (_: Exception) {
-            // An update may have committed before its reply was lost.
+        lease.check()
+        store.publish(id, part, "$stem.shiroha")
+        lease.check()
+        val row = store.inspect(id) ?: throw ExportFailure("unconfirmed")
+        if (!row.isAt(store.directory) || row.pending ||
+            !Regex("${Regex.escape(stem)}( \\([0-9]+\\))?\\.shiroha").matches(row.name)) {
+            throw ExportFailure("unconfirmed")
         }
-        val row = try { store.inspect(id) } catch (_: Exception) { null }
-        if (row != null && row.isAt(store.directory) && !row.pending &&
-            Regex("${Regex.escape(stem)}( \\([0-9]+\\))?\\.shiroha").matches(row.name)) {
-            return row.name
-        }
-        if (row != null && row.owned && row.pending && row.name == part) {
-            discard = true
-            throw ExportFailure("storage")
-        }
+        store.verifySelection()
+        store.verifyFinalDocument(id, row.name)
+        val delivered = store.openFinalDocument(id, row.name).use { measure(it, size, lease) }
+        if (!MessageDigest.isEqual(sourceDigest, delivered)) throw ExportFailure("unconfirmed")
+        store.verifySelection()
+        store.verifyFinalDocument(id, row.name)
+        if (store.inspect(id) != row) throw ExportFailure("unconfirmed")
+        lease.check()
+        return row.name
+    } catch (_: Exception) {
+        // Q/R can rename the filesystem entry before updating its MediaStore
+        // row. Neither a stale pending row nor a lost reply authorizes deletion.
         throw ExportFailure("unconfirmed")
-    } finally {
-        if (discard) {
-            // The provider predicate also requires this exact name, owner and pending state.
-            try { store.discardPending(id, part) } catch (_: Exception) { /* Pending items expire. */ }
-        }
     }
 }

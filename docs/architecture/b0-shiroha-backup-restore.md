@@ -677,6 +677,9 @@ consistent DB snapshot
 | atomic publish/rename to final .shiroha
 ```
 
+On Android the final package in this sequence is the private backup.
+External directory delivery follows the observation and retry rules below.
+
 - Export has **ZERO MUTATION** against live user data. Sanitization happens
   only on the snapshot copy.
 - Data committed after T0 may legitimately be absent from this snapshot.
@@ -686,51 +689,75 @@ consistent DB snapshot
 
 ### Android directory export
 
-An explicit export opens the system directory picker. The returned temporary
-read/write tree grant applies to that selection. On Android 11 and later,
-supported selections are the primary local volume's `Documents` directory and
-its subdirectories, and subdirectories of `Download`. Android 10 supports
-subdirectories of `Download` through the Downloads collection. An unsupported
-version or a provider, directory or permission that cannot prove these
-conditions produces a fixed safe error. This includes hidden and ambiguous
-path components that MediaStore could rewrite. The user can select again. Cancellation
-in the picker creates no package.
+Android first generates a complete B0 package in private, persistent storage.
+The existing exclusive snapshot, scrub, originals, storage reserve, archive
+validation and atomic rename in §5 apply to this private generation. The
+native adapter owns the installation's `noBackupFilesDir/shiroha-b0-export-v1`
+delivery directory. Its production and development profiles follow the
+composition's environment. System backup and device transfer exclude this
+directory. The portable archive contains business data from the original B0
+inventory. Delivery receipts, grants and retained copies stay outside it.
 
-The system ExternalStorageProvider must identify a writable directory, and
-`MediaStore.getMediaUri` must resolve that same directory to a primary-volume
-Files row. Android retains the tree and directory row ID for this operation.
-The normal B0 export writes and verifies the package in private temporary
-storage. Its original snapshot, scrub, resource checks and exclusive operation
-span generation and publication. The user's time in the picker precedes this
-exclusive operation.
+Each generation has an immutable random ID and archive. Its sealed SHA-256
+binds every later external attempt to the same bytes. Recovery after the
+private atomic rename and before sealing validates the complete B0 archive
+before adopting its digest. A fresh page or process reads the saved state.
+It creates no external file until the user explicitly selects a target.
+An unconfirmed or generated package can be delivered again without reading
+the current database or regenerating the snapshot. A confirmed copy remains
+available for another explicit export. A subsequently generated and sealed
+backup can retire an older confirmed private copy.
+The first access in the next app process can remove this profile's abandoned
+B0 temporary archive and receipt files. A completed archive survives even if
+the process stopped before its seal was recorded.
 
-The native publisher inserts its own randomly named `.part` row with
-`IS_PENDING=1`. It verifies owner, volume, relative path and parent row ID,
-checks free space on the opened destination descriptor including the §12
-reserve, streams the verified package, syncs and closes it, then reads it back
-to check length and SHA-256. It rechecks the original grant, directory and row
-before a single MediaStore update publishes an independent random `.shiroha`
-name and clears `IS_PENDING`. Existing files retain their identities. Success
-returns the published basename from the original row, including a system
-collision suffix when assigned.
+The system directory picker supplies a temporary read/write grant. Android
+11 and later accept selectable locations in the primary local Documents
+directory, including its root, and subdirectories of Download. Android 10
+accepts Download subdirectories. Other providers, versions, rewritten path
+components and unprovable tree identities produce a safe refusal. The user
+can select again. Cancelling the picker retains the private package.
 
-If the update reply is lost, its original row determines the outcome. A
-confirmed published row survives cleanup. An indeterminate outcome asks the
-user to check the chosen directory. Cleanup targets only the export's private
-cache and its own still-pending row. Android can expire pending rows after
-process death. On Android 10 the publisher sets a one-day expiry and clears
-it with publication. Later versions derive expiry from the pending state.
-Leaving the screen or destroying its Activity withdraws an
-uncommitted export. An already admitted commit is reconciled on its original
-row. Windows continues to use the selected save path and its sibling package
-replacement procedure.
+Each external attempt uses an independent random pending item and final name.
+The publisher validates the selected system external-storage tree, maps its
+directory to a MediaStore row, and checks the pending item's actual owner,
+primary volume, relative directory and parent row. It checks available space
+including the §12 reserve, streams, syncs, closes and reads back the item.
+After receiving the final-name/publication update receipt, it opens the actual
+final child through the original SAF tree. The child's document ID and actual
+basename, original MediaStore object, volume and exact parent must agree.
+The final bytes must match the private package's length and sealed SHA-256.
+A second identity check closes the observation. Another authorized writer
+can change external content after or during an attempt. Confirmation concerns
+only the bytes and identity actually observed at delivery.
 
-The platform contracts are the [system directory picker](https://developer.android.com/training/data-storage/shared/documents-files#grant-access-directory),
-[MediaStore URI conversion](https://developer.android.com/reference/android/provider/MediaStore#getMediaUri(android.content.Context,%20android.net.Uri))
+The durable delivery states are:
+
+- **Backup generated** — the private, atomically published B0 package exists.
+- **External export unconfirmed** — persisted before the first external
+  mutation. A lost provider receipt, interruption, cancellation during
+  external work, partial write, metadata ambiguity or incomplete/failing
+  final check leaves this state. The original package is available for manual
+  retry after checking the selected directory. The file may already exist.
+- **External export confirmed** — the actual external basename and the
+  original generation are recorded only after the original live caller has
+  received the completed final verification. A superseded or cancelled
+  attempt cannot acknowledge a different delivery.
+
+A retry creates a new object. It never opens an old external destination for
+replacement or deletes a possible previous delivery. Pending MediaStore rows
+can expire under the system's policy. Android 10 receives an explicit one-day
+pending expiry, cleared in the final-name update. The update's filesystem
+rename and MediaStore database write can fail independently. An old pending
+row does not establish that the final file is absent. Windows uses its
+existing selected-save-path sibling replacement and recovery procedure.
+
+Platform references include the [system directory picker](https://developer.android.com/training/data-storage/shared/documents-files#grant-access-directory),
+[document to MediaStore identity](https://developer.android.com/reference/android/provider/MediaStore#getMediaUri(android.content.Context,%20android.net.Uri))
 and [pending item ownership](https://developer.android.com/reference/android/provider/MediaStore.MediaColumns#IS_PENDING).
-The supported collection-specific renames use the platform implementations for
-[Android 10](https://android.googlesource.com/platform/packages/providers/MediaProvider/+/refs/tags/android-10.0.0_r47/src/com/android/providers/media/MediaProvider.java)
-and [Android 11](https://android.googlesource.com/platform/packages/providers/MediaProvider/+/refs/tags/android-11.0.0_r1/src/com/android/providers/media/MediaProvider.java).
+See the [Android 10](https://android.googlesource.com/platform/packages/providers/MediaProvider/+/refs/tags/android-10.0.0_r47/src/com/android/providers/media/MediaProvider.java)
+and [Android 11](https://android.googlesource.com/platform/packages/providers/MediaProvider/+/refs/tags/android-11.0.0_r1/src/com/android/providers/media/MediaProvider.java)
+MediaProvider publication implementations.
 
 ## 6. Manifest v1
 

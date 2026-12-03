@@ -42,12 +42,15 @@ class _BackupRestoreScreenState extends State<BackupRestoreScreen> {
   String? _packagePath;
   bool _fileOperationInFlight = false;
   BackupDirectoryExportRequest? _directoryExport;
+  DirectoryBackupState? _retained;
+  int _statusRead = 0;
 
   bool get _prepared => widget.backupRestore.preparedRestore != null;
 
   @override
   void initState() {
     super.initState();
+    unawaited(_refreshRetained());
     final prepared = widget.backupRestore.preparedRestore;
     if (prepared != null) {
       _preview = prepared.preview;
@@ -60,6 +63,8 @@ class _BackupRestoreScreenState extends State<BackupRestoreScreen> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.backupRestore != widget.backupRestore) {
       unawaited(_directoryExport?.close());
+      _retained = null;
+      unawaited(_refreshRetained());
       _preview = widget.backupRestore.preparedRestore?.preview;
       _packagePath = null;
       _message = null;
@@ -75,49 +80,92 @@ class _BackupRestoreScreenState extends State<BackupRestoreScreen> {
     super.dispose();
   }
 
-  Future<void> _export() async {
+  Future<void> _refreshRetained({String? uncertainId}) async {
+    final read = ++_statusRead;
+    final coordinator = widget.backupRestore;
+    try {
+      final retained = await coordinator.retainedDirectoryBackup();
+      if (mounted &&
+          read == _statusRead &&
+          coordinator == widget.backupRestore) {
+        setState(() => _retained =
+            retained != null && retained.id == uncertainId
+                ? DirectoryBackupState(
+                    retained.id, DirectoryBackupStage.unconfirmed)
+                : retained);
+      }
+    } on BackupException catch (e) {
+      if (mounted &&
+          read == _statusRead &&
+          coordinator == widget.backupRestore) {
+        _fail(e);
+      }
+    }
+  }
+
+  Future<void> _export({bool reuseConfirmed = false}) async {
     if (_fileOperationInFlight) return;
-    setState(() => _fileOperationInFlight = true);
+    ++_statusRead;
+    setState(() {
+      _fileOperationInFlight = true;
+      _message = null;
+    });
     final coordinator = widget.backupRestore;
     final directory = coordinator.beginDirectoryExport();
     _directoryExport = directory;
+    String? uncertainId;
+    bool current() =>
+        mounted &&
+        coordinator == widget.backupRestore &&
+        ModalRoute.of(context)?.isCurrent != false;
     try {
-      String? destination;
       if (directory != null) {
-        if (!await directory.select()) return;
+        final retained = _retained;
+        final requested =
+            retained?.stage == DirectoryBackupStage.confirmed && !reuseConfirmed
+                ? null
+                : retained?.id;
+        final ready = await directory.prepare(requested);
+        if (!current()) return;
+        setState(() => _retained = ready);
+        if (!await directory.select() || !current()) return;
+        final confirmed = await directory.deliver();
+        if (!current()) return;
+        setState(() {
+          _retained = confirmed;
+          _state = _BackupUiState.success;
+        });
       } else {
-        destination = await FilePicker.platform.saveFile(
+        final destination = await FilePicker.platform.saveFile(
           dialogTitle: '导出 Shiroha 备份',
           fileName: 'shiroha_backup.shiroha',
           type: FileType.custom,
           allowedExtensions: const <String>['shiroha'],
         );
-        if (destination == null) return;
+        if (destination == null || !current()) return;
+        setState(() => _state = _BackupUiState.exporting);
+        final summary = await coordinator.exportTo(destination);
+        if (!current()) return;
+        setState(() {
+          _state = _BackupUiState.success;
+          _message = '备份已导出：${summary.fileName}（${summary.fileCount} 个文件）';
+        });
       }
-      if (!mounted ||
-          coordinator != widget.backupRestore ||
-          ModalRoute.of(context)?.isCurrent == false) {
-        return;
-      }
-      setState(() {
-        _state = _BackupUiState.exporting;
-        _message = null;
-      });
-      final summary = directory != null
-          ? await directory.publish()
-          : await coordinator.exportTo(destination!);
-      if (!mounted || coordinator != widget.backupRestore) return;
-      setState(() {
-        _state = _BackupUiState.success;
-        _message = '备份已导出：${summary.fileName}（${summary.fileCount} 个文件）';
-      });
     } catch (error) {
-      if (!mounted || coordinator != widget.backupRestore) return;
-      _fail(error);
+      if (error is BackupException &&
+          error.failure == BackupFailure.exportUnconfirmed) {
+        uncertainId = _retained?.id;
+      }
+      if (current()) _fail(error);
     } finally {
       await directory?.close();
       _directoryExport = null;
-      if (mounted) setState(() => _fileOperationInFlight = false);
+      if (mounted && coordinator == widget.backupRestore) {
+        setState(() => _fileOperationInFlight = false);
+        if (directory != null) await _refreshRetained(uncertainId: uncertainId);
+      } else if (mounted) {
+        setState(() => _fileOperationInFlight = false);
+      }
     }
   }
 
@@ -246,7 +294,7 @@ class _BackupRestoreScreenState extends State<BackupRestoreScreen> {
       BackupFailure.unsupportedExportDirectory =>
         '请重新选择本机 Documents 目录或其子目录，或 Download 下的子目录。Android 10 仅支持 Download 子目录。',
       BackupFailure.unsupportedExportPlatform => '导出备份需要 Android 10 或更高版本',
-      BackupFailure.exportUnconfirmed => '未能确认导出结果，请先检查所选目录',
+      BackupFailure.exportUnconfirmed => '本次外部导出结果未确认。请先检查所选目录，可手动另存一份。',
       BackupFailure.rollbackFailed => '恢复失败，需要维护处理',
       BackupFailure.restoreBlocked => '恢复维护中，暂时无法操作',
       BackupFailure.restoreBusy => '已有备份/恢复任务正在进行',
@@ -364,12 +412,34 @@ class _BackupRestoreScreenState extends State<BackupRestoreScreen> {
                           ),
                         ),
                         const SizedBox(height: 14),
+                        if (_retained case final retained?) ...[
+                          Text(switch (retained.stage) {
+                            DirectoryBackupStage.generated =>
+                              '备份已生成，完整副本已保存在本机。',
+                            DirectoryBackupStage.unconfirmed =>
+                              '外部导出结果未确认。完整副本已保留，请先检查上次所选目录。',
+                            DirectoryBackupStage.confirmed =>
+                              '外部导出已确认：${retained.fileName}',
+                          }),
+                          const SizedBox(height: 8),
+                        ],
                         FilledButton.icon(
                           key: const ValueKey<String>('backup-export-button'),
                           onPressed: busy ? null : _export,
                           icon: const Icon(Icons.save_alt_outlined),
-                          label: const Text('导出全量备份 (.shiroha)'),
+                          label: Text(switch (_retained?.stage) {
+                            DirectoryBackupStage.generated => '选择目录导出此备份',
+                            DirectoryBackupStage.unconfirmed => '另选目录重试导出',
+                            DirectoryBackupStage.confirmed => '生成并导出新备份',
+                            null => '导出全量备份 (.shiroha)',
+                          }),
                         ),
+                        if (_retained?.stage == DirectoryBackupStage.confirmed)
+                          TextButton(
+                              onPressed: busy
+                                  ? null
+                                  : () => _export(reuseConfirmed: true),
+                              child: const Text('再次导出这份备份')),
                       ],
                     ),
                   ),

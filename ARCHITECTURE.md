@@ -1183,6 +1183,11 @@ platform no-backup directory through the dedicated Native adapter. This security
 state is not a second business data root and is excluded from B0/system transfer.
 Database, managed files, Proposal and learning data retain AppDataPaths ownership.
 
+Android B0 directory export retains its verified portable package and delivery
+receipt in a separate profile-specific native no-backup directory. The
+composition supplies the runtime environment. B0 §5 governs the private
+generation identity, manual retry and final external byte verification.
+
 ## 15. Review repair boundary
 
 Review-time AI repair has two explicit strategies. Structural question issues
