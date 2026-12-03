@@ -1,8 +1,9 @@
-import 'package:shiroha_quiz/application/content/content_asset_authority.dart';
-import 'package:shiroha_quiz/domain/assets/sourced_asset_ref.dart';
+import 'dart:io';
+
 import 'package:shiroha_quiz/domain/question/question_draft_v2.dart';
 import 'package:shiroha_quiz/domain/question/question_region.dart';
 import 'package:shiroha_quiz/domain/source/source_part.dart';
+import 'package:shiroha_quiz/services/file_library/managed_content_asset_store.dart';
 import 'package:shiroha_quiz/services/import_pipeline/adapters/ocr_source_document_adapter.dart';
 import 'package:shiroha_quiz/services/import_pipeline/adapters/ocr_question_region_bridge.dart';
 import 'package:shiroha_quiz/services/import_pipeline/ocr_rich_content_parser.dart';
@@ -16,7 +17,7 @@ import 'package:shiroha_quiz/services/import_pipeline/ocr_question_regionizer.da
 import 'package:shiroha_quiz/services/import_pipeline/ocr_typed_candidate.dart';
 import 'package:shiroha_quiz/services/import_pipeline/import_question_field_policy.dart';
 
-OcrTypedCandidateGateResult buildMathFixture(
+OcrDocument _mathDocument(
     {bool assets = false, List<String>? lines, bool singleBlock = false}) {
   final texts = lines ??
       [
@@ -29,7 +30,7 @@ OcrTypedCandidateGateResult buildMathFixture(
         '答案：A',
         r'解析：由 $x_n=1$ 可得 $$x_n^2=1$$，以及 \[x_n^3=1\]。'
       ];
-  final document = OcrDocument(
+  return OcrDocument(
       sourceName: 'synthetic.pdf',
       pages: [
         OcrPage(pageIndex: 1, blocks: [
@@ -65,6 +66,15 @@ OcrTypedCandidateGateResult buildMathFixture(
       markdown: '',
       rawResponses: const [],
       usage: const {});
+}
+
+OcrTypedCandidateGateResult buildMathFixture({
+  ManagedContentAssetStore? assetStore,
+  List<String>? lines,
+  bool singleBlock = false,
+}) {
+  final document = _mathDocument(
+      assets: assetStore != null, lines: lines, singleBlock: singleBlock);
   final regions = const OcrQuestionRegionizer().regionize(document).regions;
   final legacy = [
     for (final region in regions)
@@ -73,21 +83,24 @@ OcrTypedCandidateGateResult buildMathFixture(
           mode: ExplanationRetentionMode.allQuestionTypes)
   ];
   var id = 0;
-  final store = _Assets();
+  String nextId() =>
+      '11111111-1111-4111-8111-${(++id).toString().padLeft(12, '0')}';
   final batch = buildOcrTypedCandidateBatch(
       document: document,
       regions: regions,
       legacyQuestions: legacy,
-      assetStore: store,
+      assetStore: assetStore,
+      predeclaredSourceId: nextId(),
+      predeclaredAssetIds:
+          OcrSourceDocumentAdapter.assetIdsRequiringPredeclaration(document),
       explanationRetentionMode: ExplanationRetentionMode.allQuestionTypes,
-      uuidV4Factory: () =>
-          '11111111-1111-4111-8111-${(++id).toString().padLeft(12, '0')}');
+      uuidV4Factory: nextId);
   expect(batch.failure, isNull);
   return applyOcrTypedCandidateGate(
       batch: batch,
       finalQuestions: legacy,
       singleFile: true,
-      contentAssetAuthority: store);
+      contentAssetAuthority: assetStore);
 }
 
 void main() {
@@ -159,7 +172,8 @@ void main() {
   });
 
   test('five images and three tables coexist with production math', () {
-    final result = buildMathFixture(assets: true);
+    final store = _temporaryAssetStore();
+    final result = buildMathFixture(assetStore: store);
     expect(result.route, ImportStorageRoute.typedV2, reason: result.reason);
     final snapshot = const TypedReviewSnapshotCodec().decodeRequired(
         result.questions.single[TypedReviewSnapshotCodec.mapKey]);
@@ -172,6 +186,35 @@ void main() {
         {snapshot.draft.sourceRefs.first.sourceId});
     expect(nodes.whereType<TableNode>(), hasLength(3));
     expect(snapshot.draft.assetRefs, hasLength(5));
+    final expectedBytes = OcrImagePayload.fromDataUrl(_png)!.bytes;
+    for (final image in nodes.whereType<ImageNode>()) {
+      expect(
+          store.readAssetBytes(
+              sourceId: image.sourceId, localAssetId: image.localAssetId),
+          expectedBytes,
+          reason: image.localAssetId);
+    }
+  });
+
+  test('an undeclared image is unsupported and writes no bytes', () {
+    final document = _mathDocument(assets: true);
+    final declared =
+        OcrSourceDocumentAdapter.assetIdsRequiringPredeclaration(document);
+    expect(declared, {for (var i = 0; i < 5; i++) 'image_$i'});
+    final store = _temporaryAssetStore();
+    const sourceId = '11111111-1111-4111-8111-111111111111';
+    final source = OcrSourceDocumentAdapter(
+      assetStore: store,
+      predeclaredAssetIds: declared.difference({'image_4'}),
+    ).convert(document, sourceId: sourceId);
+    expect(
+        source.parts.whereType<SourceAssetPart>().map((p) => p.asset.assetId),
+        [for (var i = 0; i < 4; i++) 'image_$i']);
+    final rejected = source.parts.whereType<UnsupportedSourcePart>().single;
+    expect(rejected.sourceRef.start?.blockId, 'image_4');
+    expect(rejected.kindCode, 'ocr_image');
+    expect(store.readAssetBytes(sourceId: sourceId, localAssetId: 'image_4'),
+        isNull);
   });
   test('same-block UTF16 fields preserve math instances and choice semantics',
       () {
@@ -323,7 +366,7 @@ void main() {
       if (part == 3) explanation.write('推' * 125);
       parts.add(explanation.toString());
     }
-    final result = buildMathFixture(assets: true, lines: [
+    final result = buildMathFixture(assetStore: _temporaryAssetStore(), lines: [
       '三、解答题',
       '1. 求值。',
       '答案：1',
@@ -402,26 +445,8 @@ const _png = 'data:image/png;base64,'
     'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk'
     '+A8AAQUBAScY42YAAAAASUVORK5CYII=';
 
-class _Assets implements ContentAssetStore, ContentAssetAuthority {
-  final stored = <(String, String)>{};
-  @override
-  ContentAssetWriteResult storeBytesSync(
-      {required String sourceId,
-      required String localAssetId,
-      required List<int> bytes,
-      required String mimeType}) {
-    stored.add((sourceId, localAssetId));
-    return ContentAssetWriteResult(
-        storageKey: 'synthetic',
-        sha256: '0' * 64,
-        sizeBytes: bytes.length,
-        mimeType: mimeType,
-        created: true);
-  }
-
-  @override
-  bool isDurableAssetReady(SourcedAssetRef asset) =>
-      stored.contains((asset.sourceId, asset.asset.assetId));
-  @override
-  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+ManagedContentAssetStore _temporaryAssetStore() {
+  final root = Directory.systemTemp.createTempSync('ocr_math_assets_');
+  addTearDown(() => root.deleteSync(recursive: true));
+  return ManagedContentAssetStore(managedRoot: root);
 }

@@ -356,6 +356,7 @@
         'test/data/repositories/ai_engine_repository_s0_concurrency_test.dart',
         'test/data/credentials/secure_engine_credential_store_test.dart',
         'test/data/credentials/legacy_engine_credential_migrator_test.dart',
-        'test/data/persistence/engine_credential_store_test.dart'
+        'test/data/persistence/engine_credential_store_test.dart',
+        'test/services/import_pipeline/ocr_math_production_test.dart'
     )
 }
