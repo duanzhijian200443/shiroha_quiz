@@ -773,6 +773,13 @@ concurrent close and releases the B0 command before any Dart archive write.
 An unanswered reservation, an unqualified platform error, or a missing
 method after admission still requires the original drain.
 
+Activity or engine teardown retires the channel before unregistering its
+handler. A fresh reservation delivered to the retired handler from Flutter's
+queue receives a refusal for its token and profile before private storage
+access. Previously admitted work drains on the original owner. The retired
+handler can join that owner's drain, as can a replacement presenting the
+matching token and profile.
+
 Closing a directory export withdraws its original token from new native
 actions. A process-wide serial worker joins native work already admitted,
 including after Activity or Flutter engine replacement. The matching token

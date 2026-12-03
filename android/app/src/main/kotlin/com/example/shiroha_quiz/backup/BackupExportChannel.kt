@@ -31,6 +31,7 @@ internal class BackupExportChannel(
         val owners = mutableMapOf<String, Operation>()
     }
     private var active: Operation? = null
+    private var retired = false
 
     init { channel.setMethodCallHandler(this) }
 
@@ -41,10 +42,13 @@ internal class BackupExportChannel(
             result.error("canceled", null, null)
             return
         }
-        val op = active?.takeIf { it.token == token && it.profile == profile && !it.closing }
+        val op = active?.takeIf { !retired && it.token == token && it.profile == profile && !it.closing }
         try {
             when (call.method) {
-                "status" -> work(result, { packages(profile!!).list().map { it.projection() } })
+                "status" -> {
+                    if (retired) throw ExportFailure("canceled")
+                    work(result, { packages(profile!!).list().map { it.projection() } })
+                }
                 "reserve" -> reserve(call, result, token, profile!!)
                 "prepared" -> {
                     val retained = op?.retained ?: throw ExportFailure("canceled")
@@ -78,7 +82,9 @@ internal class BackupExportChannel(
                 }
                 "close" -> {
                     val owner = owners[token]
-                    if (owner != null && owner.profile != profile) throw ExportFailure("canceled")
+                    if (owner != null && (owner.profile != profile || (retired && owner.owner !== this))) {
+                        throw ExportFailure("canceled")
+                    }
                     drain(owner) { result.success(mapOf("token" to token, "profile" to profile, "drained" to true)) }
                 }
                 else -> result.notImplemented()
@@ -102,6 +108,7 @@ internal class BackupExportChannel(
         val requested: String?
         val replace: String?
         try {
+            if (retired) throw ExportFailure("canceled")
             if (Build.VERSION.SDK_INT < 29) throw ExportFailure("unsupportedPlatform")
             if (active != null) throw ExportFailure("busy")
             requested = call.argument("id")
@@ -159,7 +166,7 @@ internal class BackupExportChannel(
     }
 
     fun pickerResult(code: Int, resultCode: Int, data: Intent?) {
-        val op = active?.takeIf { it.code == code } ?: return
+        val op = active?.takeIf { !retired && it.code == code } ?: return
         val result = op.picker ?: return
         op.picker = null
         if (resultCode == Activity.RESULT_CANCELED) { result.success(false); return }
@@ -193,8 +200,15 @@ internal class BackupExportChannel(
     }
 
     fun dispose() {
-        channel.setMethodCallHandler(null)
-        active?.let { drain(it) {} }
+        // DartMessenger may already have posted a call with this handler.
+        // Both dispatch and Activity teardown run on the Android main thread.
+        if (retired) return
+        retired = true
+        try {
+            channel.setMethodCallHandler(null)
+        } finally {
+            active?.let { drain(it) {} }
+        }
     }
 
     private fun fail(result: MethodChannel.Result, error: Exception, proof: Map<String, String>? = null) {
