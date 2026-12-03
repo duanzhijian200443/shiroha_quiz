@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/services.dart';
@@ -17,6 +18,10 @@ final class AndroidBackupDirectoryExport implements BackupDirectoryExport {
   File? _package;
   String? _generation;
   bool _closed = false;
+  bool _reserved = false;
+  final _drained = Completer<void>();
+  Future<void>? _localPackageWork;
+  static final _pendingDrains = <String, AndroidBackupDirectoryExport>{};
 
   static DirectoryBackupState _state(Map<Object?, Object?> value) {
     final id = value['id'];
@@ -37,28 +42,54 @@ final class AndroidBackupDirectoryExport implements BackupDirectoryExport {
       throw const BackupException(BackupFailure.exportUnconfirmed);
     }
     return DirectoryBackupState(id, stage,
+        createdAtMillis: value['createdAt'] as int? ?? 0,
         fileName:
             stage == DirectoryBackupStage.confirmed ? name as String : null);
   }
 
   @override
-  Future<DirectoryBackupState?> status() async {
-    if (profile == null) return null;
-    final value = await _invoke<Map<Object?, Object?>>('status');
-    return value == null ? null : _state(value);
+  Future<List<DirectoryBackupState>> status() async {
+    if (profile == null) return const [];
+    // A recreated screen/engine can request the original idempotent fence
+    // again even if a previous close reply was itself lost.
+    final closing =
+        _pendingDrains.values.where((op) => op.profile == profile).toList();
+    await Future.wait(closing.map((op) => op.close()));
+    final value = await _invoke<List<Object?>>('status');
+    if (value == null) {
+      throw const BackupException(BackupFailure.storageUnavailable);
+    }
+    return [for (final item in value) _state(item as Map<Object?, Object?>)];
   }
 
   @override
   Future<DirectoryBackupState> prepare(
     String? retainedId,
+    Future<BackupExportSummary> Function(String path) writeVerifiedPackage, {
+    String? replaceId,
+  }) async {
+    try {
+      return await _prepare(retainedId, writeVerifiedPackage, replaceId);
+    } catch (_) {
+      if (_reserved) await close();
+      rethrow;
+    }
+  }
+
+  Future<DirectoryBackupState> _prepare(
+    String? retainedId,
     Future<BackupExportSummary> Function(String path) writeVerifiedPackage,
+    String? replaceId,
   ) async {
     if (_closed) throw const BackupException(BackupFailure.canceled);
     if (profile == null) {
       throw const BackupException(BackupFailure.storageUnavailable);
     }
-    final reservation =
-        await _invoke<Map<Object?, Object?>>('reserve', {'id': retainedId});
+    _reserved = true;
+    final reservation = await _reply<Map<Object?, Object?>>('reserve', {
+      'id': retainedId,
+      if (replaceId != null) 'replace': replaceId,
+    });
     if (_closed || reservation == null) {
       throw const BackupException(BackupFailure.canceled);
     }
@@ -70,23 +101,40 @@ final class AndroidBackupDirectoryExport implements BackupDirectoryExport {
     _generation = state.id;
     _package = file;
     try {
-      if (reservation['exists'] == false) {
-        await writeVerifiedPackage(file.path);
-      } else if (reservation['sealed'] != true) {
-        // Process death after B0's private atomic rename but before its digest
-        // receipt. Recover the same complete archive under the normal limits.
-        final manifest = await BackupArchiveIo.readManifestOnly(file.path);
-        await BackupFreeSpacePolicy.ensureAvailable(
-          probe: const PlatformDiskSpaceProbe(),
-          path: Directory.systemTemp.path,
-          durableBytes: manifest.totalDeclaredBytes,
-        );
-        await BackupArchiveIo.verifyPackage(
-            packagePath: file.path, manifest: manifest);
+      final local = Completer<void>();
+      _localPackageWork = local.future;
+      try {
+        if (reservation['exists'] == false) {
+          if (retainedId != null) {
+            throw const BackupException(BackupFailure.storageUnavailable);
+          }
+          await writeVerifiedPackage(reservation['buildPath'] as String);
+        } else if (retainedId == null) {
+          throw const BackupException(BackupFailure.storageUnavailable);
+        } else if (reservation['sealed'] != true) {
+          // Process death after B0's private atomic rename but before its digest
+          // receipt. Recover the same complete archive under the normal limits.
+          final manifest = await BackupArchiveIo.readManifestOnly(file.path);
+          await BackupFreeSpacePolicy.ensureAvailable(
+            probe: const PlatformDiskSpaceProbe(),
+            path: Directory.systemTemp.path,
+            durableBytes: manifest.totalDeclaredBytes,
+          );
+          await BackupArchiveIo.verifyPackage(
+              packagePath: file.path, manifest: manifest);
+        }
+      } finally {
+        local.complete();
+        _localPackageWork = null;
       }
       if (_closed) throw const BackupException(BackupFailure.canceled);
-      if (reservation['sealed'] != true) await _invoke<bool>('prepared');
-      return state;
+      if (reservation['sealed'] != true &&
+          await _reply<bool>('prepared') != true) {
+        throw const BackupException(BackupFailure.storageUnavailable);
+      }
+      return DirectoryBackupState(state.id, state.stage,
+          fileName: state.fileName,
+          createdAtMillis: (await file.lastModified()).millisecondsSinceEpoch);
     } on FileSystemException catch (e) {
       throw BackupException(const {28, 122}.contains(e.osError?.errorCode)
           ? BackupFailure.resourceLimitExceeded
@@ -96,16 +144,25 @@ final class AndroidBackupDirectoryExport implements BackupDirectoryExport {
 
   @override
   Future<bool> select() async =>
-      !_closed && await _invoke<bool>('select') == true && !_closed;
+      !_closed && await _reply<bool>('select') == true && !_closed;
 
   @override
   Future<DirectoryBackupState> deliver() async {
+    try {
+      return await _deliver();
+    } catch (_) {
+      if (_reserved) await close();
+      rethrow;
+    }
+  }
+
+  Future<DirectoryBackupState> _deliver() async {
     final file = _package;
     if (_closed || file == null) {
       throw const BackupException(BackupFailure.canceled);
     }
     final size = await file.length();
-    final name = await _invoke<String>('publish', {
+    final name = await _reply<String>('publish', {
       'size': size,
       'requiredSpace': size + BackupFreeSpacePolicy.workingReserve(size),
     });
@@ -114,7 +171,7 @@ final class AndroidBackupDirectoryExport implements BackupDirectoryExport {
     }
     // A native read-back receipt must reach this original live request before
     // its durable state can become confirmed.
-    final receipt = await _invoke<Map<Object?, Object?>>('confirm');
+    final receipt = await _reply<Map<Object?, Object?>>('confirm');
     if (_closed || receipt == null) {
       throw const BackupException(BackupFailure.exportUnconfirmed);
     }
@@ -125,6 +182,17 @@ final class AndroidBackupDirectoryExport implements BackupDirectoryExport {
       throw const BackupException(BackupFailure.exportUnconfirmed);
     }
     return confirmed;
+  }
+
+  Future<T?> _reply<T>(String method, [Map<String, Object?>? fields]) {
+    final interrupted = method == 'publish' || method == 'confirm'
+        ? BackupFailure.exportUnconfirmed
+        : BackupFailure.canceled;
+    if (_closed) throw BackupException(interrupted);
+    return Future.any<T?>([
+      _invoke<T>(method, fields),
+      _drained.future.then<T?>((_) => throw BackupException(interrupted)),
+    ]);
   }
 
   Future<T?> _invoke<T>(String method, [Map<String, Object?>? fields]) async {
@@ -139,6 +207,7 @@ final class AndroidBackupDirectoryExport implements BackupDirectoryExport {
         'integrity' => BackupFailure.integrityMismatch,
         'unconfirmed' => BackupFailure.exportUnconfirmed,
         'busy' => BackupFailure.restoreBusy,
+        'retentionFull' => BackupFailure.exportRetentionFull,
         'canceled' => BackupFailure.canceled,
         _ => method == 'publish' || method == 'confirm'
             ? BackupFailure.exportUnconfirmed
@@ -153,12 +222,29 @@ final class AndroidBackupDirectoryExport implements BackupDirectoryExport {
 
   @override
   Future<void> close() async {
-    if (_closed) return;
     _closed = true;
+    if (!_reserved || _drained.isCompleted) return;
+    _pendingDrains[_token] = this;
+    unawaited(_probeDrain());
+    await _drained.future;
+  }
+
+  Future<void> _probeDrain() async {
+    await _localPackageWork;
+    if (_drained.isCompleted) return;
     try {
-      await _invoke<void>('close');
+      final proof = await _invoke<Object?>('close');
+      if (proof is Map &&
+          proof['token'] == _token &&
+          proof['profile'] == profile &&
+          proof['drained'] == true &&
+          !_drained.isCompleted) {
+        _pendingDrains.remove(_token);
+        _drained.complete();
+      }
     } on BackupException {
-      // Activity teardown revokes the temporary operation. The private package survives.
+      // Absence of a reply cannot release an outstanding native writer.
+      // Reopening or closing again requests another fence for this token.
     }
   }
 }

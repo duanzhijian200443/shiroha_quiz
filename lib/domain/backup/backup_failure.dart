@@ -15,6 +15,7 @@ enum BackupFailure {
   storageUnavailable,
   unsupportedExportDirectory,
   unsupportedExportPlatform,
+  exportRetentionFull,
   exportUnconfirmed,
   restoreBusy,
   rollbackFailed,

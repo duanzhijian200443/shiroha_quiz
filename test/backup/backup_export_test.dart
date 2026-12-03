@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/services.dart';
@@ -8,6 +9,9 @@ import 'package:shiroha_quiz/application/backup/backup_contracts.dart';
 import 'package:shiroha_quiz/application/backup/backup_restore_coordinator.dart';
 import 'package:shiroha_quiz/application/backup/backup_restore_gate.dart';
 import 'package:shiroha_quiz/core/database/database_helper.dart';
+import 'package:shiroha_quiz/core/observability/log_record.dart';
+import 'package:shiroha_quiz/core/observability/log_writer.dart';
+import 'package:shiroha_quiz/core/observability/trace_context.dart';
 import 'package:shiroha_quiz/data/repositories/backup_database_authority.dart';
 import 'package:shiroha_quiz/data/repositories/backup_snapshot_repository.dart';
 import 'package:shiroha_quiz/domain/backup/backup_failure.dart';
@@ -34,6 +38,137 @@ final class _PublishFailureFaults extends BackupFaultInjector {
   Future<void> beforeExportPublish() async {
     observedVerifiedSibling = File(expectedTempPath).existsSync();
     throw StateError('synthetic publish failure');
+  }
+}
+
+final class _PrivateArchive {
+  _PrivateArchive(this.id, Directory root)
+      : file = File(p.join(root.path, '$id.shiroha')),
+        candidate = File(p.join(root.path, '$id.building'));
+  final String id;
+  final File file;
+  final File candidate;
+  String stage = 'generated';
+  String? name;
+  Map<String, Object?> get view =>
+      {'id': id, 'state': stage, 'name': name, 'createdAt': 42};
+}
+
+final class _HeldPrivateWriter extends BackupFaultInjector {
+  final entered = Completer<void>();
+  final finish = Completer<void>();
+  @override
+  Future<void> beforeExportPublish() async {
+    entered.complete();
+    await finish.future;
+  }
+}
+
+final class _DirectoryPlatform {
+  _DirectoryPlatform(this.root);
+  final Directory root;
+  final archives = <String, _PrivateArchive>{};
+  final owners = <String, _PrivateArchive>{};
+  final replacements = <String, String>{};
+  final documents = <String>[];
+  final confirms = <String>[];
+  int created = 0;
+  int reserved = 0;
+  bool pick = true;
+  bool failPublish = false;
+  Completer<String>? withheldPublish;
+  Completer<void>? enteredPublish;
+  Completer<void>? allowDrain;
+  Completer<void>? enteredDrain;
+  Completer<void>? wrongProof;
+  int closeCalls = 0;
+
+  String id(int value) =>
+      '00000000-0000-4000-8000-${value.toString().padLeft(12, '0')}';
+
+  Future<Object?> handle(MethodCall call) async {
+    final args = call.arguments as Map;
+    final token = args['token'] as String;
+    expect(args['profile'], 'development');
+    switch (call.method) {
+      case 'status':
+        return [for (final archive in archives.values) archive.view];
+      case 'reserve':
+        expect(BackupRestoreMutationGate.instance.isMaintenance, isTrue);
+        reserved++;
+        final requested = args['id'];
+        final archive = requested == null
+            ? _PrivateArchive(id(++created), root)
+            : archives[requested]!;
+        owners[token] = archive;
+        if (args['replace'] case final String oldId) {
+          replacements[token] = oldId;
+        }
+        return {
+          ...archive.view,
+          'path': archive.file.path,
+          'buildPath': archive.candidate.path,
+          'exists': archive.file.existsSync(),
+          'sealed': archive.file.existsSync()
+        };
+      case 'prepared':
+        final archive = owners[token]!;
+        await archive.candidate.rename(archive.file.path);
+        archives[archive.id] = archive;
+        if (replacements[token] case final String oldId) {
+          await archives.remove(oldId)!.file.delete();
+        }
+        return true;
+      case 'select':
+        expect(BackupRestoreMutationGate.instance.isMaintenance, isFalse);
+        return pick;
+      case 'publish':
+        final archive = owners[token]!;
+        final size = await archive.file.length();
+        expect(args.keys,
+            unorderedEquals(['token', 'size', 'requiredSpace', 'profile']));
+        expect(args['size'], size);
+        expect(args['requiredSpace'],
+            size + BackupFreeSpacePolicy.workingReserve(size));
+        archive.stage = 'unconfirmed';
+        final name = 'shiroha_backup_${id(documents.length + 100)} (1).shiroha';
+        documents.add(name);
+        await archive.file.copy(p.join(root.path, name));
+        if (enteredPublish case final entered?) {
+          enteredPublish = null;
+          entered.complete();
+        }
+        final held = withheldPublish;
+        if (held != null) return held.future;
+        if (failPublish) throw PlatformException(code: 'unconfirmed');
+        return name;
+      case 'confirm':
+        final archive = owners[token]!;
+        confirms.add(token);
+        archive.stage = 'confirmed';
+        archive.name = documents.last;
+        return archive.view;
+      case 'close':
+        closeCalls++;
+        if (enteredDrain case final entered?) {
+          enteredDrain = null;
+          entered.complete();
+        }
+        final fence = allowDrain;
+        if (fence != null) await fence.future;
+        owners.remove(token);
+        if (wrongProof case final mismatched?) {
+          wrongProof = null;
+          mismatched.complete();
+          return {
+            'token': 'wrong-owner',
+            'profile': 'development',
+            'drained': true
+          };
+        }
+        return {'token': token, 'profile': 'development', 'drained': true};
+    }
+    fail('unexpected native action');
   }
 }
 
@@ -243,153 +378,227 @@ void main() {
     expect(liveEngine['api_key'], apiKeySentinel);
   });
 
+  const directoryChannel = MethodChannel('shiroha/backup_directory_export');
+  _DirectoryPlatform platform() {
+    final backend = _DirectoryPlatform(temp);
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(directoryChannel, backend.handle);
+    addTearDown(
+        () => messenger.setMockMethodCallHandler(directoryChannel, null));
+    return backend;
+  }
+
+  BackupRestoreCoordinator android() => BackupRestoreCoordinator(
+      operations: runtime,
+      createDirectoryExport: () =>
+          AndroidBackupDirectoryExport(profile: 'development'));
+
   test(
-      'Android keeps the verified B0 copy across cancellation, lost receipt and manual retry',
+      'new snapshots preserve distinct LIVE contents and exact manual retry with safe OBS evidence',
       () async {
     await populate(apiKeySentinel: 'SYNTHETIC_B0_KEY');
     final original = File(p.join(temp.path, 'source'))
       ..writeAsStringSync('abc123');
     await storage.copyIntoManagedStorage(
         externalPath: original.path, storageKey: 'library/file-1');
-    const channel = MethodChannel('shiroha/backup_directory_export');
-    final messenger =
-        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
-    const id = '00000000-0000-4000-8000-000000000001';
-    final privateFile = File(p.join(temp.path, 'private', '$id.shiroha'));
-    const nextId = '00000000-0000-4000-8000-000000000009';
-    final nextPrivateFile =
-        File(p.join(temp.path, 'private', '$nextId.shiroha'));
-    const first = 'shiroha_backup_00000000-0000-4000-8000-000000000002.shiroha';
-    const second =
-        'shiroha_backup_00000000-0000-4000-8000-000000000003 (1).shiroha';
-    var state = 'generated';
-    var sealed = false;
-    var picked = false;
-    var attempts = 0;
-    var preparations = 0;
-    final publishedNames = <String>[];
-    Map<String, Object?> view() => {
-          'id': id,
-          'state': state,
-          'name': state == 'confirmed' ? second : null
-        };
-    messenger.setMockMethodCallHandler(channel, (call) async {
-      final args = call.arguments as Map;
-      expect(args['profile'], 'development');
-      switch (call.method) {
-        case 'status':
-          return privateFile.existsSync() ? view() : null;
-        case 'reserve':
-          expect(BackupRestoreMutationGate.instance.isMaintenance, isTrue);
-          if (args['id'] == null && state == 'confirmed') {
-            return {
-              'id': nextId,
-              'state': 'generated',
-              'path': nextPrivateFile.path,
-              'exists': false,
-              'sealed': false,
-            };
-          }
-          if (privateFile.existsSync()) expect(args['id'], id);
-          return {
-            ...view(),
-            'path': privateFile.path,
-            'exists': privateFile.existsSync(),
-            'sealed': sealed
-          };
-        case 'prepared':
-          preparations++;
-          sealed = true;
-          return true;
-        case 'select':
-          expect(BackupRestoreMutationGate.instance.isMaintenance, isFalse);
-          return picked;
-        case 'publish':
-          final size = await privateFile.length();
-          expect(args.keys,
-              unorderedEquals(['token', 'size', 'requiredSpace', 'profile']));
-          expect(args['size'], size);
-          expect(args['requiredSpace'],
-              size + BackupFreeSpacePolicy.workingReserve(size));
-          state = 'unconfirmed';
-          final name = attempts++ == 0 ? first : second;
-          await privateFile.copy(p.join(temp.path, name));
-          publishedNames.add(name);
-          if (name == first) throw PlatformException(code: 'unconfirmed');
-          return name;
-        case 'confirm':
-          state = 'confirmed';
-          return view();
-        case 'close':
-          return null;
+    final backend = platform();
+    final logs = <LogRecord>[];
+    LogWriter.setRecordHandler(logs.add);
+    addTearDown(() => LogWriter.setRecordHandler(null));
+    final coordinator = android();
+    final first = coordinator.beginDirectoryExport()!;
+    final old = await first.prepare(null);
+    backend.pick = false;
+    expect(await first.select(), isFalse);
+    await first.close();
+    final oldFile = backend.archives[old.id]!.file;
+    final oldBytes = await oldFile.readAsBytes();
+    final live = await DatabaseHelper.instance.database;
+    await live.update('ai_engines', {'name': 'changed-live-name'},
+        where: 'id = ?', whereArgs: ['engine-1']);
+
+    final second = coordinator.beginDirectoryExport()!;
+    final recent = await second.prepare(null);
+    await second.close();
+    expect(recent.id, isNot(old.id));
+    expect((await android().retainedDirectoryBackups()).map((e) => e.id),
+        [old.id, recent.id]);
+    final newFile = backend.archives[recent.id]!.file;
+    final newBytes = await newFile.readAsBytes();
+    expect(newBytes, isNot(oldBytes));
+    for (final item in [(oldFile, 'engine'), (newFile, 'changed-live-name')]) {
+      final decoded = await BackupArchiveIo.extractAndValidate(
+          packagePath: item.$1.path,
+          stagingRoot: p.join(temp.path, 'checked-${item.$2}'));
+      expect(
+          File(p.join(decoded.managedFilesRoot, 'file-1')).readAsStringSync(),
+          'abc123');
+      final db = await databaseFactory.openDatabase(decoded.databasePath);
+      try {
+        final row = (await db.query('ai_engines')).single;
+        expect(row['name'], item.$2);
+        expect(row['api_key'], '');
+        expect(await db.query('import_tasks'), isEmpty);
+      } finally {
+        await db.close();
       }
-      fail('unexpected native action');
-    });
-    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
-    BackupRestoreCoordinator reopen() => BackupRestoreCoordinator(
-        operations: runtime,
-        createDirectoryExport: () =>
-            AndroidBackupDirectoryExport(profile: 'development'));
-    final generation = reopen().beginDirectoryExport()!;
+    }
     expect(
-        (await generation.prepare(null)).stage, DirectoryBackupStage.generated);
-    expect(await generation.select(), isFalse);
-    await generation.close();
-    expect(publishedNames, isEmpty);
-    final bytes = await privateFile.readAsBytes();
-    // Any regeneration from LIVE would now fail B0's managed-file integrity check.
+        (await live.query('ai_engines')).single['api_key'], 'SYNTHETIC_B0_KEY');
+
+    // A failed fresh snapshot at capacity must leave both earlier generations intact.
     await storage.resolveManagedFile('library/file-1').delete();
-    picked = true;
-    final interrupted = reopen().beginDirectoryExport()!;
-    await interrupted.prepare(id);
+    final failed = coordinator.beginDirectoryExport()!;
+    await expectLater(
+        failed.prepare(null, replaceId: recent.id),
+        throwsA(isA<BackupException>().having(
+            (e) => e.failure, 'failure', BackupFailure.integrityMismatch)));
+    await failed.close();
+    expect(await oldFile.readAsBytes(), oldBytes);
+    expect(await newFile.readAsBytes(), newBytes);
+    backend.pick = true;
+    backend.failPublish = true;
+    final interrupted = coordinator.beginDirectoryExport()!;
+    await interrupted.prepare(old.id);
     expect(await interrupted.select(), isTrue);
     await expectLater(
         interrupted.deliver(),
         throwsA(isA<BackupException>().having(
             (e) => e.failure, 'failure', BackupFailure.exportUnconfirmed)));
     await interrupted.close();
-    final resumedCoordinator = reopen();
-    final saved = await resumedCoordinator.retainedDirectoryBackup();
-    expect(saved?.id, id);
-    expect(saved?.stage, DirectoryBackupStage.unconfirmed);
-    expect(await privateFile.readAsBytes(), bytes);
-    final retry = resumedCoordinator.beginDirectoryExport()!;
-    await retry.prepare(saved!.id);
+    expect((await android().retainedDirectoryBackups()).first.stage,
+        DirectoryBackupStage.unconfirmed);
+    backend.failPublish = false;
+    final retry = android().beginDirectoryExport()!;
+    await retry.prepare(old.id);
     expect(await retry.select(), isTrue);
-    final delivered = await retry.deliver();
+    final verified = await retry.deliver();
     await retry.close();
-    expect(delivered.stage, DirectoryBackupStage.confirmed);
-    expect(delivered.fileName, second);
-    expect(preparations, 1);
-    expect(publishedNames, [first, second]);
-    expect(await File(p.join(temp.path, first)).readAsBytes(), bytes);
-    expect(await privateFile.readAsBytes(), bytes);
-    final fresh = reopen().beginDirectoryExport()!;
-    await expectLater(
-        fresh.prepare(null),
-        throwsA(isA<BackupException>().having(
-            (e) => e.failure, 'failure', BackupFailure.integrityMismatch)));
-    await fresh.close();
-    expect(nextPrivateFile.existsSync(), isFalse);
-    expect((await reopen().retainedDirectoryBackup())?.id, id);
-    expect(await privateFile.readAsBytes(), bytes);
-    expect(preparations, 1);
-    expect(publishedNames, [first, second]);
-    final decoded = await BackupArchiveIo.extractAndValidate(
-        packagePath: p.join(temp.path, second),
-        stagingRoot: p.join(temp.path, 'verify'));
-    expect(File(p.join(decoded.managedFilesRoot, 'file-1')).readAsStringSync(),
-        'abc123');
-    final db = await databaseFactory.openDatabase(decoded.databasePath);
-    try {
-      expect((await db.query('ai_engines')).single['api_key'], '');
-      expect(await db.query('import_tasks'), isEmpty);
-    } finally {
-      await db.close();
+    expect(backend.documents.toSet().length, 2);
+    expect(verified.fileName, backend.documents.last);
+    for (final name in backend.documents) {
+      expect(await File(p.join(temp.path, name)).readAsBytes(), oldBytes);
     }
-    final live = await DatabaseHelper.instance.database;
+    final records = logs.where((r) => r.module == 'Backup').toList();
+    expect(records.map((r) => r.data['stage']), [
+      'private_generated',
+      'private_generated',
+      'private_prepare',
+      'private_reused',
+      'external_unconfirmed',
+      'private_reused',
+      'external_confirmed'
+    ]);
+    expect(records.first.data['fileCount'], 1);
+    expect(records.first.data['byteCount'], isA<int>());
     expect(
-        (await live.query('ai_engines')).single['api_key'], 'SYNTHETIC_B0_KEY');
+        records
+            .where((r) => r.data['stage'] == 'external_unconfirmed')
+            .single
+            .data['failureCode'],
+        'exportUnconfirmed');
+    for (final record in records) {
+      expect(record.operationKind, TraceOperationKind.backupExport);
+      expect(record.correlationId, startsWith('OBS-'));
+      expect(
+          record.data.keys,
+          everyElement(isIn(
+              ['stage', 'status', 'fileCount', 'byteCount', 'failureCode'])));
+      final wire = record.toJson().toString();
+      for (final secret in [
+        temp.path,
+        old.id,
+        recent.id,
+        'SYNTHETIC_B0_KEY',
+        'changed-live-name',
+        'content://',
+        ...backend.documents
+      ]) {
+        expect(wire, isNot(contains(secret)));
+      }
+    }
+  });
+
+  test(
+      'a token-bound native drain releases a withheld delivery and isolates late replies',
+      () async {
+    final backend = platform();
+    final coordinator = android();
+    final first = coordinator.beginDirectoryExport()!;
+    final selected = await first.prepare(null);
+    expect(await first.select(), isTrue);
+    final withheld = backend.withheldPublish = Completer<String>();
+    final entered = backend.enteredPublish = Completer<void>();
+    final blocked = expectLater(
+        first.deliver(),
+        throwsA(isA<BackupException>().having(
+            (e) => e.failure, 'failure', BackupFailure.exportUnconfirmed)));
+    await entered.future;
+    final oldName = backend.documents.single;
+    final drain = backend.allowDrain = Completer<void>();
+    final reached = backend.enteredDrain = Completer<void>();
+    final wrong = backend.wrongProof = Completer<void>();
+    final closing = first.close();
+    await reached.future;
+    expect(coordinator.isBusy, isTrue);
+    await expectLater(
+        coordinator.inspectPackage(backend.archives[selected.id]!.file.path),
+        throwsA(isA<BackupException>()
+            .having((e) => e.failure, 'failure', BackupFailure.restoreBusy)));
+    drain.complete();
+    await wrong.future;
+    await Future<void>.delayed(Duration.zero);
+    expect(coordinator.isBusy, isTrue);
+    // Reopen independently rejoins the original token on the current channel.
+    final reopening = coordinator.retainedDirectoryBackups();
+    await closing;
+    await blocked;
+    await reopening;
+    expect(withheld.isCompleted, isFalse);
+    expect(coordinator.isBusy, isFalse);
+    final saved = (await coordinator.retainedDirectoryBackups()).single;
+    expect(saved.stage, DirectoryBackupStage.unconfirmed);
+    await coordinator.inspectPackage(backend.archives[selected.id]!.file.path);
+    backend.withheldPublish = null;
+    final retry = coordinator.beginDirectoryExport()!;
+    await retry.prepare(saved.id);
+    expect(await retry.select(), isTrue);
+    expect((await retry.deliver()).fileName, isNot(oldName));
+    await retry.close();
+    withheld.complete(oldName);
+    await Future<void>.delayed(Duration.zero);
+    expect(backend.confirms, hasLength(1));
+    expect((await coordinator.retainedDirectoryBackups()).single.fileName,
+        backend.documents.last);
+    expect(coordinator.isBusy, isFalse);
+  });
+
+  test('closing a request waits for its admitted private B0 writer', () async {
+    final backend = platform();
+    final writer = _HeldPrivateWriter();
+    final coordinator = BackupRestoreCoordinator(
+      operations: buildRuntime(faultInjector: writer),
+      createDirectoryExport: () =>
+          AndroidBackupDirectoryExport(profile: 'development'),
+    );
+    final request = coordinator.beginDirectoryExport()!;
+    final preparing = expectLater(
+        request.prepare(null),
+        throwsA(isA<BackupException>()
+            .having((e) => e.failure, 'failure', BackupFailure.canceled)));
+    await writer.entered.future;
+    final closing = request.close();
+    await Future<void>.delayed(Duration.zero);
+    expect(backend.closeCalls, 0);
+    expect(coordinator.isBusy, isTrue);
+    expect(BackupRestoreMutationGate.instance.isMaintenance, isTrue);
+    writer.finish.complete();
+    await closing;
+    await preparing;
+    expect(coordinator.isBusy, isFalse);
+    expect(backend.archives, isEmpty);
+    expect(backend.documents, isEmpty);
   });
 
   test('existing destination survives a verified sibling publish failure',

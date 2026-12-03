@@ -6,7 +6,10 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.nio.file.Files
+import java.security.MessageDigest
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 private class MemoryStore(private val fault: String = "", private val cancel: () -> Unit = {},
     sdk: Int = 30, private val rowId: Long = 19,
@@ -88,7 +91,40 @@ private fun reject(code: String, run: () -> Unit) {
     check((runCatching(run).exceptionOrNull() as? ExportFailure)?.code == code)
 }
 
+private fun interruptedReplacement(published: Boolean, corrupt: Boolean = false) {
+    val root = Files.createTempDirectory("b0-private-switch-").toFile()
+    try {
+        val old = UUID.randomUUID().toString()
+        val keep = UUID.randomUUID().toString()
+        val fresh = UUID.randomUUID().toString()
+        root.resolve("$old.shiroha").writeText("old")
+        root.resolve("$keep.shiroha").writeText("keep")
+        val bytes = "new verified package".toByteArray()
+        val sha = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+        root.resolve("$fresh.sha256").writeText(sha)
+        val newFile = root.resolve(if (published) "$fresh.shiroha" else "$fresh.building")
+        newFile.writeBytes(if (corrupt) "corrupt".toByteArray() else bytes)
+        root.resolve("replacement").writeText("$fresh $old")
+        val recovered = RetainedBackupStore(root)
+        if (corrupt) {
+            check(recovered.list().map { it.id }.toSet() == setOf(old, keep))
+            val token = UUID.randomUUID().toString()
+            check(recovered.reserve(old, token).file.readText() == "old")
+            recovered.release(token)
+            check(root.resolve("$old.shiroha").readText() == "old")
+        } else {
+            val ids = recovered.list().map { it.id }.toSet()
+            check(ids == if (published) setOf(fresh, keep) else setOf(old, keep))
+            check(!root.resolve("replacement").exists())
+        }
+        check(root.resolve("$keep.shiroha").readText() == "keep")
+    } finally { root.listFiles()?.forEach { it.delete() }; root.delete() }
+}
+
 fun main() {
+    interruptedReplacement(false)
+    interruptedReplacement(true)
+    interruptedReplacement(true, corrupt = true)
     check(selectedRelativePath("primary:Download/A", 29) == "Download/A/")
     check(selectedRelativePath("primary:Documents", 30) == "Documents/")
     check(selectedRelativePath("primary:Documents/学习资料/B", 36) == "Documents/学习资料/B/")
@@ -108,17 +144,24 @@ fun main() {
         check(!partial.exists() && foreign.exists())
         val source = original.file
         val bytes = ByteArray(155_311) { (it * 3).toByte() }
-        source.writeBytes(bytes)
-        retained.seal(original)
-        retained.release(original, token)
-        check(RetainedBackupStore(root).latest()?.state == "generated")
+        original.candidate.writeBytes(bytes)
+        retained.seal(original, token, true) {}
+        retained.release(token)
+        check(RetainedBackupStore(root).list().single().state == "generated")
+        val second = retained.reserve(null, token)
+        check(second.id != original.id)
+        second.candidate.writeText("new live snapshot")
+        retained.seal(second, token, true) {}
+        retained.release(token)
+        check(retained.list().size == 2 && source.readBytes().contentEquals(bytes))
+        reject("retentionFull") { retained.reserve(null, token) }
         val digest = retained.digest(original.id)
         fun run(store: MemoryStore, lease: BackupExportLease = BackupExportLease()): String {
-            val own = retained.reserve(original.id, token)
+            retained.reserve(original.id, token)
             try {
                 return publishBackup(source, source.length(), source.length() + 512L * 1024 * 1024,
                     store, lease, digest) { retained.startAttempt(original.id, token) }
-            } finally { retained.release(own, token) }
+            } finally { retained.release(token) }
         }
 
         for (fault in listOf("parent", "volume", "path", "owner", "short", "hash", "space", "write",
@@ -128,9 +171,9 @@ fun main() {
             val store = MemoryStore(fault, lease::cancel)
             reject("unconfirmed") { run(store, lease) }
             val resumed = RetainedBackupStore(root)
-            val saved = resumed.reserve(null, token)
+            val saved = resumed.reserve(original.id, token)
             check(saved.id == original.id && saved.state == "unconfirmed" && saved.file.readBytes().contentEquals(bytes))
-            resumed.release(saved, token)
+            resumed.release(token)
             check(String(store.documents.getValue("existing.shiroha")) == "old")
             if (fault in setOf("parent", "path", "volume", "owner")) check(store.writes == 0)
             if (fault == "renameBeforeRow") check(store.row?.pending == true && store.finalName in store.documents)
@@ -172,28 +215,50 @@ fun main() {
         check(delivered == store.finalName && delivered.endsWith(" (1).shiroha") && store.finalReads == 1)
         check(store.documents.getValue(delivered).contentEquals(bytes))
         check(store.documents.size == 3 && store.documents.values.any { String(it) == "unrelated" })
-        check(retained.latest()?.state == "unconfirmed") // native result hasn't reached the caller
-        val acknowledged = retained.reserve(original.id, token)
+        check(retained.list().single { it.id == original.id }.state == "unconfirmed")
+        val failed = retained.reserve(null, token, replace = second.id)
+        check(runCatching { retained.seal(failed, token, true) {} }.isFailure)
+        retained.release(token)
+        val cancelledReplace = retained.reserve(null, token, replace = second.id)
+        cancelledReplace.candidate.writeText("not committed")
+        reject("canceled") { retained.seal(cancelledReplace, token, true) { throw ExportFailure("canceled") } }
+        retained.release(token)
+        check(RetainedBackupStore(root).list().map { it.id }.toSet() == setOf(original.id, second.id))
+        check(source.readBytes().contentEquals(bytes) && second.file.readText() == "new live snapshot")
+
+        val replacement = retained.reserve(null, token, replace = second.id)
+        replacement.candidate.writeText("third live snapshot")
+        retained.seal(replacement, token, true) {}
+        retained.release(token)
+        check(!second.file.exists())
+        check(retained.list().map { it.id }.toSet() == setOf(original.id, replacement.id))
+        check(replacement.file.readText() == "third live snapshot" && source.readBytes().contentEquals(bytes))
+        retained.reserve(original.id, token)
         reject("unconfirmed") { retained.confirm(original.id, UUID.randomUUID().toString(), delivered) }
         retained.confirm(original.id, token, delivered)
-        retained.release(acknowledged, token)
-        check(RetainedBackupStore(root).latest()?.name == delivered)
-        val failed = retained.reserve(null, token)
-        check(failed.id != original.id)
-        reject("storage") { retained.retireConfirmedAfterGeneration(failed.id) }
-        retained.release(failed, token)
-        val afterFailure = RetainedBackupStore(root).latest()!!
-        check(afterFailure.id == original.id && afterFailure.state == "confirmed" && afterFailure.file.readBytes().contentEquals(bytes))
-        val fresh = retained.reserve(null, token)
-        check(fresh.id != original.id && source.exists())
-        fresh.file.writeBytes("next snapshot".toByteArray())
-        retained.seal(fresh)
-        retained.retireConfirmedAfterGeneration(fresh.id)
-        check(!source.exists() && fresh.file.exists())
-        retained.release(fresh, token)
+        retained.release(token)
+        check(RetainedBackupStore(root).list().single { it.id == original.id }.name == delivered)
+
+        val io = BackupIoQueue()
+        val lease = BackupExportLease()
+        val entered = CountDownLatch(1)
+        val allowExit = CountDownLatch(1)
+        val completed = CountDownLatch(1)
+        val drained = CountDownLatch(1)
+        io.execute {
+            entered.countDown()
+            check(allowExit.await(5, TimeUnit.SECONDS))
+            reject("canceled") { lease.check() }
+            completed.countDown()
+        }
+        check(entered.await(5, TimeUnit.SECONDS))
+        io.revokeAndDrain(lease::cancel) { check(completed.count == 0L); drained.countDown() }
+        check(drained.count == 1L)
+        allowExit.countDown()
+        check(drained.await(5, TimeUnit.SECONDS))
     } finally {
         root.listFiles()?.forEach { it.delete() }
         root.delete()
     }
-    println("PASS retained B0 identity, post-publication bytes, Q/R ambiguity and manual retry JVM fixture")
+    println("PASS B0 two retained generations, checked replacement, serial drain, final bytes and Q/R ambiguity")
 }

@@ -701,12 +701,24 @@ inventory. Delivery receipts, grants and retained copies stay outside it.
 Each generation has an immutable random ID and archive. Its sealed SHA-256
 binds every later external attempt to the same bytes. Recovery after the
 private atomic rename and before sealing validates the complete B0 archive
-before adopting its digest. A fresh page or process reads the saved state.
-It creates no external file until the user explicitly selects a target.
-An unconfirmed or generated package can be delivered again without reading
-the current database or regenerating the snapshot. A confirmed copy remains
-available for another explicit export. A subsequently generated and sealed
-backup can retire an older confirmed private copy.
+before adopting its digest. The backup page lists the retained generations
+with their generation time, short identifier and delivery state. Generating a
+current backup always snapshots current LIVE data. It requires no directory
+selection and can succeed while a prior generation is still generated or
+unconfirmed. A separate per-generation export action selects a target and
+delivers exactly the chosen immutable generation without reading current LIVE.
+
+Each profile retains up to two committed generations. At capacity, creating
+another requires the user to select the exact private generation to replace.
+The replacement is built and verified in a private candidate. The new seal
+and atomic publication of its canonical filename precede retirement of the
+chosen generation. An interrupted pair record settles only this original
+pair. Before admission to the private commit, a failed or withdrawn generation
+leaves both prior archives available. An admitted publication can finish while
+close joins it. The refreshed list identifies the committed generations.
+After interruption, retirement rechecks the new canonical archive against its
+seal. A failed check preserves the available old generation for retry.
+Replacing a private copy performs no external deletion or replacement.
 The first access in the next app process can remove this profile's abandoned
 B0 temporary archive and receipt files. A completed archive survives even if
 the process stopped before its seal was recorded.
@@ -751,6 +763,15 @@ pending expiry, cleared in the final-name update. The update's filesystem
 rename and MediaStore database write can fail independently. An old pending
 row does not establish that the final file is absent. Windows uses its
 existing selected-save-path sibling replacement and recovery procedure.
+
+Closing a directory export withdraws its original token from new native
+actions. A process-wide serial worker joins native work already admitted,
+including after Activity or Flutter engine replacement. The matching token
+and profile in the completed drain receipt can settle the Dart caller while
+an original publication reply remains missing. Dart separately joins its
+actual private archive writer and the original exclusive B0 command.
+Missing or mismatched drain evidence keeps the waiter pending. Reopening can
+request the same fence again. An old reply cannot confirm a newer operation.
 
 Platform references include the [system directory picker](https://developer.android.com/training/data-storage/shared/documents-files#grant-access-directory),
 [document to MediaStore identity](https://developer.android.com/reference/android/provider/MediaStore#getMediaUri(android.content.Context,%20android.net.Uri))
@@ -1306,6 +1327,14 @@ OBS must never log:
 Failures must be able to return the existing OBS `diagnosticId` and safe
 diagnostic summary. OBS-1 remains governed by its own schema contract; B0-P0
 adds no telemetry or log schema.
+
+Android logs private generation and reuse separately as `private_generated`
+and `private_reused`. Only verified external delivery logs
+`external_confirmed`. An uncertain outcome logs `external_unconfirmed`
+with its fixed failure code after the original operation settles. These
+`backupExport` events use the existing OBS stage, status, count and byte-count
+fields. The private generation ID, operation token, tree URI, path and
+display name stay out of diagnostic records.
 
 ## 17. Non-goals
 

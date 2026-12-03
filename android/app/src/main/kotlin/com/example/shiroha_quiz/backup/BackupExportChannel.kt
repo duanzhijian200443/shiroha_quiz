@@ -8,23 +8,30 @@ import android.system.OsConstants
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
-import java.util.concurrent.Executors
 
 internal class BackupExportChannel(
     private val activity: Activity, private val channel: MethodChannel,
     private val outstandingPickers: MutableSet<Int>,
 ) : MethodChannel.MethodCallHandler {
-    private class Operation(val token: String, val packages: RetainedBackupStore) {
+    private class Operation(val token: String, val profile: String, val packages: RetainedBackupStore,
+        val owner: BackupExportChannel) {
         val lease = BackupExportLease()
         var retained: RetainedBackup? = null
         var code: Int? = null
         var picker: MethodChannel.Result? = null
         var destination: MediaStoreBackupDirectory? = null
         var publishing = false
+        var fresh = false
+        var closing = false
         var receipt: String? = null
     }
 
-    private val io = Executors.newSingleThreadExecutor()
+    private companion object {
+        // Process-wide, including across Activity/FlutterEngine replacement.
+        // Android main-thread admission orders tasks on this one worker.
+        val io = BackupIoQueue()
+        val owners = mutableMapOf<String, Operation>()
+    }
     private var active: Operation? = null
 
     init { channel.setMethodCallHandler(this) }
@@ -43,26 +50,30 @@ internal class BackupExportChannel(
                 Os.fsync(fd)
             } finally { Os.close(fd) }
         }
-        val op = active?.takeIf { it.token == token }
+        val op = active?.takeIf { it.token == token && it.profile == profile && !it.closing }
         try {
             when (call.method) {
-                "status" -> work(result, { packages.latest()?.projection() })
+                "status" -> work(result, { packages.list().map { it.projection() } })
                 "reserve" -> {
                     if (Build.VERSION.SDK_INT < 29) throw ExportFailure("unsupportedPlatform")
-                    if (active != null) throw ExportFailure("busy")
-                    val next = Operation(token, packages)
+                    if (active != null || owners.containsKey(token)) throw ExportFailure("busy")
+                    val next = Operation(token, profile!!, packages, this)
                     active = next
+                    owners[token] = next
                     val requested = call.argument<String>("id")
-                    work(result, { packages.reserve(requested, token) }) { retained ->
-                        if (active !== next) { packages.release(retained, token); throw ExportFailure("canceled") }
+                    val replace = call.argument<String>("replace")
+                    next.fresh = requested == null
+                    work(result, { packages.reserve(requested, token, replace) }) { retained ->
+                        if (active !== next || next.closing) throw ExportFailure("canceled")
                         next.retained = retained
                         retained.projection() + mapOf("path" to retained.file.path, "exists" to retained.file.isFile,
+                            "buildPath" to retained.candidate.path,
                             "sealed" to packages.hasSeal(retained.id))
                     }
                 }
                 "prepared" -> {
                     val retained = op?.retained ?: throw ExportFailure("canceled")
-                    work(result, { packages.seal(retained); packages.retireConfirmedAfterGeneration(retained.id); true })
+                    work(result, { packages.seal(retained, token, op.fresh, op.lease::check); true })
                 }
                 "select" -> select(op ?: throw ExportFailure("canceled"), result)
                 "publish" -> {
@@ -90,7 +101,11 @@ internal class BackupExportChannel(
                         packages.confirm(retained.id, token, name).projection()
                     })
                 }
-                "close" -> { if (op != null) cancel(op); result.success(null) }
+                "close" -> {
+                    val owner = owners[token]
+                    if (owner != null && owner.profile != profile) throw ExportFailure("canceled")
+                    drain(token, profile!!, owner, result)
+                }
                 else -> result.notImplemented()
             }
         } catch (e: Exception) { fail(result, e) }
@@ -139,18 +154,30 @@ internal class BackupExportChannel(
         }
     }
 
-    private fun cancel(op: Operation) {
-        op.lease.cancel()
-        active = null
-        op.retained?.let { op.packages.release(it, op.token) }
-        op.picker?.success(false)
-        op.picker = null
+    private fun drain(token: String, profile: String, op: Operation?, reply: MethodChannel.Result?) {
+        // Admission is withdrawn first. Every earlier source read, provider
+        // write, final read and receipt mutation completes before this fence.
+        // An idempotent query from a replacement engine joins the same queue.
+        io.revokeAndDrain({
+            if (op != null && !op.closing) {
+                op.closing = true
+                op.lease.cancel()
+                if (op.owner.active === op) op.owner.active = null
+                op.picker?.success(false)
+                op.picker = null
+            }
+        }) {
+            op?.packages?.release(token)
+            activity.runOnUiThread {
+                if (op != null && owners[token] === op) owners.remove(token)
+                reply?.success(mapOf("token" to token, "profile" to profile, "drained" to true))
+            }
+        }
     }
 
     fun dispose() {
         channel.setMethodCallHandler(null)
-        active?.let(::cancel)
-        io.shutdown()
+        active?.let { drain(it.token, it.profile, it, null) }
     }
 
     private fun fail(result: MethodChannel.Result, error: Exception) {

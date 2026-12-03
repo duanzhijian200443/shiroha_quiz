@@ -5,9 +5,23 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.security.MessageDigest
 import java.util.UUID
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 internal class ExportFailure(val code: String) : Exception()
+
+/** An operation is revoked at admission. Its drain receipt is emitted by the
+ * same serial worker after all previously submitted native I/O. */
+internal class BackupIoQueue {
+    private val worker = Executors.newSingleThreadExecutor { task ->
+        Thread(task, "b0-directory-export").apply { isDaemon = true }
+    }
+    fun execute(work: () -> Unit) { worker.execute(work) }
+    fun revokeAndDrain(revoke: () -> Unit, settled: () -> Unit) {
+        revoke()
+        execute(settled)
+    }
+}
 
 internal fun selectedRelativePath(documentId: String, sdk: Int): String {
     if (sdk < 29) throw ExportFailure("unsupportedPlatform")
