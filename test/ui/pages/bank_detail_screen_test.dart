@@ -9,7 +9,6 @@ import 'package:shiroha_quiz/application/practice/practice_session_mutation_comm
 import 'package:shiroha_quiz/application/practice/record_answer_attempt_command.dart';
 import 'package:shiroha_quiz/application/questions/question_list_query_port.dart';
 import 'package:shiroha_quiz/application/questions/question_mutation_command.dart';
-import 'package:shiroha_quiz/application/questions/question_presentation_read.dart';
 import 'package:shiroha_quiz/application/questions/question_write_mutation_command.dart';
 import 'package:shiroha_quiz/application/safe_write/typed_answer_command.dart';
 import 'package:shiroha_quiz/domain/study_activity/study_activity_values.dart';
@@ -31,10 +30,10 @@ class _Ports extends Fake
         AnswerAttemptPersistencePort {
   final reads = <String>[];
   @override
-  Future<List<QuestionPresentationRead>> listQuestionsForBank(
-      String bankName) async {
+  Future<QuestionListPage> readQuestionListPage(String bankName,
+      {QuestionListCursor? after}) async {
     reads.add(bankName);
-    return [];
+    return const QuestionListPage([], bankCount: 0);
   }
 }
 

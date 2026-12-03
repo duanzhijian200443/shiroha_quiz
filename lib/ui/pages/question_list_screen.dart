@@ -8,6 +8,7 @@ import '../../application/questions/question_mutation_command.dart';
 import '../../application/safe_write/typed_answer_command.dart';
 import '../dependencies/ai_dependencies_scope.dart';
 import '../models/persisted_question_view.dart';
+import '../models/question_list_window.dart';
 import '../widgets/persisted_question_card.dart';
 import 'question_edit_screen.dart';
 import 'typed_answer_repair_screen.dart';
@@ -34,7 +35,12 @@ class QuestionListScreen extends StatefulWidget {
 }
 
 class _QuestionListScreenState extends State<QuestionListScreen> {
-  List<PersistedQuestionView> _allQuestions = [];
+  final _scrollController = ScrollController(keepScrollOffset: false);
+  QuestionListCursor? _next;
+  int _generation = 0;
+  int _requestedWindow = QuestionListPage.size;
+  bool _reading = false;
+  bool _notifyCount = true;
   List<PersistedQuestionView> _visibleQuestions = [];
   bool _isLoading = true;
   bool _hasLoadError = false;
@@ -84,6 +90,7 @@ class _QuestionListScreenState extends State<QuestionListScreen> {
 
   @override
   void dispose() {
+    _scrollController.dispose();
     _searchController.dispose();
     _debounce?.cancel();
     // Cancel every in-flight generation: a late result must never open a
@@ -97,31 +104,70 @@ class _QuestionListScreenState extends State<QuestionListScreen> {
     super.dispose();
   }
 
+  @override
+  void didUpdateWidget(QuestionListScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.bankName != widget.bankName ||
+        oldWidget.questionListQuery != widget.questionListQuery) {
+      _searchController.clear();
+      _requestedWindow = QuestionListPage.size;
+      _visibleQuestions = [];
+      _next = null;
+      if (_scrollController.hasClients) _scrollController.jumpTo(0);
+      _loadQuestions();
+    }
+  }
+
   Future<void> _loadQuestions() async {
+    if (!mounted) return;
+    _debounce?.cancel();
+    _notifyCount = true;
+    await _readWindow(++_generation, append: false);
+  }
+
+  Future<void> _readWindow(int generation, {required bool append}) async {
+    bool isCurrent() => mounted && generation == _generation;
+    if (!isCurrent()) return;
     setState(() {
-      _isLoading = true;
+      _reading = true;
+      _isLoading = _visibleQuestions.isEmpty;
       _hasLoadError = false;
     });
     try {
-      final persisted = await _questionListQuery.listQuestionsForBank(
-        widget.bankName,
+      final window = await readQuestionListWindow(
+        port: _questionListQuery,
+        bankName: widget.bankName,
+        query: _searchController.text,
+        after: append ? _next : null,
+        targetSize: append ? QuestionListPage.size : _requestedWindow,
+        isCurrent: isCurrent,
       );
-      if (!mounted) return;
-      final views = List<PersistedQuestionView>.unmodifiable(
-        persisted.map(PersistedQuestionViewAdapter.fromApplication),
-      );
+      if (!isCurrent() || window == null) return;
       setState(() {
-        _allQuestions = views;
-        _applyQuery();
+        if (append) {
+          _visibleQuestions.addAll(window.views);
+        } else {
+          _visibleQuestions = window.views;
+        }
+        // Searches can finish a SQL page with more than the target matches.
+        // Preserve that entire expanded window when an editor returns.
+        if (_visibleQuestions.length > _requestedWindow) {
+          _requestedWindow = _visibleQuestions.length;
+        }
+        _next = window.next;
+        _reading = false;
         _isLoading = false;
       });
-      widget.onLoadFinished?.call(views.length);
+      if (_notifyCount && window.bankCount != null) {
+        _notifyCount = false;
+        widget.onLoadFinished?.call(window.bankCount);
+      }
     } catch (_) {
-      debugPrint('Question list load failed');
-      if (!mounted) return;
+      if (!isCurrent()) return;
       setState(() {
-        _allQuestions = [];
         _visibleQuestions = [];
+        _next = null;
+        _reading = false;
         _isLoading = false;
         _hasLoadError = true;
       });
@@ -129,24 +175,27 @@ class _QuestionListScreenState extends State<QuestionListScreen> {
     }
   }
 
-  void _onSearchChanged(String query) {
-    if (_debounce?.isActive ?? false) _debounce!.cancel();
-    _debounce = Timer(const Duration(milliseconds: 400), () {
-      if (!mounted) return;
-      setState(_applyQuery);
-    });
+  void _loadNext() {
+    if (_next == null || _reading || _hasLoadError) return;
+    _requestedWindow = _visibleQuestions.length + QuestionListPage.size;
+    unawaited(_readWindow(_generation, append: true));
   }
 
-  void _applyQuery() {
-    final query = _searchController.text.trim().toLowerCase();
-    if (query.isEmpty) {
-      _visibleQuestions = _allQuestions;
-      return;
-    }
-    _visibleQuestions = [
-      for (final question in _allQuestions)
-        if (question.searchText.toLowerCase().contains(query)) question,
-    ];
+  void _onSearchChanged(String query) {
+    _debounce?.cancel();
+    final generation = ++_generation;
+    if (_hasLoadError) return;
+    setState(() {
+      _visibleQuestions = [];
+      _next = null;
+      _reading = false;
+      _isLoading = true;
+      _requestedWindow = QuestionListPage.size;
+    });
+    if (_scrollController.hasClients) _scrollController.jumpTo(0);
+    _debounce = Timer(const Duration(milliseconds: 400), () {
+      unawaited(_readWindow(generation, append: false));
+    });
   }
 
   Future<void> _deleteQuestion(PersistedQuestionView question) async {
@@ -364,24 +413,37 @@ class _QuestionListScreenState extends State<QuestionListScreen> {
         child: Text('没有找到匹配的题目', style: TextStyle(color: Colors.grey)),
       );
     }
-    return ListView.builder(
-      padding: const EdgeInsets.all(16.0),
-      itemCount: _visibleQuestions.length,
-      itemBuilder: (context, index) {
-        final question = _visibleQuestions[index];
-        final isTyped = question.isTyped;
-        return PersistedQuestionCard(
-          question: question,
-          onDelete: () => _deleteQuestion(question),
-          onEditLegacy: isTyped ? null : () => _openLegacyEditor(question),
-          onRepairTypedAnswer:
-              isTyped ? () => _openTypedRepair(question) : null,
-          onAiAnswer: isTyped && question.storageId.isNotEmpty
-              ? () => _onAiAnswer(question)
-              : null,
-          aiBusy: _generatingIds.contains(question.storageId),
-        );
-      },
-    );
+    return NotificationListener<ScrollUpdateNotification>(
+        onNotification: (event) {
+          if (event.depth == 0 && event.metrics.extentAfter < 320) _loadNext();
+          return false;
+        },
+        child: ListView.builder(
+          controller: _scrollController,
+          padding: const EdgeInsets.all(16.0),
+          itemCount: _visibleQuestions.length + (_next == null ? 0 : 1),
+          itemBuilder: (context, index) {
+            if (index == _visibleQuestions.length) {
+              return Center(
+                  child: TextButton(
+                onPressed: _reading ? null : _loadNext,
+                child: Text(_reading ? '加载中…' : '加载更多'),
+              ));
+            }
+            final question = _visibleQuestions[index];
+            final isTyped = question.isTyped;
+            return PersistedQuestionCard(
+              question: question,
+              onDelete: () => _deleteQuestion(question),
+              onEditLegacy: isTyped ? null : () => _openLegacyEditor(question),
+              onRepairTypedAnswer:
+                  isTyped ? () => _openTypedRepair(question) : null,
+              onAiAnswer: isTyped && question.storageId.isNotEmpty
+                  ? () => _onAiAnswer(question)
+                  : null,
+              aiBusy: _generatingIds.contains(question.storageId),
+            );
+          },
+        ));
   }
 }

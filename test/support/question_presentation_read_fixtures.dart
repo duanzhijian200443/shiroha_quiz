@@ -1,3 +1,4 @@
+import 'package:shiroha_quiz/application/questions/question_list_query_port.dart';
 import 'package:shiroha_quiz/application/questions/question_presentation_read.dart';
 import 'package:shiroha_quiz/data/models/persisted_question.dart';
 
@@ -41,5 +42,24 @@ List<QuestionPresentationRead> questionPresentationReadsFrom(
           ),
       };
     }),
+  );
+}
+
+final class QuestionListFixtureCursor implements QuestionListCursor {
+  const QuestionListFixtureCursor(this.offset);
+  final int offset;
+}
+
+QuestionListPage questionListFixturePage(
+  List<QuestionPresentationRead> rows,
+  QuestionListCursor? after,
+) {
+  final start = (after as QuestionListFixtureCursor?)?.offset ?? 0;
+  final page = rows.skip(start).take(QuestionListPage.size).toList();
+  final end = start + page.length;
+  return QuestionListPage(
+    page,
+    bankCount: after == null ? rows.length : null,
+    next: end < rows.length ? QuestionListFixtureCursor(end) : null,
   );
 }

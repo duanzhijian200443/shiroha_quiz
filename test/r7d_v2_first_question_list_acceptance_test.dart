@@ -15,8 +15,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_math_fork/flutter_math.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
+import 'package:shiroha_quiz/application/questions/question_list_query_port.dart';
 import 'package:shiroha_quiz/core/database/database_helper.dart';
-import 'package:shiroha_quiz/data/models/persisted_question.dart';
 import 'package:shiroha_quiz/data/persistence/question_v2_persistence_mapper.dart';
 import 'package:shiroha_quiz/data/repositories/question_repository.dart';
 import 'package:shiroha_quiz/domain/content/content_node.dart';
@@ -26,6 +26,8 @@ import 'package:shiroha_quiz/ui/pages/question_list_screen.dart';
 import 'package:shiroha_quiz/ui/widgets/persisted_question_card.dart';
 import 'package:shiroha_quiz/ui/widgets/structured_content_renderer.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+
+import 'support/question_list_paging_cases.dart';
 
 const _mapper = QuestionV2PersistenceMapper();
 const _bankName = 'r7d_synthetic_bank';
@@ -81,11 +83,10 @@ class _CountingRepository extends QuestionRepository {
   final List<String> deletedIds = <String>[];
 
   @override
-  Future<List<PersistedQuestion>> getPersistedQuestionsByBank(
-    String bankName,
-  ) async {
+  Future<QuestionListPage> readQuestionListPage(String bankName,
+      {QuestionListCursor? after}) async {
     persistedReadCalls++;
-    return super.getPersistedQuestionsByBank(bankName);
+    return super.readQuestionListPage(bankName, after: after);
   }
 
   @override
@@ -250,6 +251,8 @@ void main() {
       }
     }
   });
+
+  registerQuestionListPagingCases(() => p.join(tempDir.path, 'pages.db'));
 
   testWidgets(
       '24.1: mixed bank survives close/reopen and renders both renderers',

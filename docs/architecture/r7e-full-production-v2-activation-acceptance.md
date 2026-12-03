@@ -38,7 +38,7 @@ synthetic OcrDocument（provider boundary 注入，Provider calls = 0）
   -> ImportCommitService.commitTyped
   -> QuestionRepository 原子事务（questions + sidecar + review_states
      + bank_folders + import_tasks 完成态，单事务）
-  -> close/reopen -> QuestionListScreen -> getPersistedQuestionsByBank
+  -> close/reopen -> QuestionListScreen -> QuestionListQueryPort.readQuestionListPage
   -> typed 行经 RichContent 渲染
 ```
 
@@ -122,7 +122,7 @@ never stored there.
 ## 7. V2-first read authority
 
 - 页面唯一读取入口是
-  `QuestionRepository.getPersistedQuestionsByBank`，返回
+  `QuestionListQueryPort.readQuestionListPage`，按 R7D 分页读取并投影
   `PersistedQuestion` union；禁止 `getQuestionsByBank`、
   `searchQuestions`、DatabaseHelper 直连或 UI 自 join sidecar；
 - typed 行事实来源是 sidecar draft；V1 compatibility row 仅为旧消费者
@@ -131,7 +131,7 @@ never stored there.
   桥接），legacy 内容继续走 `StructuredContentRenderer`；
 - typed 显式空字段保持显式空，不回退 legacy placeholder（如“无解析”）
   或 compat 行内容；
-- 搜索为纯内存过滤，RawFallbackNode 不进搜索文本；typed 行禁止进入
+- 全库搜索逐页匹配可见文本，RawFallbackNode 不进搜索文本；typed 行禁止进入
   旧编辑器（onPressed == null），删除统一走
   `deleteQuestion(storageId)` 并依赖 v15 FK 级联。
 
@@ -148,8 +148,8 @@ never stored there.
 ## 9. Corruption / privacy behavior
 
 - 任一 typed 行的 sidecar 为 corrupt/partial/unsafe（malformed JSON、
-  缺键/错类型、schema 不匹配、unsafe payload）时，整批
-  `getPersistedQuestionsByBank` 安全失败：无 compatibility fallback、
+  缺键/错类型、schema 不匹配、unsafe payload）时，读到该行的
+  QuestionList 页面请求安全失败并清空已展示结果：无 compatibility fallback、
   无 legacy-decoy 渲染、页面显示固定安全错误文案 + 重试按钮 +
   `onLoadFinished(null)`；
 - 失败异常只携带固定分类 enum，不泄露题干、答案、解析、source id、

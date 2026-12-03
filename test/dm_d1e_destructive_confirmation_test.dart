@@ -4,7 +4,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shiroha_quiz/application/questions/question_list_query_port.dart';
 import 'package:shiroha_quiz/application/questions/question_mutation_command.dart';
-import 'package:shiroha_quiz/application/questions/question_presentation_read.dart';
 import 'package:shiroha_quiz/application/backup/backup_restore_gate.dart';
 import 'package:shiroha_quiz/application/exam/exam_mutation_command.dart';
 import 'package:shiroha_quiz/application/questions/question_bank_mutation_command.dart';
@@ -112,10 +111,10 @@ final class _QuestionConfirmationRepository extends Fake
   int deleteCalls = 0;
 
   @override
-  Future<List<QuestionPresentationRead>> listQuestionsForBank(
-    String bankName,
-  ) async {
-    return questionPresentationReadsFrom(persisted);
+  Future<QuestionListPage> readQuestionListPage(String bankName,
+      {QuestionListCursor? after}) async {
+    return questionListFixturePage(
+        questionPresentationReadsFrom(persisted), after);
   }
 
   @override
