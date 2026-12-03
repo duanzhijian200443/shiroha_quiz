@@ -1,3 +1,4 @@
+import 'docx_field_boundaries.dart';
 import 'text_question_region.dart';
 
 class _Candidate {
@@ -51,13 +52,13 @@ class TextQuestionRegionizer {
   RegionizerResult split(String rawText, Map<int, String> matchedAnswers,
       {List<DocxLocalSection> localSections = const []}) {
     final normalized = _normalize(rawText);
-    final localLineStarts = <int>{};
+    final paragraphs = RegExp(r'^[^\n]+', multiLine: true)
+        .allMatches(normalized)
+        .where((m) => m[0]!.trim().isNotEmpty)
+        .toList();
+    final localLineStarts = quotedDocxParagraphStarts(paragraphs);
     final attachments = <({int start, int end, DocxLocalSection section})>[];
     if (localSections.isNotEmpty) {
-      final paragraphs = RegExp(r'^[^\n]+', multiLine: true)
-          .allMatches(normalized)
-          .where((m) => m[0]!.trim().isNotEmpty)
-          .toList();
       for (final section in localSections) {
         attachments.add((
           start: paragraphs[section.start].start,

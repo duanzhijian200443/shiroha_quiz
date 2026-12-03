@@ -464,6 +464,201 @@ void main() {
     });
   }
 
+  for (final independentKey in [false, true]) {
+    test(
+        'DOCX paragraph boundaries keep decimal working with its owner ($independentKey)',
+        () async {
+      final formula = independentKey ? '2.5 × 2' : '2.5 × 2 = 5';
+      final task = await _reviewSyntheticDocx(manager, [
+        '1. 求甲数。',
+        '2. 求乙数。',
+        '解析',
+        '1. 按甲题条件计算。',
+        formula,
+        '2. 乙题无需计算。',
+        if (independentKey) ...['参考答案', '2.2.5 解析：五除以二。'],
+      ]);
+      final rows = task.parsedData!;
+      expect(rows.map((r) => r['q_num']), ['1', '2']);
+      expect(rows.map((r) => r['content']), ['求甲数。', '求乙数。']);
+      expect(rows.map((r) => r['standard_answer']),
+          ['', independentKey ? '2.5' : '']);
+      expect(rows.map((r) => r['explanation']), [
+        '按甲题条件计算。\n$formula',
+        independentKey ? '乙题无需计算。\n五除以二。' : '乙题无需计算。',
+      ]);
+    });
+  }
+
+  test('DOCX paragraph boundaries keep option commentary after decimal working',
+      () async {
+    final task = await _reviewSyntheticDocx(
+        manager,
+        const [
+          '1. 第一题选哪项？',
+          'A. 甲',
+          'B. 乙',
+          '解析',
+          '2.5 × 2',
+          'A. 此项太小。',
+          'B. 此项相符。',
+          '2. 第二题选哪项？',
+          'A. 丙',
+          'B. 丁',
+        ],
+        retention: newDocumentImportExplanationRetentionMode);
+    final rows = task.parsedData!;
+    expect(rows.map((r) => r['q_num']), ['1', '2']);
+    expect(rows.map((r) => r['content']), ['第一题选哪项？', '第二题选哪项？']);
+    expect(rows.map((r) => r['options']), [
+      ['A. 甲', 'B. 乙'],
+      ['A. 丙', 'B. 丁'],
+    ]);
+    expect(rows.map((r) => r['standard_answer']), ['', '']);
+    expect(
+        rows.map((r) => r['explanation']), ['2.5 × 2\nA. 此项太小。\nB. 此项相符。', '']);
+  });
+
+  for (final (opening, closing, answer) in [
+    ('学生写道：“', '”', ''),
+    ('学生写道：“', '”随后继续验算。', 'A'),
+    ('“学生写道：', '上文结束。”随后继续验算。', ''),
+    ('「', '」', ''),
+  ]) {
+    test(
+        'DOCX paragraph boundaries preserve a quoted key ($opening $closing $answer)',
+        () async {
+      final task = await _reviewSyntheticDocx(manager, [
+        '1. 求甲数。',
+        '2. 求乙数。',
+        '解析',
+        '1. $opening',
+        '参考答案',
+        '1. B',
+        closing,
+        '2.5 × 2 = 5',
+        '2. 单独核对乙数。',
+        if (answer.isNotEmpty) ...['参考答案', '1. $answer'],
+      ]);
+      final rows = task.parsedData!;
+      expect(rows.map((r) => r['q_num']), ['1', '2']);
+      expect(rows.map((r) => r['content']), ['求甲数。', '求乙数。']);
+      expect(rows.map((r) => r['standard_answer']), [answer, '']);
+      expect(rows.map((r) => r['explanation']), [
+        '$opening\n参考答案\n1. B\n$closing\n2.5 × 2 = 5',
+        '单独核对乙数。',
+      ]);
+    });
+  }
+
+  test(
+      'DOCX paragraph boundaries keep the text around a quote starting its own paragraph',
+      () async {
+    final task = await _reviewSyntheticDocx(manager, const [
+      '1. 求甲数。',
+      '2. 求乙数。',
+      '解析',
+      '1. 核对以下摘录。',
+      '“在草稿中记录',
+      '以下六行是学生的错误作答，仅作解析：',
+      '参考答案',
+      '2. B',
+      '到这里。”学生继续计算。',
+      '还需验算。',
+      '2. 乙数另算。',
+      '参考答案',
+      '1. A',
+    ]);
+    final rows = task.parsedData!;
+    expect(rows.map((r) => r['q_num']), ['1', '2']);
+    expect(rows.map((r) => r['standard_answer']), ['A', '']);
+    expect(rows.map((r) => r['explanation']), [
+      '核对以下摘录。\n“在草稿中记录\n以下六行是学生的错误作答，仅作解析：\n参考答案\n2. B\n到这里。”学生继续计算。\n还需验算。',
+      '乙数另算。',
+    ]);
+  });
+
+  test(
+      'DOCX paragraph boundaries recognize an independent key after an unmatched opening quote',
+      () async {
+    final task = await _reviewSyntheticDocx(manager, const [
+      '1. 求甲数。',
+      '解析',
+      '1. 学生漏写了闭引号：“',
+      '参考答案',
+      '1. B',
+    ]);
+    final row = task.parsedData!.single;
+    expect(row['q_num'], '1');
+    expect(row['standard_answer'], 'B');
+    expect(row['explanation'], '学生漏写了闭引号：“');
+  });
+
+  test(
+      'DOCX paragraph boundaries keep an inline explanation around a quoted key',
+      () async {
+    final task = await _reviewSyntheticDocx(manager, const [
+      '1. 求甲数。',
+      '解析：学生写道：“',
+      '参考答案',
+      '2. B',
+      '”但仍需验算。',
+      '再核一次。',
+      '2. 求乙数。',
+      '参考答案',
+      '2. A',
+    ]);
+    final rows = task.parsedData!;
+    expect(rows.map((r) => r['q_num']), ['1', '2']);
+    expect(rows.map((r) => r['content']), ['求甲数。', '求乙数。']);
+    expect(rows.map((r) => r['standard_answer']), ['', 'A']);
+    expect(rows.map((r) => r['explanation']),
+        ['学生写道：“\n参考答案\n2. B\n”但仍需验算。\n再核一次。', '']);
+  });
+
+  for (final (secondStem, listedPoints) in [
+    ('第二题选哪项？', false),
+    ('下列说法正确的是（　）。', false),
+    ('为什么排除乙？', true),
+  ]) {
+    test(
+        'DOCX paragraph boundaries distinguish a new choice from declared points ($secondStem)',
+        () async {
+      final task = await _reviewSyntheticDocx(
+          manager,
+          [
+            '1. 第一题选哪项？',
+            'A. 甲',
+            'B. 乙',
+            '解析',
+            if (listedPoints) ...[
+              '以下两点说明第一题。',
+              '1. 为什么选择甲？',
+            ] else
+              '按甲题的条件判断。',
+            '2. $secondStem',
+            'A. 丙',
+            'B. 丁',
+          ],
+          retention: newDocumentImportExplanationRetentionMode);
+      final rows = task.parsedData!;
+      expect(rows.map((r) => r['q_num']), ['1', if (!listedPoints) '2']);
+      expect(rows.map((r) => r['content']),
+          ['第一题选哪项？', if (!listedPoints) secondStem]);
+      expect(rows.map((r) => r['options']), [
+        ['A. 甲', 'B. 乙'],
+        if (!listedPoints) ['A. 丙', 'B. 丁'],
+      ]);
+      expect(
+          rows.map((r) => r['standard_answer']), ['', if (!listedPoints) '']);
+      expect(rows.map((r) => r['explanation']), [
+        if (listedPoints)
+          '以下两点说明第一题。\n1. 为什么选择甲？\n2. 为什么排除乙？\nA. 丙\nB. 丁'
+        else ...['按甲题的条件判断。', ''],
+      ]);
+    });
+  }
+
   test('DOCX Review keeps a formula continuation out of an unanswered item',
       () async {
     final task = await _reviewSyntheticDocx(manager, const [

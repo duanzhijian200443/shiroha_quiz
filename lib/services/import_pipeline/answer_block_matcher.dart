@@ -53,6 +53,10 @@ class AnswerBlockMatcher {
     r'(?:正式(?:的)?)?(?:标准|正确|参考)?答案\s*(?:如下|见下表)?\s*[:：。]?$',
   );
   static final RegExp _decimalAnswer = RegExp(r'^[0-9０-９]+[.．][0-9０-９]');
+  static final RegExp _decimalCalculation = RegExp(
+    r'^[0-9０-９]+[.．][0-9０-９]+\s*(?:[+＋−－×÷*/^＝=\-]|\p{L}+\s*[=＝])',
+    unicode: true,
+  );
   static final RegExp _startsWithDigit = RegExp(r'^[0-9０-９]');
   static final RegExp _equality = RegExp(r'[=＝]');
   static final RegExp _questionForm = RegExp(r'[?？]\s*$|_{2,}');
@@ -95,11 +99,23 @@ class AnswerBlockMatcher {
           {List<DocxLocalSection>? localSections,
           Map<int, String>? explanations}) {
     final headings = _answerStart.allMatches(rawText).toList();
-    final examples = _exampleParagraphs(rawText);
-    final matches = headings
-        .where((heading) => !examples.containsKey(heading.start))
+    final paragraphs = _paragraph
+        .allMatches(rawText)
+        .where((match) => match[0]!.trim().isNotEmpty)
         .toList();
-    final omitted = examples.values.toSet();
+    final quoted = quotedDocxParagraphStarts(paragraphs);
+    final examples = _exampleParagraphs(paragraphs, quoted);
+    final matches = headings
+        .where((heading) =>
+            !examples.containsKey(heading.start) &&
+            !quoted.contains(heading.start))
+        .toList();
+    final exampleRows = examples.values.toSet();
+    final omitted = {
+      ...exampleRows,
+      for (var i = 0; i < paragraphs.length; i++)
+        if (quoted.contains(paragraphs[i].start)) i,
+    };
     final initialBody = LineSplitter.split(
             rawText.substring(0, matches.firstOrNull?.start ?? rawText.length))
         .where((line) => line.trim().isNotEmpty)
@@ -107,9 +123,9 @@ class AnswerBlockMatcher {
     final sourceNumbers = <int>{};
     int? owner;
     for (var i = 0; i < initialBody.length;) {
-      if (omitted.contains(i)) {
+      if (exampleRows.contains(i)) {
         final start = i;
-        while (i < initialBody.length && omitted.contains(i)) {
+        while (i < initialBody.length && exampleRows.contains(i)) {
           i++;
         }
         final quote =
@@ -129,6 +145,9 @@ class AnswerBlockMatcher {
             quote
           ].join('\n');
         }
+      } else if (omitted.contains(i)) {
+        // Inline source text remains with its stem for the assembler.
+        i++;
       } else {
         final number = _sourceNumber.firstMatch(initialBody[i++]);
         if (number != null) {
@@ -218,6 +237,7 @@ class AnswerBlockMatcher {
       key.inExplanation = nestedNote;
       final markers = lines.map(_sourceNumber.firstMatch).toList();
       final points = _ExplanationPoints(markers);
+      final declared = _DeclaredPoints();
       for (var j = 0; j < lines.length; j++) {
         final afterResponse = j > 0 || nestedNote;
         final line = lines[j];
@@ -235,6 +255,13 @@ class AnswerBlockMatcher {
         }
         final source = markers[j];
         final sourceNumber = source == null ? null : int.parse(source[1]!);
+        if (heading[1] == '解析') {
+          if (_decimalCalculation.hasMatch(line)) continue;
+          if (declared.owns(line, sourceNumber)) continue;
+          if (_pointIntro.hasMatch(line)) {
+            declared.start(_declaredCount(_pointCount, line) ?? 0);
+          }
+        }
         final owner = key.sourceNumbers.lastOrNull;
         final later = laterKeys[sourceNumber];
         final corroborated = later != null && later.section > i;
@@ -242,14 +269,15 @@ class AnswerBlockMatcher {
             explicitMarker: line.startsWith('第'), corroborated: corroborated);
         final localResponse =
             afterResponse && (!nestedNote || points.afterProse);
-        final localNotePrompt = heading[1] == '解析' &&
+        final afterLocalNote = heading[1] == '解析' &&
             j > 0 &&
-            lines.isNotEmpty &&
-            _numberPrefix.firstMatch(lines.first) == null &&
+            (!_numberPrefix.hasMatch(lines.first) ||
+                _decimalCalculation.hasMatch(lines.first));
+        if (mayResume &&
+            afterLocalNote &&
             line.startsWith('第') &&
             _startsSourcePrompt(line) &&
-            !key.sourceNumbers.contains(sourceNumber);
-        if (mayResume && localNotePrompt) {
+            !key.sourceNumbers.contains(sourceNumber)) {
           newStem = j;
           break;
         }
@@ -274,7 +302,11 @@ class AnswerBlockMatcher {
           final prefix = _numberPrefix.firstMatch(lines[j])!;
           final value = lines[j].substring(prefix.end).trim();
           final choice = _choiceAnswer.firstMatch(value);
-          if (_role(heading[1]!) == _SectionRole.answer &&
+          if ((_role(heading[1]!) == _SectionRole.answer ||
+                  (mayResume &&
+                      afterLocalNote &&
+                      value.isNotEmpty &&
+                      !_noteLabel.hasMatch(value))) &&
               !parentAnswers.contains(number) &&
               !key.sourceNumbers.contains(number) &&
               prefix.namedGroup('label') == null &&
@@ -514,8 +546,7 @@ class AnswerBlockMatcher {
       Map<int, List<String>> notes) {
     var owner = defaultOwner;
     var inNote = false;
-    var subpoints = 0;
-    var nextPoint = 1;
+    final declared = _DeclaredPoints();
     void append(String text) {
       final number = owner;
       if (number != null && text.isNotEmpty && sources.contains(number)) {
@@ -525,22 +556,16 @@ class AnswerBlockMatcher {
 
     for (var i = 0; i < lines.length; i++) {
       final line = lines[i];
-      if (omitted.contains(firstParagraph + i)) {
+      if (omitted.contains(firstParagraph + i) ||
+          (role == _SectionRole.explanation &&
+              owner != null &&
+              _decimalCalculation.hasMatch(line))) {
         append(line);
         continue;
       }
       final row = _fieldRow.firstMatch(line);
-      if (subpoints > 0 && row != null) {
-        if (!line.startsWith('第') &&
-            int.parse((row[1] ?? row[2])!) == nextPoint) {
-          append(line);
-          subpoints--;
-          nextPoint++;
-          continue;
-        }
-        subpoints = 0;
-      }
-      if (subpoints > 0) {
+      final number = row == null ? null : int.parse((row[1] ?? row[2])!);
+      if (declared.owns(line, number)) {
         append(line);
         continue;
       }
@@ -560,8 +585,7 @@ class AnswerBlockMatcher {
         continue;
       }
       final value = row == null ? line : line.substring(row.end).trim();
-      if (row != null) {
-        final number = int.parse((row[1] ?? row[2])!);
+      if (number != null) {
         if (role != _SectionRole.answer || admitted.containsKey(number)) {
           owner = sources.contains(number) || sources.isEmpty ? number : null;
           inNote = false;
@@ -604,8 +628,7 @@ class AnswerBlockMatcher {
       }
       if ((role != _SectionRole.answer || row == null || inNote) &&
           _pointIntro.hasMatch(value)) {
-        subpoints = _declaredCount(_pointCount, line) ?? 0;
-        nextPoint = 1;
+        declared.start(_declaredCount(_pointCount, line) ?? 0);
       }
     }
   }
@@ -654,22 +677,28 @@ class AnswerBlockMatcher {
     return finalClause != null && _answerGroupHeading.hasMatch(finalClause);
   }
 
-  Map<int, int> _exampleParagraphs(String rawText) {
+  Map<int, int> _exampleParagraphs(
+      List<RegExpMatch> paragraphs, Set<int> quoted) {
     // Keep the original paragraph ordinal for local Review explanations and
     // the original character offset for ignoring headings inside the example.
     final omitted = <int, int>{};
-    var paragraph = -1;
     int? remaining = 0;
     var sawEntry = false;
-    for (final match in _paragraph.allMatches(rawText)) {
+    for (var paragraph = 0; paragraph < paragraphs.length; paragraph++) {
+      final match = paragraphs[paragraph];
       final line = match[0]!.trim();
-      if (line.isEmpty) continue;
-      paragraph++;
       if (remaining != null && remaining > 0) {
         // A counted example owns exactly these nonempty source paragraphs.
         // Its contents cannot start, shorten or extend their enclosing span.
         omitted[match.start] = paragraph;
         remaining--;
+        continue;
+      }
+      if (quoted.contains(match.start)) {
+        if (remaining == null) {
+          omitted[match.start] = paragraph;
+          sawEntry = true;
+        }
         continue;
       }
       final directive = _exampleDirective(line);
@@ -946,6 +975,30 @@ class AnswerBlockMatcher {
 enum _SectionRole { answer, explanation, mixed }
 
 enum _SectionContext { appendix, needsLaterKey, unnumbered, numbered }
+
+// A declared list owns its numbered points during both layout discovery and
+// field extraction. An explicit question marker or a different number ends it.
+class _DeclaredPoints {
+  var _remaining = 0;
+  var _next = 1;
+
+  void start(int count) {
+    _remaining = count;
+    _next = 1;
+  }
+
+  bool owns(String line, int? number) {
+    if (_remaining == 0) return false;
+    if (number == null) return true;
+    if (number != _next || line.startsWith('第')) {
+      _remaining = 0;
+      return false;
+    }
+    _remaining--;
+    _next++;
+    return true;
+  }
+}
 
 // Explanation points have their own numbering. Once a list starts, a source
 // stem needs evidence that the list ended or that the number starts over.
