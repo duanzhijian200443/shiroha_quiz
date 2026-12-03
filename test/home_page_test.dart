@@ -446,10 +446,15 @@ void main() {
     expect(
         find.byKey(const ValueKey('home-context-loading'), skipOffstage: false),
         findsOneWidget);
+    final unknownBank = find.descendant(
+        of: find.byKey(const ValueKey('home-bank-card')),
+        matching: find.text('—'));
+    expect(unknownBank, findsOneWidget);
     expect(find.text('— 题'), findsNWidgets(2));
     pending.completeError(const TodayContextUnavailable());
     await tester.pump();
     expect(find.text('暂时无法加载题库，请重试'), findsOneWidget);
+    expect(unknownBank, findsOneWidget);
     expect(
         tester
             .widget<InkWell>(find.byKey(const ValueKey('home-new-task')))
@@ -460,7 +465,14 @@ void main() {
         todayContextQuery:
             _StubTodayContextQuery(() async => const TodayContextSnapshot()),
         studySessionLauncher: launcher);
-    expect(find.text('选择题库'), findsOneWidget);
+    expect(find.text('未选择题库'), findsOneWidget);
+    expect(find.byKey(const ValueKey('home-switch-bank')), findsNothing);
+    expect(
+        find.descendant(
+            of: find.byKey(const ValueKey('home-bank-card')),
+            matching: find.byIcon(Icons.keyboard_arrow_down_rounded)),
+        findsNothing);
+    expect(find.byKey(const ValueKey('home-bank-detail')), findsNothing);
     expect(find.text('— 题'), findsNWidgets(2));
     await pumpHome(tester,
         todayActivationEpoch: 2,
@@ -481,6 +493,26 @@ void main() {
         isNull);
     expect(launcher.pools, isEmpty);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('an injected bank switch is available with no current bank',
+      (tester) async {
+    var switches = 0;
+    await pumpHome(tester, onSwitchBank: () => switches++);
+    final switcher = find.byKey(const ValueKey('home-switch-bank'));
+    expect(find.descendant(of: switcher, matching: find.text('选择题库')),
+        findsOneWidget);
+    expect(
+        find.descendant(
+            of: switcher,
+            matching: find.byIcon(Icons.keyboard_arrow_down_rounded)),
+        findsOneWidget);
+    await tester.ensureVisible(switcher);
+    await tester.tap(switcher);
+    await tester.pump();
+    expect(switches, 1);
+    expect(
+        Navigator.of(tester.element(find.byType(HomePage))).canPop(), isFalse);
   });
 
   testWidgets(
@@ -594,6 +626,18 @@ void main() {
     final launcher = _OrdinaryLauncher();
     await pumpHome(tester,
         todayContextQuery: query, studySessionLauncher: launcher);
+    expect(find.byKey(const ValueKey('home-switch-bank')), findsNothing);
+    expect(
+        find.descendant(
+            of: find.byKey(const ValueKey('home-bank-card')),
+            matching: find.byIcon(Icons.keyboard_arrow_down_rounded)),
+        findsNothing);
+    final bankName = find.text('ordinary-bank');
+    await tester.ensureVisible(bankName);
+    await tester.tap(bankName);
+    await tester.pump();
+    expect(
+        Navigator.of(tester.element(find.byType(HomePage))).canPop(), isFalse);
     final readsBefore = query.calls;
     final entry = find.byKey(const ValueKey('home-bank-detail'));
     await tester.ensureVisible(entry);

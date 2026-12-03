@@ -445,9 +445,15 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('home-training-config')));
     await tester.pumpAndSettle();
     expect(find.byType(TrainingConfigurationPage), findsOneWidget);
+    fake.newCount = 13;
     await tester.pageBack();
     await tester.pumpAndSettle();
     expect(fake.reads, greaterThan(reads));
+    expect(
+        find.descendant(
+            of: find.byKey(const ValueKey('home-new-task')),
+            matching: find.text('13 题')),
+        findsOneWidget);
   });
 
   for (final review in [false, true]) {

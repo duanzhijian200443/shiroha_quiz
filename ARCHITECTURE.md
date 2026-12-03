@@ -1397,7 +1397,7 @@ elapsed inference; the UI labels its recorded-event basis. The review
 bridge validates the exact nullable attempt/trace/review identity and eligibility
 again immediately before constructing existing ImportStaging inputs and pushing
 the route. The historical task_center_projection helper remains for compatibility
-tests only. Global schema is v34; accepted AR-R5A owns the retained v32 Proposal schema; PlanConfigScreen retirement and CP4 remain for B6.
+tests only. Global schema is v34; accepted AR-R5A owns the retained v32 Proposal schema.
 
 B2 implements injectable Training Config list, shared selector/editor and
 Presentation controller through Application ports. A single read transaction
@@ -1413,8 +1413,7 @@ dense ranks atomically; only changed rows advance revisions, with no member or
 preference writes. Stale or failed moves leave no partial ordering changes.
 Controller generation/dispose guards reject late loads, and busy state prevents
 overlapping UI mutations. Configuration CRUD never changes learning facts.
-Home/config production composition is now wired by B4/I2; the legacy
-PlanConfigScreen remains for compatibility pending B6 retirement. B2 implementation was merged by PR #230 with standing
+Home/config production composition is wired by B4/I2. B2 implementation was merged by PR #230 with standing
 PR CI success. PR #230 is merged, so B2 is historical accepted delivery under the current
 merged-PR recovery rule. Runtime schema is v34; accepted AR-R5A owns the retained v32 Proposal schema.
 TodayTrainingQueryAdapter captures one clock observation and injected local-day
@@ -1437,8 +1436,10 @@ return/reactivation/resume. Parse/configuration/create-import actions live in
 the header; the user deferred the production Home member-bank detail entry
 to a later configuration-page redesign, retaining its underlying capability.
 Other secondary entries and the real singleton StudyPlan remain.
-Production Home no longer consumes bank-scoped TodayContextQuery or
-PlanConfigScreen; their compatibility callers are retained.
+The bank-scoped compatibility card uses TodayContextQuery and opens the selected
+bank's detail. It offers bank switching only when its caller supplies the action.
+B6 removes PlanConfigScreen and its default route. CP4, including real-device
+visual acceptance, remains open.
 StudyPlan and TaskCenter boundaries above remain current truth. StudyPlan remains the single global ActiveStudyPlan and stays
 independent of TrainingContent. Delivery order, prerequisites and durable current
 state live in `docs/product/home-training-v3.md`; bounded execution packages are
