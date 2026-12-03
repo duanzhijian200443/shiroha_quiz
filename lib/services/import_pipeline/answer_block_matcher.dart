@@ -52,12 +52,25 @@ class AnswerBlockMatcher {
     r'(?:正式(?:的)?)?(?:标准|正确|参考)?答案\s*(?:如下|见下表)?\s*[:：。]?$',
   );
   static final RegExp _resultLink = RegExp(
-    r'(?:(?:计算|算|推|求|可)得|(?:得|算|推|求)(?:到|出)|可知|等于|得|为|是|有)\s*$',
+    r'(?:(?<inference>(?:计算|算|推|求|可)得|(?:得|算|推|求)(?:到|出)|可知|得)|(?<copula>等于|为|是)|有)\s*$',
   );
-  static final RegExp _reasoningContext = RegExp(
-    r'^(?:(?:由|从|根据|依据|按照|结合|经过).+|'
-    r'(?:计算|化简|代入|合并|求[和差积商])(?:后|可知.*|.+(?:可知|推出).*)?|'
-    r'.+相[加减乘除](?:后)?|答案|结果|结论)$',
+  static const _resultNames = {'答案', '结果', '结论'};
+  static const _operation =
+      r'(?:计算|化简|代入|合并|求[和差积商]|求解|解(?:方程|不等式)(?:组)?|移项|约分|通分|消元|验算|换算)';
+  static final RegExp _completedOperation = RegExp(
+    '^(?:(?:经(?:过)?|通过)?$_operation(?:.*(?:后|完毕))?|.+相[加减乘除](?:后)?)\$',
+  );
+  static final RegExp _inferenceInContext = RegExp(
+    '^(?:(?:由|从|根据|依据|按照|结合|经过).+?|$_operation.*?)(?:可知|得知|推知|推出|推断)(.*)\$',
+  );
+  static final RegExp _resultSubject = RegExp(
+    r'^(?:(?:这个|该|其|它的|所求|所得)?(?:数|数值|数量|值|结果|答案|结论|解)|'
+    r'(?:其|它的|该|所求的?|所得的?)(?:(?![由从将把到至的是为])[\u4e00-\u9fff])*(?:量|度|率|值|数|积|径|长))?$',
+  );
+  static final RegExp _basisLead = RegExp(r'^(?:由|从|根据|依据|按照|结合)\s*\S');
+  static final RegExp _clauseTail = RegExp(r'[，,；;：:]\s*$');
+  static final RegExp _basisForBareVerb = RegExp(
+    r'^(?:(?:根据|依据|按照|结合).+|(?:由|从)(?:此|.*(?:题意|题设|条件|公式|定理|定义|数据|图|表|等式|方程))(?:中)?)$',
   );
   static final RegExp _endPunctuation = RegExp(r'[。．.!！]$');
   static final RegExp _decimalAnswer = RegExp(r'^[0-9０-９]+[.．][0-9０-９]');
@@ -388,7 +401,9 @@ class AnswerBlockMatcher {
       };
 
   bool _restatesAnswer(String note, String localAnswer) {
-    final statement = note.replaceFirst(_endPunctuation, '').trimRight();
+    final statement = note.endsWith(localAnswer)
+        ? note
+        : note.replaceFirst(_endPunctuation, '').trimRight();
     if (!statement.endsWith(localAnswer)) return false;
     // A result clause can explain a known answer. In a longer number or noun
     // the same suffix is part of the new answer, including its punctuation.
@@ -396,10 +411,33 @@ class AnswerBlockMatcher {
         statement.substring(0, statement.length - localAnswer.length);
     final predicate = _resultLink.firstMatch(prefix);
     if (predicate == null) return false;
-    // A result predicate needs its own reasoning context. It cannot consume
-    // part of a term (可得利益), or an assignment's field name (计算结果=2).
-    final context = prefix.substring(0, predicate.start).trim();
-    return _reasoningContext.hasMatch(context);
+    final context = prefix
+        .substring(0, predicate.start)
+        .replaceFirst(_clauseTail, '')
+        .trim();
+    // A change of state can have the same source preposition and final copula
+    // as a derivation. The accepted row stays intact without a completed
+    // operation or an inference explicitly tied to its basis.
+    final inferred = _inferenceInContext.firstMatch(context);
+    if (inferred != null) {
+      // In “由题意可知这个数是二”, the subject points back to the result.
+      // Any substantive relation after “可知” is part of the complete answer.
+      return _resultSubject.hasMatch(inferred[1]!.trim());
+    }
+    if (predicate.namedGroup('copula') != null &&
+        _resultNames.contains(context)) {
+      return true;
+    }
+    if (_completedOperation.hasMatch(context)) return true;
+    final inference = predicate.namedGroup('inference');
+    if (inference == null ||
+        context.endsWith('的') ||
+        _resultLink.hasMatch(context)) {
+      return false;
+    }
+    return inference == '得'
+        ? _basisForBareVerb.hasMatch(context)
+        : _basisLead.hasMatch(context);
   }
 
   String? _exampleDirective(String line) {
@@ -457,6 +495,13 @@ class AnswerBlockMatcher {
       if (line.isEmpty) continue;
       paragraph++;
       if (match.start <= firstHeading) continue;
+      if (remaining != null && remaining > 0) {
+        // A counted example owns exactly these nonempty source paragraphs.
+        // Its contents cannot start, shorten or extend their enclosing span.
+        omitted[match.start] = paragraph;
+        remaining--;
+        continue;
+      }
       final directive = _exampleDirective(line);
       if (directive != null) {
         omitted[match.start] = paragraph;
@@ -468,14 +513,11 @@ class AnswerBlockMatcher {
       final heading = _answerStart.hasMatch(line) || _opensAnswerGroup(line);
       final entry = _numberPrefix.firstMatch(line);
       if (_exampleEnd.hasMatch(line) ||
-          remaining == null &&
-              sawEntry &&
-              (heading || entry == null || _startsSourcePrompt(line))) {
+          sawEntry && (heading || entry == null || _startsSourcePrompt(line))) {
         remaining = 0;
         continue;
       }
       omitted[match.start] = paragraph;
-      if (remaining != null) remaining--;
       if (!heading) sawEntry = true;
     }
     return omitted;

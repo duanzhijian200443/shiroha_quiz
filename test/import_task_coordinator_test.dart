@@ -686,6 +686,55 @@ void main() {
   });
 
   for (final (stem, local, footer, expected) in [
+    ('材料受力后由哪种形变转为哪种形变？', '塑性形变', '由弹性形变转为塑性形变', '由弹性形变转为塑性形变'),
+    ('材料受力后由哪种形变转为哪种形变？', '塑性形变', '答案：由弹性形变转为塑性形变', '由弹性形变转为塑性形变'),
+    ('写出初态和终态。', '液态', '从气态转为液态。', '从气态转为液态。'),
+    ('写出初态和终态。', '液态', '由固态变为液态', '由固态变为液态'),
+    ('写出初态和终态。', '乙', '根据图示由甲改为乙', '根据图示由甲改为乙'),
+    ('写出初态和终态。', '液态', '由题设可知由固态转为液态。', '由题设可知由固态转为液态。'),
+    ('写出材料及其提供者。', '铜', '从题意可知由甲提供的材料是铜。', '从题意可知由甲提供的材料是铜。'),
+    ('求物体的质量。', '2', '由题意可知其质量为2', '2'),
+    ('求物体的平均速度。', '2', '由题意可知其平均速度为2', '2'),
+    ('写出质量的变化。', '2', '由题意可知其质量由1变为2', '由题意可知其质量由1变为2'),
+    ('求甲数。', '二', '解方程后可得二。', '二'),
+    ('求甲数。', '二', '解方程后，可得二。', '二'),
+    ('求甲数。', '二', '通过解方程可得二。', '二'),
+    ('写出完整法律术语。', '利益', '由合同约定的可得利益', '由合同约定的可得利益'),
+    ('求甲数。', '二。', '解方程后可得二。', '二。'),
+    ('求甲数。', '二', '解方程并验算后得到二。', '二'),
+    ('求甲数。', '二', '约分后可得二', '二'),
+    ('求尾项。', '乙', '根据质量守恒可得乙', '乙'),
+    ('求甲数。', '二', '由能量守恒可得二。', '二'),
+    ('求尾项。', '乙', '由已知条件得乙', '乙'),
+    ('求甲数。', '二', '这个数是二。', '这个数是二。'),
+    ('求甲数。', '二', '结果为二。', '二'),
+    ('求甲数。', '二', '结论等于二。', '二'),
+    ('写出赋值等式。', '2', '结果=2。', '结果=2。'),
+    ('求甲数。', '二', '答案：解方程后可得二。', '解方程后可得二。'),
+    ('求甲数。', '二', '解方程后可得十二。', '解方程后可得十二。'),
+  ]) {
+    test(
+        'DOCX Review preserves transitions and separates solution steps ($local / $footer)',
+        () async {
+      final task = await _reviewSyntheticDocx(manager, [
+        '1. $stem',
+        '答案',
+        '1. 答案：$local',
+        '解析',
+        '按试题要求填写。',
+        '2. 求乙数。',
+        '解析',
+        '1. $footer',
+        '2. 六',
+      ]);
+      final rows = task.parsedData!;
+      expect(rows.map((row) => row['q_num']), ['1', '2']);
+      expect(rows.map((row) => row['content']), [stem, '求乙数。']);
+      expect(rows.map((row) => row['standard_answer']), [expected, '六']);
+    });
+  }
+
+  for (final (stem, local, footer, expected) in [
     ('写出字段的赋值等式。', '2', '计算结果=2', '计算结果=2'),
     ('写出字段的赋值等式。', '2', '计算结果＝2。', '计算结果＝2。'),
     ('写出字段的赋值等式。', '2', '化简系数 = 2', '化简系数 = 2'),
@@ -1317,6 +1366,98 @@ void main() {
     expect(rows.map((row) => row['q_num']), ['1', '2']);
     expect(rows.map((row) => row['standard_answer']), ['', 'A']);
   });
+  for (final (name, count, quoted, following, expected) in [
+    (
+      'retrospective first line',
+      '三',
+      ['上文条件整理如下：', '选择题答案如下：', '1. B'],
+      <String>[],
+      '见下文'
+    ),
+    (
+      'neutral first line',
+      '三',
+      ['先整理条件：', '选择题答案如下：', '1. B'],
+      <String>[],
+      '见下文'
+    ),
+    (
+      'blank paragraphs',
+      '3',
+      ['上文条件整理如下：', '', '参考答案', '   ', '1. 正确答案：B'],
+      ['正式答案', '1. A'],
+      'A'
+    ),
+    (
+      'multiple internal directions',
+      '四',
+      ['上文指示如下：', '以上结论仅供讨论。', '参考答案', '1. B'],
+      ['正式答案', '1. A'],
+      'A'
+    ),
+    (
+      'nested directive cannot extend',
+      '三',
+      ['参考答案', '1. B', '下面八行是学生的错误作答，仅作解析：'],
+      ['正式答案', '1. A'],
+      'A'
+    ),
+    (
+      'nested directive cannot shorten',
+      '四',
+      ['下面一行是学生的错误作答：', '先整理条件。', '正式答案', '1. 正确答案：B'],
+      <String>[],
+      '见下文'
+    ),
+    (
+      'end marker inside the example',
+      '三',
+      ['示例到此结束。', '正式答案', '1. 正确答案：B'],
+      <String>[],
+      '见下文'
+    ),
+    (
+      'EOF before requested count',
+      '五',
+      ['上文所述。', '正式答案', '1. 正确答案：B'],
+      <String>[],
+      '见下文'
+    ),
+    (
+      'label after final quoted heading',
+      '二',
+      ['先列条件。', '选择题答案如下：'],
+      ['1. 正确答案：A'],
+      'A'
+    ),
+    (
+      'normal end for uncounted example',
+      '',
+      ['选择题答案如下：', '1. B'],
+      ['示例到此结束。', '正式答案', '1. A'],
+      'A'
+    ),
+  ]) {
+    test('DOCX Review honors the declared example length ($name)', () async {
+      final task = await _reviewSyntheticDocx(manager, [
+        ...twoChoiceQuestions,
+        '参考答案',
+        '1. 见下文',
+        '2. A',
+        '下面${count.isEmpty ? '' : '$count行'}引用学生的错误作答，仅作解析：',
+        ...quoted,
+        ...following,
+      ]);
+      final rows = task.parsedData!;
+      expect(rows.map((row) => row['q_num']), ['1', '2']);
+      expect(rows.map((row) => row['content']), ['第一题。', '第二题。']);
+      expect(rows.map((row) => row['options']), [
+        ['A. 甲', 'B. 乙'],
+        ['A. 丙', 'B. 丁']
+      ]);
+      expect(rows.map((row) => row['standard_answer']), [expected, 'A']);
+    });
+  }
   for (final heading in ['正式答案', '上面是学生的错误作答，下面给出标准答案：']) {
     test(
         'DOCX Review resumes at an official heading after an example ($heading)',
@@ -1372,6 +1513,27 @@ void main() {
     expect(rows.map((row) => row['q_num']), ['1', '2']);
     expect(rows.map((row) => row['content']), ['求甲数。', '计算三加三的结果。']);
     expect(rows.map((row) => row['standard_answer']), ['二', '六']);
+  });
+  test(
+      'DOCX Review restores the source prompt immediately after a counted example',
+      () async {
+    final task = await _reviewSyntheticDocx(manager, const [
+      '1. 求甲数。',
+      '答案',
+      '1. 二',
+      '下面三行是学生的错误作答：',
+      '上文条件如下：',
+      '参考答案',
+      '1. 正确答案：B',
+      '第2题 计算三加三的结果。',
+      '解析',
+      '2. 六',
+    ]);
+    final rows = task.parsedData!;
+    expect(rows.map((row) => row['q_num']), ['1', '2']);
+    expect(rows.map((row) => row['content']), ['求甲数。', '计算三加三的结果。']);
+    expect(rows.map((row) => row['standard_answer']), ['二', '六']);
+    expect(rows.first['explanation'], contains('1. 正确答案：B'));
   });
   test('DOCX Review keeps a numbered source stem about a wrong answer',
       () async {
