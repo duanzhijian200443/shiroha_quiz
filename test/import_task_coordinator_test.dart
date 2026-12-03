@@ -473,6 +473,145 @@ void main() {
     expect(rows.map((row) => row['standard_answer']), ['二', '六']);
   });
 
+  for (final repeatFirstAnswer in [false, true]) {
+    test('DOCX Review treats 答案 inside a stem as prose ($repeatFirstAnswer)',
+        () async {
+      final task = await _reviewSyntheticDocx(manager, [
+        '1. 选出正确的项。',
+        'A. 甲',
+        'B. 乙',
+        '答案',
+        'A',
+        '2. 答案应保留几位小数？',
+        '解析',
+        if (repeatFirstAnswer) '1. A',
+        '2. 两位',
+      ]);
+      final rows = task.parsedData!;
+      expect(rows.map((row) => row['q_num']), ['1', '2']);
+      expect(rows.map((row) => row['content']), ['选出正确的项。', '答案应保留几位小数？']);
+      expect(rows.map((row) => row['standard_answer']), ['A', '两位']);
+    });
+  }
+
+  for (final (name, local, stem, appendix, expected) in [
+    ('missing answer', ['二'], '三加三等于多少？', ['1. 二'], ['二', '']),
+    ('numeric answer', ['2.0'], '求三个六的和。', ['1. 2.0', '2. 十八'], ['2.0', '十八']),
+    (
+      'numbered local answer',
+      ['1. 二', '解析', '可用两个单位计数。'],
+      '三加三等于多少？',
+      ['1. 二', '2. 六'],
+      ['二', '六']
+    ),
+    (
+      'labelled local answer',
+      ['1答案：二', '解析', '两个单位相加。'],
+      '三加三等于多少？',
+      ['1. 二', '2. 六'],
+      ['二', '六']
+    ),
+    (
+      'punctuated answer label',
+      ['1. 答案：二', '解析', '可用两个单位计数。'],
+      '三加三等于多少？',
+      ['1. 二', '2. 六'],
+      ['二', '六']
+    ),
+  ]) {
+    test('DOCX Review preserves the source stems with a $name', () async {
+      final task = await _reviewSyntheticDocx(manager, [
+        '1. 一加一等于多少？',
+        '答案',
+        ...local,
+        '2. $stem',
+        '解析',
+        ...appendix,
+      ]);
+      final rows = task.parsedData!;
+      expect(rows.map((row) => row['q_num']), ['1', '2']);
+      expect(rows.first['content'], contains('一加一等于多少？'));
+      expect(rows.last['content'], stem);
+      expect(rows.map((row) => row['standard_answer']), expected);
+    });
+  }
+
+  test('DOCX Review keeps labelled answer entries and ignores orphan entries',
+      () async {
+    final task = await _reviewSyntheticDocx(manager, const [
+      '1. 写出单位。',
+      '2. 保留几位？',
+      '参考答案',
+      'A',
+      '1. 答案：厘米',
+      '2. 答案：两位',
+      '3. 答案：未知？',
+      '4. 蓝色。',
+      '解析',
+      '4. 蓝色',
+      '5. B 你知道原因吗？',
+      '6. 本题逐项辨析如下。',
+      'A. 第一项不合适。',
+      'B. 第二项合适。',
+      '7. 计算机',
+    ]);
+    final rows = task.parsedData!;
+    expect(rows.map((row) => row['q_num']), ['1', '2']);
+    expect(rows.map((row) => row['content']), ['写出单位。', '保留几位？']);
+    expect(rows.map((row) => row['standard_answer']), ['厘米', '两位']);
+  });
+
+  for (final quantity in ['2.0', '2.0米']) {
+    test('DOCX Review does not turn $quantity into a skipped question number',
+        () async {
+      final task = await _reviewSyntheticDocx(manager, [
+        '1. 填写结果。',
+        '答案',
+        quantity,
+        '3. 求三个六的和。',
+        '解析',
+        '1. $quantity',
+        '3. 十八',
+      ]);
+      final rows = task.parsedData!;
+      expect(rows.map((row) => row['q_num']), ['1', '3']);
+      expect(rows.last['content'], '求三个六的和。');
+      expect(rows.map((row) => row['standard_answer']), [quantity, '十八']);
+    });
+  }
+
+  test('DOCX Review keeps option commentary across successive note headings',
+      () async {
+    final task = await _reviewSyntheticDocx(manager, const [
+      '1. 请选择正确项。',
+      'A. 甲',
+      'B. 乙',
+      '2. 求颜色。',
+      '3. 选出颜色。',
+      'A. 青',
+      'B. 红',
+      '参考答案',
+      '1. 见下文',
+      '2. 蓝色',
+      '3. A',
+      '分析：逐题说明。',
+      '解析',
+      '1. 正确答案：B',
+      'A. 第一项错。',
+      'B. 第二项对。',
+      '解析',
+      '2. B 只是选项点评。',
+      '3. 正确答案：B',
+      'A. 第一项正确。',
+      'B. 第二项错误。',
+    ]);
+    final byNumber = {
+      for (final row in task.parsedData!) row['q_num']: row['standard_answer']
+    };
+    expect(task.parsedData, hasLength(3));
+    expect(byNumber, {'1': 'B', '2': '蓝色', '3': 'A'});
+  });
+
   test('DOCX Review confirms an imperative stem from a later spaced key',
       () async {
     final task = await _reviewSyntheticDocx(manager, const [

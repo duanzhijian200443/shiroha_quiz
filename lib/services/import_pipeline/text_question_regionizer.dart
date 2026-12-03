@@ -41,6 +41,13 @@ class TextQuestionRegionizer {
     multiLine: true,
   );
 
+  static final RegExp _localAnswerHeading = RegExp(
+    r'^(?:参考答案|答案与解析|答案及解析|答案|解析)[ \t:：]*$',
+    multiLine: true,
+  );
+  static final RegExp _standaloneDecimal = RegExp(r'^\d+[.．]\d+$');
+  static final RegExp _explicitAnswerLabel = RegExp(r'^(?:正确答案|答案)\s*[:：]');
+
   RegionizerResult split(String rawText, Map<int, String> matchedAnswers) {
     final normalized = _normalize(rawText);
     final matches = <RegExpMatch>[];
@@ -69,6 +76,7 @@ class TextQuestionRegionizer {
 
     final candidates = <_Candidate>[];
     final rejectedCandidates = <int>[];
+    final stemEnds = <int, int>{};
     var explicitCandidateMax = 0;
 
     for (final match in uniqueMatches) {
@@ -106,6 +114,30 @@ class TextQuestionRegionizer {
         continue;
       }
 
+      // A retained local key is part of the raw body. Its numbered answer
+      // must not compete with the original stem in the longest-sequence pass.
+      final endOffset = lineEnd == -1 ? normalized.length : lineEnd;
+      final value = match.end <= endOffset
+          ? normalized.substring(match.end, endOffset).trim()
+          : '';
+      int? ownerEnd;
+      if (candidates.isNotEmpty &&
+          (_standaloneDecimal.hasMatch(candidateLine.trim()) ||
+              candidateLine.trim() == matchedAnswers[candidates.last.number])) {
+        ownerEnd = candidates.last.end;
+      } else if (value.isNotEmpty &&
+          (value == matchedAnswers[number] ||
+              _explicitAnswerLabel.hasMatch(value))) {
+        ownerEnd = stemEnds[number];
+      }
+      if (ownerEnd != null &&
+          ownerEnd <= startOffset &&
+          _localAnswerHeading
+              .hasMatch(normalized.substring(ownerEnd, startOffset))) {
+        rejectedCandidates.add(number);
+        continue;
+      }
+      stemEnds[number] = match.end;
       candidates.add(_Candidate(
         number: number,
         start: match.start,

@@ -8,15 +8,18 @@ class AnswerBlockMatcher {
     multiLine: true,
   );
 
+  static const _choiceToken = r'(?:[A-DＡ-Ｄ]{1,4}|[√×]|对|错|正确|错误)';
+  static const _choiceBoundary = r'(?=[\s，,。．.;；]|$)';
   static final RegExp _numberPrefix = RegExp(
     r'^\s*(?:第\s*)?(?<number>\d{1,3})(?!\d)(?<gap>\s*)'
     r'(?:(?<marker>题|[、:：.．])(?<spacing>\s*))?'
-    r'(?:(?<label>正确答案|答案)\s*)?[:：]?\s*',
+    r'(?:(?<label>正确答案|答案)(?=[:：\s]|$|'
+    '$_choiceToken$_choiceBoundary'
+    r')\s*)?[:：]?\s*',
   );
 
-  static final RegExp _choiceAnswer = RegExp(
-    r'^([A-DＡ-Ｄ]{1,4}|[√×]|对|错|正确|错误)(?=[\s，,。．.;；]|$)',
-  );
+  static final RegExp _choiceAnswer =
+      RegExp('^($_choiceToken)$_choiceBoundary');
 
   // Ordinary prose, in any language, may follow a separated choice token.
   static final RegExp _compactChoiceTail = RegExp(
@@ -39,6 +42,11 @@ class AnswerBlockMatcher {
   static final RegExp _decimalAnswer = RegExp(r'^[0-9０-９]+[.．][0-9０-９]');
   static final RegExp _startsWithDigit = RegExp(r'^[0-9０-９]');
   static final RegExp _equality = RegExp(r'[=＝]');
+  static final RegExp _questionForm = RegExp(r'[?？]\s*$|_{2,}');
+  static final RegExp _instruction = RegExp(
+    r'^(?:请|试问|试求|求|计算|证明|简述|写出|选出|选择|填写|判断|回答|比较|列举|说明)',
+  );
+  static final RegExp _explanatoryProse = RegExp(r'(本题|因为|所以|解析|分析|考查)');
 
   ({String questionBodyText, Map<int, String> answers, String answerBlockText})
       splitAnswerBlock(
@@ -57,7 +65,7 @@ class AnswerBlockMatcher {
     final earlierAnswers = <int, String>{};
     final precedingNumbers = _sourceNumbers(
         LineSplitter.split(rawText.substring(0, matches.first.start)));
-    final lastAnswerSection = <int, int>{};
+    final laterKeys = <int, ({int section, String answer})>{};
     final sections = <List<String>>[];
     for (var i = 0; i < matches.length; i++) {
       final end =
@@ -75,8 +83,8 @@ class AnswerBlockMatcher {
         for (final line in lines) {
           _readEntry(line, candidate, protected);
         }
-        for (final number in candidate.answers.keys) {
-          lastAnswerSection[number] = i;
+        for (final entry in candidate.answers.entries) {
+          laterKeys[entry.key] = (section: i, answer: entry.value);
         }
       }
     }
@@ -87,35 +95,35 @@ class AnswerBlockMatcher {
       final key = nestedNote
           ? lastValid
           : _AnswerKey(heading.start, Set.of(precedingNumbers));
-      precedingNumbers.addAll(_sourceNumbers(lines));
       final parentAnswers = nestedNote ? key.protectAnswers() : <int>{};
       final optionGroups = _numberedOptionGroups(lines);
       // A numbered stem with its options is body evidence. For a number
       // already present before the cut, the same layout can explain its options.
-      final newStem = nestedNote
-          ? null
-          : _newStemAfterInlineAnswer(lines, key, i, lastAnswerSection);
-      var newQuestion = false;
+      int? newStem;
       key.inExplanation = nestedNote;
       for (var j = 0; j < lines.length; j++) {
-        if (j == newStem) {
-          newQuestion = true;
+        if (_isNewStem(lines[j], key.sourceNumbers, i, laterKeys)) {
+          newStem = j;
           break;
         }
         final number = optionGroups[j];
         if (number != null) {
-          if (!parentAnswers.contains(number) &&
-              !key.sourceNumbers.contains(number) &&
-              (key.sourceNumbers.isNotEmpty ||
-                  !(key.hasAnswer(number) ||
-                      (key.inExplanation && key.hasAnswers)))) {
-            newQuestion = true;
-            break;
-          }
-          // A single objective token may introduce commentary on the options.
           final prefix = _numberPrefix.firstMatch(lines[j])!;
           final value = lines[j].substring(prefix.end).trim();
           final choice = _choiceAnswer.firstMatch(value);
+          if (!parentAnswers.contains(number) &&
+              !key.sourceNumbers.contains(number) &&
+              prefix.namedGroup('label') == null &&
+              choice == null &&
+              !((nestedNote || key.inExplanation) &&
+                  _explanatoryProse.hasMatch(value)) &&
+              (key.sourceNumbers.isNotEmpty ||
+                  !(key.hasAnswer(number) ||
+                      (key.inExplanation && key.hasAnswers)))) {
+            newStem = j;
+            break;
+          }
+          // A single objective token may introduce commentary on the options.
           if (choice != null &&
               (prefix.namedGroup('label') != null ||
                   (!key.inExplanation &&
@@ -127,13 +135,14 @@ class AnswerBlockMatcher {
         }
         _readEntry(lines[j], key, parentAnswers);
       }
-      if (newQuestion) {
+      if (newStem != null) {
         // A rejected cut keeps the new stem in the body. Keep the answers
         // already attached to source questions before that cut.
         if (lastValid != null) {
           earlierAnswers.addAll(lastValid.confirmedSourceAnswers);
         }
         earlierAnswers.addAll(key.confirmedSourceAnswers);
+        precedingNumbers.addAll(_sourceNumbers(lines.skip(newStem)));
         lastValid = null;
         continue;
       }
@@ -161,37 +170,39 @@ class AnswerBlockMatcher {
             int.parse(match[1]!),
       };
 
-  int? _newStemAfterInlineAnswer(List<String> lines, _AnswerKey key,
-      int section, Map<int, int> lastAnswerSection) {
-    if (lines.isEmpty || key.sourceNumbers.isEmpty) return null;
-    final first = _choiceAnswer.firstMatch(lines.first);
-    final standaloneChoice = first != null && first.end == lines.first.length;
-    final firstNumber = _numberPrefix.firstMatch(lines.first);
-    final unnumberedLead = _isSafeSubjectiveAnswer(lines.first) &&
-        (firstNumber == null || firstNumber.end == lines.first.length);
-    for (var i = 0; i < lines.length; i++) {
-      final line = lines[i];
-      final source = _sourceNumber.firstMatch(line);
-      if (source == null ||
-          _numberPrefix.firstMatch(line)?.namedGroup('label') != null) {
-        continue;
-      }
-      final number = int.parse(source[1]!);
-      if (key.sourceNumbers.contains(number)) continue;
-      final value = line.substring(source.end).trim();
-      if (value.isEmpty || _inlineExplanation.hasMatch(value)) continue;
-      final answeredLater = (lastAnswerSection[number] ?? -1) > section;
-      final asksQuestion = value.endsWith('?') || value.endsWith('？');
-      if (answeredLater && asksQuestion) return i;
-      // An unnumbered response can belong to the preceding question. A
-      // later numbered key corroborates that the new number belongs in the body.
-      if (i > 0 &&
-          (standaloneChoice || (unnumberedLead && answeredLater)) &&
-          !_choiceAnswer.hasMatch(value)) {
-        return i;
-      }
+  bool _isNewStem(String line, Set<int> sourceNumbers, int section,
+      Map<int, ({int section, String answer})> laterKeys) {
+    if (sourceNumbers.isEmpty) return false;
+    final source = _sourceNumber.firstMatch(line);
+    if (source == null) return false;
+    final number = int.parse(source[1]!);
+    if (sourceNumbers.contains(number) ||
+        _numberPrefix.firstMatch(line)?.namedGroup('label') != null) {
+      return false;
     }
-    return null;
+    final value = line.substring(source.end).trim();
+    if (_inlineExplanation.hasMatch(value) || _choiceAnswer.hasMatch(value)) {
+      return false;
+    }
+    // An actual prompt survives even when the appendix has no answer for it.
+    if (_questionForm.hasMatch(value)) return true;
+    final instruction = _instruction.hasMatch(value);
+    final completeSentence = value.endsWith('。');
+    if (instruction && completeSentence) return true;
+    // A later key can corroborate a declarative sentence or an unpunctuated
+    // instruction. Repeating an orphan answer does not create a source stem.
+    final later = laterKeys[number];
+    if (later == null ||
+        later.section <= section ||
+        (!instruction && !completeSentence)) {
+      return false;
+    }
+    final sentence = completeSentence
+        ? value.substring(0, value.length - 1).trimRight()
+        : value;
+    return !_explanatoryProse.hasMatch(value) &&
+        later.answer != value &&
+        later.answer != sentence;
   }
 
   Map<int, int> _numberedOptionGroups(List<String> lines) {
@@ -313,7 +324,7 @@ class AnswerBlockMatcher {
   bool _isSafeSubjectiveAnswer(String value) {
     final text = value.trim();
     if (text.isEmpty || text.length > 80) return false;
-    if (RegExp(r'(本题|因为|所以|解析|分析|考查)').hasMatch(text)) {
+    if (_explanatoryProse.hasMatch(text)) {
       return false;
     }
     return true;
