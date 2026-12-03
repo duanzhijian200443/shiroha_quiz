@@ -251,6 +251,7 @@ class ImportPipelineService {
                 sourceName: sourceName,
                 taskId: taskId,
                 documentSignals: parsedDoc.signals,
+                explanationRetentionMode: request.explanationRetentionMode,
               );
 
               allWarnings.addAll(docxParseRes.warnings);

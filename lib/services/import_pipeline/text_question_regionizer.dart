@@ -52,15 +52,18 @@ class TextQuestionRegionizer {
       {List<DocxLocalSection> localSections = const []}) {
     final normalized = _normalize(rawText);
     final localLineStarts = <int>{};
-    final attachments = <({int start, DocxLocalSection section})>[];
+    final attachments = <({int start, int end, DocxLocalSection section})>[];
     if (localSections.isNotEmpty) {
       final paragraphs = RegExp(r'^[^\n]+', multiLine: true)
           .allMatches(normalized)
           .where((m) => m[0]!.trim().isNotEmpty)
           .toList();
       for (final section in localSections) {
-        attachments
-            .add((start: paragraphs[section.start].start, section: section));
+        attachments.add((
+          start: paragraphs[section.start].start,
+          end: paragraphs[section.end - 1].end,
+          section: section
+        ));
         for (var p = section.start; p < section.end; p++) {
           localLineStarts.add(paragraphs[p].start);
         }
@@ -241,18 +244,29 @@ class TextQuestionRegionizer {
           ? candidates[chronologicalIndices[i + 1]].start
           : normalized.length;
       final text = normalized.substring(startOffset, endOffset).trim();
-      ({int start, DocxLocalSection section})? attached;
+      final parts = <String>[];
+      final notes = <String>[];
+      String? localAnswer;
+      var cursor = startOffset;
       while (nextAttachment < attachments.length &&
           attachments[nextAttachment].start < endOffset) {
         final local = attachments[nextAttachment++];
         if (local.start >= startOffset &&
             local.section.owner == candidate.number) {
-          attached ??= local;
+          parts.add(normalized.substring(cursor, local.start).trim());
+          cursor = local.end;
+          localAnswer = local.section.answer ?? localAnswer;
+          if (local.section.explanation.isNotEmpty) {
+            notes.add(local.section.explanation);
+          }
         }
       }
-      final body = attached == null
-          ? text
-          : normalized.substring(startOffset, attached.start).trim();
+      final attached = parts.isNotEmpty;
+      final body = attached
+          ? ([...parts, normalized.substring(cursor, endOffset).trim()]
+              .where((part) => part.isNotEmpty)
+              .join('\n'))
+          : text;
 
       acceptedNumbers.add(candidate.number);
       if (candidate.number > maxNumber) {
@@ -277,12 +291,11 @@ class TextQuestionRegionizer {
         TextQuestionRegion(
           number: candidate.number,
           rawText: text,
-          assemblyText: attached == null ? null : body,
-          localExplanation: attached?.section.explanation,
+          assemblyText: attached ? body : null,
+          localExplanation: notes.isEmpty ? null : notes.join('\n'),
           startOffset: startOffset,
           endOffset: endOffset,
-          answerText:
-              matchedAnswers[candidate.number] ?? attached?.section.answer,
+          answerText: matchedAnswers[candidate.number] ?? localAnswer,
           kind: kind,
           health: health,
           diagnostics: regionDiagnostics,

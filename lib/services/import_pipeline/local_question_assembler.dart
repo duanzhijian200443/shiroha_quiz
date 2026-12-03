@@ -1,3 +1,4 @@
+import 'docx_field_boundaries.dart';
 import 'import_question_field_policy.dart';
 import 'text_question_region.dart';
 
@@ -24,11 +25,9 @@ class LocalQuestionAssembler {
     ];
     var working = _normalizeText(region.assemblyText ?? region.rawText);
 
-    final inlineAnswer = _extractInlineAnswer(working);
-    working = inlineAnswer.remainingText;
-
     final inlineExplanation = _extractInlineExplanation(working);
-    working = inlineExplanation.remainingText;
+    final inlineAnswer = _extractInlineAnswer(inlineExplanation.remainingText);
+    working = inlineAnswer.remainingText;
 
     final optionExtract = _extractOptions(working);
 
@@ -109,27 +108,40 @@ class LocalQuestionAssembler {
 
   _AnswerExtract _extractInlineAnswer(String text) {
     final regex = RegExp(
-      r'(?:^|[\s\n。；;])(?:标准答案|正确答案|答案)\s*[:：]?\s*([A-DＡ-Ｄ]{1,4}|[√×]|对|错|正确|错误)(?=[\s，,。．.;；]|$)',
+      r'(?:^|(?<=[\s。；;]))(?:标准答案|正确答案|答案)[ \t]*(?:'
+      r'[:：]?[ \t]*([A-DＡ-Ｄ]{1,4}|[√×]|对|错|正确|错误)(?=[\s，,。．.;；]|$)|'
+      r'[:：][ \t]*([^\r\n]+))',
       caseSensitive: false,
+      multiLine: true,
     );
+    for (final match in _sourceFields(text, regex)) {
+      final answer = (match[1] ?? match[2])!.trim();
+      if (answer.isNotEmpty &&
+          _cleanStem(text.substring(0, match.start)).isNotEmpty) {
+        return _AnswerExtract(
+            answer, text.replaceRange(match.start, match.end, '').trim());
+      }
+    }
+    return _AnswerExtract(null, text);
+  }
 
-    final match = regex.firstMatch(text);
-    if (match == null) return _AnswerExtract(null, text);
-
-    final answer = match.group(1)?.trim();
-    final remaining = text.replaceRange(match.start, match.end, ' ').trim();
-
-    return _AnswerExtract(answer, remaining);
+  Iterable<RegExpMatch> _sourceFields(String text, RegExp labels) {
+    final option = RegExp(r'^[ \t]*[（(]?[A-DＡ-Ｄ][)）.．、]\s*');
+    return unquotedDocxFields(text, labels).where((match) {
+      final start =
+          match.start == 0 ? 0 : text.lastIndexOf('\n', match.start - 1) + 1;
+      return !option.hasMatch(text.substring(start, match.start));
+    });
   }
 
   _ExplanationExtract _extractInlineExplanation(String text) {
     final regex = RegExp(
-      r'(?:^|[\n。；;]|[\.．]\s+)\s*(?:答案解析|解析|分析)\s*[:：]?\s*',
+      r'(?:^|(?<=[\s。；;]))(?:答案解析|解析|分析)(?:[ \t]*[:：][ \t]*|[ \t]+|(?=\n|$))',
       caseSensitive: false,
       multiLine: true,
     );
 
-    final match = regex.firstMatch(text);
+    final match = _sourceFields(text, regex).firstOrNull;
     if (match == null) return _ExplanationExtract(null, text);
 
     // boundary 之前的文本从 match.start 截取，去除边界空白

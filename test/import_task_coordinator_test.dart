@@ -100,6 +100,8 @@ Future<ImportTask> _reviewSyntheticDocx(
   expect(task.status, TaskStatus.pendingReview);
   expect(task.attemptState, ImportAttemptState.readyForReview);
   expect(task.diagnostics?[TaskManager.keyImportStorageRoute], 'legacyV1');
+  expect(task.parsedData!.every((row) => row[docxSectionFieldsV1Key] == true),
+      isTrue);
   expect(task.bankName, 'Synthetic bank');
   expect(task.folderName, 'Synthetic folder');
   return task;
@@ -317,6 +319,151 @@ void main() {
         ['A', 'B', '蓝色', '温度变化', '']);
   });
 
+  for (final (heading, row, answer, note) in [
+    ('解析', '答案：B', '', '答案：B'),
+    ('参考答案', '答案：B', 'B', ''),
+    ('答案与解析', '答案：B 解析：说明甲。', 'B', '说明甲。'),
+    ('答案及解析', 'B 解析：说明甲。', 'B', '说明甲。'),
+    ('答案与解析', 'B', '', 'B'),
+    ('答案与解析', '答案：蓝色 解析：说明甲。', '蓝色', '说明甲。'),
+    ('答案与解析', '答案：B。解析：说明甲。', 'B', '说明甲。'),
+    ('答案与解析', '答案：B；解析：说明甲。', 'B', '说明甲。'),
+    ('答案与解析', '解析：说明甲。答案：B', 'B', '说明甲。'),
+    ('答案与解析', '解析：说明甲，答案：B', 'B', '说明甲'),
+    ('答案与解析', '解析：学生写“错误。答案：A”，另说「反例；答案：B」。', '', '学生写“错误。答案：A”，另说「反例；答案：B」。'),
+    ('答案与解析', '蓝色 解析：说明甲。', '', '蓝色 解析：说明甲。'),
+    ('答案与解析', '学生写下 B 解析：说明甲。', '', '学生写下 B 解析：说明甲。'),
+    ('答案与解析', '示例原文写着“答案：B”。', '', '示例原文写着“答案：B”。'),
+  ]) {
+    test('DOCX Review dispatch assigns fields by section ($heading $row)',
+        () async {
+      final task = await _reviewSyntheticDocx(
+          manager,
+          [
+            '1. 请选择符合条件的选项。',
+            'A. 甲',
+            'B. 乙',
+            heading,
+            '1. $row',
+          ],
+          retention: ExplanationRetentionMode.allQuestionTypes);
+      final item = task.parsedData!.single;
+      expect(item['q_num'], '1');
+      expect(item['content'], '请选择符合条件的选项。');
+      expect(item['options'], ['A. 甲', 'B. 乙']);
+      expect(item['standard_answer'], answer);
+      expect(item['explanation'], note);
+      expect(item['raw_explanation'], note.isEmpty ? isNull : note);
+    });
+  }
+
+  for (final extraSource in [false, true]) {
+    test(
+        'DOCX Review keeps all declared points with their explanation owner ($extraSource)',
+        () async {
+      final task = await _reviewSyntheticDocx(
+          manager,
+          [
+            '1. 选择符合条件的选项。',
+            'A. 甲',
+            'B. 乙',
+            if (extraSource) ...['2. 选择另一项。', 'A. 丙', 'B. 丁'],
+            '解析',
+            '1. 下面两点说明第一题。',
+            '1. 为什么选甲？',
+            '2. 为什么排除乙？',
+            'A. 甲满足要求。',
+            'B. 乙缺少条件。',
+            if (extraSource) '第2题：第二区仅需检查丙丁。',
+          ],
+          retention: newDocumentImportExplanationRetentionMode);
+      final rows = task.parsedData!;
+      expect(rows.map((row) => row['q_num']), ['1', if (extraSource) '2']);
+      expect(
+          rows.map((row) => row['standard_answer']), ['', if (extraSource) '']);
+      expect(rows.first['options'], ['A. 甲', 'B. 乙']);
+      expect(rows.first['explanation'],
+          '下面两点说明第一题。\n1. 为什么选甲？\n2. 为什么排除乙？\nA. 甲满足要求。\nB. 乙缺少条件。');
+      if (extraSource) expect(rows.last['explanation'], '第二区仅需检查丙丁。');
+    });
+  }
+
+  test(
+      'DOCX Review keeps an explicit inline subjective answer outside a pure explanation',
+      () async {
+    final task = await _reviewSyntheticDocx(manager, const [
+      '1. 求甲数。 答案：2',
+      '解析',
+      '1. 学生将答案写为七。',
+    ]);
+    final row = task.parsedData!.single;
+    expect(row['content'], '求甲数。');
+    expect(row['standard_answer'], '2');
+    expect(row['explanation'], '学生将答案写为七。');
+  });
+
+  for (final heading in ['解析', '参考答案']) {
+    test(
+        'DOCX Review keeps a numbered correction in the declared field ($heading)',
+        () async {
+      final task = await _reviewSyntheticDocx(manager, [
+        '1. 求甲数。',
+        '答案',
+        '1. 二',
+        '2. 求乙数。',
+        heading,
+        '1. 十二。',
+        '2. 六',
+      ]);
+      final rows = task.parsedData!;
+      expect(rows.map((row) => row['q_num']), ['1', '2']);
+      expect(rows.map((row) => row['content']), ['求甲数。', '求乙数。']);
+      expect(rows.map((row) => row['standard_answer']),
+          heading == '解析' ? ['二', ''] : ['十二。', '六']);
+      expect(rows.map((row) => row['explanation']),
+          heading == '解析' ? ['十二。', '六'] : ['', '']);
+      expect(rows.every((row) => row[docxSectionFieldsV1Key] == true), isTrue);
+    });
+  }
+  test(
+      'DOCX Review keeps a retrospective mention of two steps with its own source',
+      () async {
+    final task = await _reviewSyntheticDocx(manager, const [
+      '1. 求甲数。',
+      '2. 求乙数。',
+      '解析',
+      '1. 用两步计算得出甲数。',
+      '2. 乙数由三与四相加。',
+    ]);
+    final rows = task.parsedData!;
+    expect(rows.map((row) => row['q_num']), ['1', '2']);
+    expect(rows.map((row) => row['standard_answer']), ['', '']);
+    expect(rows.map((row) => row['explanation']), ['用两步计算得出甲数。', '乙数由三与四相加。']);
+  });
+  for (final actualKey in [false, true]) {
+    test(
+        'DOCX Review ignores a quoted heading before the first independent key ($actualKey)',
+        () async {
+      final task = await _reviewSyntheticDocx(
+          manager,
+          [
+            '1. 请选择正确项。',
+            '下面两行是学生的错误作答，仅作解析：',
+            '参考答案',
+            '1. 正确答案：B',
+            'A. 甲',
+            'B. 乙',
+            if (actualKey) ...['参考答案', '1. A'],
+          ],
+          retention: newDocumentImportExplanationRetentionMode);
+      final row = task.parsedData!.single;
+      expect(row['content'], '请选择正确项。');
+      expect(row['options'], ['A. 甲', 'B. 乙']);
+      expect(row['standard_answer'], actualKey ? 'A' : '');
+      expect(row['explanation'], contains('1. 正确答案：B'));
+    });
+  }
+
   test('DOCX Review keeps a formula continuation out of an unanswered item',
       () async {
     final task = await _reviewSyntheticDocx(manager, const [
@@ -333,6 +480,23 @@ void main() {
     final rows = task.parsedData!;
     expect(rows.map((row) => row['q_num']), ['1', '2', '3']);
     expect(rows.map((row) => row['standard_answer']), ['A', '', 'X = 4']);
+  });
+  test(
+      'DOCX Review keeps the final question-local answer followed only by an explanation',
+      () async {
+    final task = await _reviewSyntheticDocx(manager, const [
+      '1. 求甲数。',
+      '2. 求乙数。',
+      '答案',
+      '六',
+      '解析',
+      '乙由两个三组成。',
+    ]);
+    final rows = task.parsedData!;
+    expect(rows.map((row) => row['q_num']), ['1', '2']);
+    expect(rows.map((row) => row['content']), ['求甲数。', '求乙数。']);
+    expect(rows.map((row) => row['standard_answer']), ['', '六']);
+    expect(rows.map((row) => row['explanation']), ['', '乙由两个三组成。']);
   });
 
   test('DOCX Review keeps a spaced ratio equation with its explanation',
@@ -401,7 +565,8 @@ void main() {
       ['A. 甲', 'B. 乙'],
       ['A. 丙', 'B. 丁'],
     ]);
-    expect(rows.map((row) => row['standard_answer']), ['A', 'B']);
+    expect(rows.map((row) => row['standard_answer']), ['A', '']);
+    expect(rows.last['raw_explanation'], 'B');
   });
 
   test('DOCX Review keeps compact decimal quantities in subjective keys',
@@ -474,7 +639,8 @@ void main() {
     expect(rows.map((row) => row['q_num']), ['1', '2']);
     expect(rows[0]['content'], contains('一加一等于多少？'));
     expect(rows[1]['content'], '三加三等于多少？');
-    expect(rows.map((row) => row['standard_answer']), ['二', '六']);
+    expect(rows.map((row) => row['standard_answer']), ['二', '']);
+    expect(rows.last['raw_explanation'], '六');
   });
 
   for (final (local, note, stem, answer) in [
@@ -503,7 +669,8 @@ void main() {
         expect(rows.map((row) => row['q_num']), ['1', '2']);
         expect(rows.first['content'], contains('一加一等于多少？'));
         expect(rows.last['content'], stem);
-        expect(rows.map((row) => row['standard_answer']), ['二', answer]);
+        expect(rows.map((row) => row['standard_answer']), ['二', '']);
+        expect(rows.last['raw_explanation'], answer.isEmpty ? isNull : answer);
       });
     }
   }
@@ -541,7 +708,8 @@ void main() {
       expect(rows.first['standard_answer'], 'B');
       if (following != 0) {
         expect(rows.last['content'], '计算三加三的结果。');
-        expect(rows.last['standard_answer'], '六');
+        expect(rows.last['standard_answer'], '');
+        expect(rows.last['raw_explanation'], '六');
       }
     });
   }
@@ -595,7 +763,8 @@ void main() {
   }
 
   for (final correction in ['1. 三', '1. 答案：三。']) {
-    test('DOCX Review keeps a distinct final correction ($correction)',
+    test(
+        'DOCX Review keeps a correction written in a pure explanation as a note ($correction)',
         () async {
       final task = await _reviewSyntheticDocx(manager, [
         '1. 求甲数。',
@@ -610,8 +779,9 @@ void main() {
       ]);
       final rows = task.parsedData!;
       expect(rows.map((row) => row['content']), ['求甲数。', '求乙数。']);
-      expect(rows.map((row) => row['standard_answer']),
-          [correction.endsWith('。') ? '三。' : '三', '六']);
+      expect(rows.map((row) => row['standard_answer']), ['二', '']);
+      expect(rows.first['explanation'], contains(correction.substring(3)));
+      expect(rows.last['explanation'], '六');
     });
   }
 
@@ -633,22 +803,23 @@ void main() {
     expect(rows.first['explanation'], contains('两个单位相加'));
   });
 
-  for (final (local, footer, expected) in [
-    ('二', '十二。', '十二。'),
-    ('二', '十二', '十二'),
-    ('二', '答案：十二。', '十二。'),
-    ('三米', '十三米。', '十三米。'),
-    ('计算机', '台式计算机。', '台式计算机。'),
-    ('蓝色', '深蓝色。', '深蓝色。'),
-    ('2', 'x=2', 'X=2'),
-    ('2', 'x＝2。', 'X＝2。'),
-    ('二', 'x等于二', 'X等于二'),
-    ('二', '两个单位相加得二。', '二'),
-    ('二', '一和一相加为二。', '二'),
-    ('二', '两个单位相加是二。', '二'),
-    ('二', '计算后得到二', '二'),
+  for (final (local, footer) in [
+    ('二', '十二。'),
+    ('二', '十二'),
+    ('二', '答案：十二。'),
+    ('三米', '十三米。'),
+    ('计算机', '台式计算机。'),
+    ('蓝色', '深蓝色。'),
+    ('2', 'x=2'),
+    ('2', 'x＝2。'),
+    ('二', 'x等于二'),
+    ('二', '两个单位相加得二。'),
+    ('二', '一和一相加为二。'),
+    ('二', '两个单位相加是二。'),
+    ('二', '计算后得到二'),
   ]) {
-    test('DOCX Review distinguishes a correction from a restatement ($footer)',
+    test(
+        'DOCX Review retains corrections and restatements as source explanations ($footer)',
         () async {
       final task = await _reviewSyntheticDocx(manager, [
         '1. 写出甲的值。',
@@ -664,7 +835,9 @@ void main() {
       final rows = task.parsedData!;
       expect(rows.map((row) => row['q_num']), ['1', '2']);
       expect(rows.map((row) => row['content']), ['写出甲的值。', '求乙数。']);
-      expect(rows.map((row) => row['standard_answer']), [expected, '六']);
+      expect(rows.map((row) => row['standard_answer']), [local, '']);
+      expect(rows.first['explanation'], contains(footer));
+      expect(rows.last['explanation'], '六');
       expect(rows.first['explanation'], contains('按已知条件确定'));
     });
   }
@@ -685,36 +858,36 @@ void main() {
     expect(rows.single['standard_answer'], '鼠标');
   });
 
-  for (final (stem, local, footer, expected) in [
-    ('材料受力后由哪种形变转为哪种形变？', '塑性形变', '由弹性形变转为塑性形变', '由弹性形变转为塑性形变'),
-    ('材料受力后由哪种形变转为哪种形变？', '塑性形变', '答案：由弹性形变转为塑性形变', '由弹性形变转为塑性形变'),
-    ('写出初态和终态。', '液态', '从气态转为液态。', '从气态转为液态。'),
-    ('写出初态和终态。', '液态', '由固态变为液态', '由固态变为液态'),
-    ('写出初态和终态。', '乙', '根据图示由甲改为乙', '根据图示由甲改为乙'),
-    ('写出初态和终态。', '液态', '由题设可知由固态转为液态。', '由题设可知由固态转为液态。'),
-    ('写出材料及其提供者。', '铜', '从题意可知由甲提供的材料是铜。', '从题意可知由甲提供的材料是铜。'),
-    ('求物体的质量。', '2', '由题意可知其质量为2', '2'),
-    ('求物体的平均速度。', '2', '由题意可知其平均速度为2', '2'),
-    ('写出质量的变化。', '2', '由题意可知其质量由1变为2', '由题意可知其质量由1变为2'),
-    ('求甲数。', '二', '解方程后可得二。', '二'),
-    ('求甲数。', '二', '解方程后，可得二。', '二'),
-    ('求甲数。', '二', '通过解方程可得二。', '二'),
-    ('写出完整法律术语。', '利益', '由合同约定的可得利益', '由合同约定的可得利益'),
-    ('求甲数。', '二。', '解方程后可得二。', '二。'),
-    ('求甲数。', '二', '解方程并验算后得到二。', '二'),
-    ('求甲数。', '二', '约分后可得二', '二'),
-    ('求尾项。', '乙', '根据质量守恒可得乙', '乙'),
-    ('求甲数。', '二', '由能量守恒可得二。', '二'),
-    ('求尾项。', '乙', '由已知条件得乙', '乙'),
-    ('求甲数。', '二', '这个数是二。', '这个数是二。'),
-    ('求甲数。', '二', '结果为二。', '二'),
-    ('求甲数。', '二', '结论等于二。', '二'),
-    ('写出赋值等式。', '2', '结果=2。', '结果=2。'),
-    ('求甲数。', '二', '答案：解方程后可得二。', '解方程后可得二。'),
-    ('求甲数。', '二', '解方程后可得十二。', '解方程后可得十二。'),
+  for (final (stem, local, footer) in [
+    ('材料受力后由哪种形变转为哪种形变？', '塑性形变', '由弹性形变转为塑性形变'),
+    ('材料受力后由哪种形变转为哪种形变？', '塑性形变', '答案：由弹性形变转为塑性形变'),
+    ('写出初态和终态。', '液态', '从气态转为液态。'),
+    ('写出初态和终态。', '液态', '由固态变为液态'),
+    ('写出初态和终态。', '乙', '根据图示由甲改为乙'),
+    ('写出初态和终态。', '液态', '由题设可知由固态转为液态。'),
+    ('写出材料及其提供者。', '铜', '从题意可知由甲提供的材料是铜。'),
+    ('求物体的质量。', '2', '由题意可知其质量为2'),
+    ('求物体的平均速度。', '2', '由题意可知其平均速度为2'),
+    ('写出质量的变化。', '2', '由题意可知其质量由1变为2'),
+    ('求甲数。', '二', '解方程后可得二。'),
+    ('求甲数。', '二', '解方程后，可得二。'),
+    ('求甲数。', '二', '通过解方程可得二。'),
+    ('写出完整法律术语。', '利益', '由合同约定的可得利益'),
+    ('求甲数。', '二。', '解方程后可得二。'),
+    ('求甲数。', '二', '解方程并验算后得到二。'),
+    ('求甲数。', '二', '约分后可得二'),
+    ('求尾项。', '乙', '根据质量守恒可得乙'),
+    ('求甲数。', '二', '由能量守恒可得二。'),
+    ('求尾项。', '乙', '由已知条件得乙'),
+    ('求甲数。', '二', '这个数是二。'),
+    ('求甲数。', '二', '结果为二。'),
+    ('求甲数。', '二', '结论等于二。'),
+    ('写出赋值等式。', '2', '结果=2。'),
+    ('求甲数。', '二', '答案：解方程后可得二。'),
+    ('求甲数。', '二', '解方程后可得十二。'),
   ]) {
     test(
-        'DOCX Review preserves transitions and separates solution steps ($local / $footer)',
+        'DOCX Review retains transitions and solution steps in the explanation ($local / $footer)',
         () async {
       final task = await _reviewSyntheticDocx(manager, [
         '1. $stem',
@@ -730,25 +903,28 @@ void main() {
       final rows = task.parsedData!;
       expect(rows.map((row) => row['q_num']), ['1', '2']);
       expect(rows.map((row) => row['content']), [stem, '求乙数。']);
-      expect(rows.map((row) => row['standard_answer']), [expected, '六']);
+      expect(rows.map((row) => row['standard_answer']), [local, '']);
+      expect(rows.first['explanation'], contains(footer));
+      expect(rows.last['explanation'], '六');
     });
   }
 
-  for (final (stem, local, footer, expected) in [
-    ('写出字段的赋值等式。', '2', '计算结果=2', '计算结果=2'),
-    ('写出字段的赋值等式。', '2', '计算结果＝2。', '计算结果＝2。'),
-    ('写出字段的赋值等式。', '2', '化简系数 = 2', '化简系数 = 2'),
-    ('写出完整名称。', '利益', '可得利益', '可得利益'),
-    ('写出完整名称。', '利益', '预期可得利益。', '预期可得利益。'),
-    ('写出完整名称。', '利益损失', '可得利益损失', '可得利益损失'),
-    ('写出完整名称。', '的值', '求得的值。', '求得的值。'),
-    ('求甲数。', '二', '从题意可知这个数是二。', '二'),
-    ('求甲数。', '二', '由条件可知其值为二', '二'),
-    ('求甲数。', '二', '代入条件可知这个数是二。', '二'),
-    ('求甲数。', '2', '根据题意计算可得2。', '2'),
-    ('求所得类别。', '利益', '由此可得利益。', '利益'),
+  for (final (stem, local, footer) in [
+    ('写出字段的赋值等式。', '2', '计算结果=2'),
+    ('写出字段的赋值等式。', '2', '计算结果＝2。'),
+    ('写出字段的赋值等式。', '2', '化简系数 = 2'),
+    ('写出完整名称。', '利益', '可得利益'),
+    ('写出完整名称。', '利益', '预期可得利益。'),
+    ('写出完整名称。', '利益损失', '可得利益损失'),
+    ('写出完整名称。', '的值', '求得的值。'),
+    ('求甲数。', '二', '从题意可知这个数是二。'),
+    ('求甲数。', '二', '由条件可知其值为二'),
+    ('求甲数。', '二', '代入条件可知这个数是二。'),
+    ('求甲数。', '2', '根据题意计算可得2。'),
+    ('求所得类别。', '利益', '由此可得利益。'),
   ]) {
-    test('DOCX Review separates fields and terms from derivations ($footer)',
+    test(
+        'DOCX Review retains fields, terms and derivations in the explanation ($footer)',
         () async {
       final task = await _reviewSyntheticDocx(manager, [
         '1. $stem',
@@ -764,67 +940,22 @@ void main() {
       final rows = task.parsedData!;
       expect(rows.map((row) => row['q_num']), ['1', '2']);
       expect(rows.map((row) => row['content']), [stem, '求乙数。']);
-      expect(rows.map((row) => row['standard_answer']), [expected, '六']);
+      expect(rows.map((row) => row['standard_answer']), [local, '']);
+      expect(rows.first['explanation'], contains(footer));
+      expect(rows.last['explanation'], '六');
     });
   }
 
-  for (final (stem, footer, expected) in [
-    ('求物体的质量。', '由题意可知其质量为2', '2'),
-    ('求物体的质量。', '由题意可知质量为2', '2'),
-    ('求物体的质量。', '由题意可知该物体的质量为2', '2'),
-    ('求物体的平均速度。', '由题意可知其平均速度为2', '2'),
-    ('求物体的平均速度。', '由题意可知平均速度为2', '2'),
-    ('写出质量的变化。', '由题意可知质量由1变为2', '由题意可知质量由1变为2'),
+  for (final (stem, footer) in [
+    ('求物体的质量。', '由题意可知其质量为2'),
+    ('求物体的质量。', '由题意可知质量为2'),
+    ('求物体的质量。', '由题意可知该物体的质量为2'),
+    ('求物体的平均速度。', '由题意可知其平均速度为2'),
+    ('求物体的平均速度。', '由题意可知平均速度为2'),
+    ('写出质量的变化。', '由题意可知质量由1变为2'),
   ]) {
-    test('DOCX Review matches the requested measure ($stem $footer)', () async {
-      final task = await _reviewSyntheticDocx(manager, [
-        '1. $stem',
-        '答案',
-        '1. 答案：2',
-        '解析',
-        '按试题要求填写。',
-        '2. 求乙数。',
-        '解析',
-        '1. $footer',
-        '2. 六',
-      ]);
-      final rows = task.parsedData!;
-      expect(rows.map((row) => row['q_num']), ['1', '2']);
-      expect(rows.map((row) => row['content']), [stem, '求乙数。']);
-      expect(rows.map((row) => row['standard_answer']), [expected, '六']);
-    });
-  }
-
-  for (final (stem, footer, expected) in [
-    ('已知密度，求物体的质量。', '由题意可知质量为2', '2'),
-    ('已知质量，求密度。', '由题意可知质量为2', '由题意可知质量为2'),
-    ('已知物体的密度，求其速度。', '由题意可知其密度为2', '由题意可知其密度为2'),
-    ('已知物体的密度，求其速度。', '由题意可知速度为2', '2'),
-    ('甲的质量是多少？', '由题意可知甲的质量为2', '2'),
-    ('甲的质量是多少？', '由题意可知乙的质量为2', '由题意可知乙的质量为2'),
-    ('乙球的质量为1，求甲球的质量。', '由题意可知甲球的质量为2', '2'),
-    ('乙球的质量为1，求甲球的质量。', '由题意可知乙球的质量为2', '由题意可知乙球的质量为2'),
-    ('求甲球的质量。', '由题意可知该球的质量为2', '2'),
-    ('已知甲球的速度，求甲球的质量。', '由题意可知速度为2', '由题意可知速度为2'),
-    ('求物体的平均速度。', '由题意可知速度为2', '由题意可知速度为2'),
-    ('求物体的平均速度。', '由题意可知瞬时速度为2', '由题意可知瞬时速度为2'),
-    ('求物体的质量。', '由题意可知其速度和质量为2', '由题意可知其速度和质量为2'),
-    ('求巡航速度。', '由题意可知速度为2', '由题意可知速度为2'),
-    ('求角速度。', '由题意可知速度为2', '由题意可知速度为2'),
-    ('求角速度。', '由题意可知角速度为2', '2'),
-    ('求摩尔质量。', '由题意可知质量为2', '由题意可知质量为2'),
-    ('求摩尔质量。', '由题意可知摩尔质量为2', '2'),
-    ('求该物体的质量。', '由题意可知物体的质量为2', '2'),
-    ('求甲车的巡航速度。', '由题意可知巡航速度为2', '2'),
-    ('求甲乙两球的质量。', '由题意可知质量为2', '由题意可知质量为2'),
-    ('先求速度，求质量。', '由题意可知质量为2', '由题意可知质量为2'),
-    ('求物体的质量和速度。', '由题意可知速度为2', '由题意可知速度为2'),
-    ('求物体的质量。', '由题意可知质量为12', '由题意可知质量为12'),
-    ('求物体的质量。', '由题意可知质量为2千克', '由题意可知质量为2千克'),
-    ('求物体的质量。', '正确答案：12', '12'),
-    ('求物体的质量。', '答案：由题意可知质量为2', '由题意可知质量为2'),
-  ]) {
-    test('DOCX Review uses the target of the current question ($stem $footer)',
+    test(
+        'DOCX Review preserves the numbered explanation about the requested measure ($stem $footer)',
         () async {
       final task = await _reviewSyntheticDocx(manager, [
         '1. $stem',
@@ -840,7 +971,61 @@ void main() {
       final rows = task.parsedData!;
       expect(rows.map((row) => row['q_num']), ['1', '2']);
       expect(rows.map((row) => row['content']), [stem, '求乙数。']);
-      expect(rows.map((row) => row['standard_answer']), [expected, '六']);
+      expect(rows.map((row) => row['standard_answer']), ['2', '']);
+      expect(rows.first['explanation'], contains(footer));
+      expect(rows.last['explanation'], '六');
+    });
+  }
+
+  for (final (stem, footer) in [
+    ('已知密度，求物体的质量。', '由题意可知质量为2'),
+    ('已知质量，求密度。', '由题意可知质量为2'),
+    ('已知物体的密度，求其速度。', '由题意可知其密度为2'),
+    ('已知物体的密度，求其速度。', '由题意可知速度为2'),
+    ('甲的质量是多少？', '由题意可知甲的质量为2'),
+    ('甲的质量是多少？', '由题意可知乙的质量为2'),
+    ('乙球的质量为1，求甲球的质量。', '由题意可知甲球的质量为2'),
+    ('乙球的质量为1，求甲球的质量。', '由题意可知乙球的质量为2'),
+    ('求甲球的质量。', '由题意可知该球的质量为2'),
+    ('已知甲球的速度，求甲球的质量。', '由题意可知速度为2'),
+    ('求物体的平均速度。', '由题意可知速度为2'),
+    ('求物体的平均速度。', '由题意可知瞬时速度为2'),
+    ('求物体的质量。', '由题意可知其速度和质量为2'),
+    ('求巡航速度。', '由题意可知速度为2'),
+    ('求角速度。', '由题意可知速度为2'),
+    ('求角速度。', '由题意可知角速度为2'),
+    ('求摩尔质量。', '由题意可知质量为2'),
+    ('求摩尔质量。', '由题意可知摩尔质量为2'),
+    ('求该物体的质量。', '由题意可知物体的质量为2'),
+    ('求甲车的巡航速度。', '由题意可知巡航速度为2'),
+    ('求甲乙两球的质量。', '由题意可知质量为2'),
+    ('先求速度，求质量。', '由题意可知质量为2'),
+    ('求物体的质量和速度。', '由题意可知速度为2'),
+    ('求物体的质量。', '由题意可知质量为12'),
+    ('求物体的质量。', '由题意可知质量为2千克'),
+    ('求物体的质量。', '正确答案：12'),
+    ('求物体的质量。', '答案：由题意可知质量为2'),
+  ]) {
+    test(
+        'DOCX Review attaches complete quantity explanations to their source number ($stem $footer)',
+        () async {
+      final task = await _reviewSyntheticDocx(manager, [
+        '1. $stem',
+        '答案',
+        '1. 答案：2',
+        '解析',
+        '按试题要求填写。',
+        '2. 求乙数。',
+        '解析',
+        '1. $footer',
+        '2. 六',
+      ]);
+      final rows = task.parsedData!;
+      expect(rows.map((row) => row['q_num']), ['1', '2']);
+      expect(rows.map((row) => row['content']), [stem, '求乙数。']);
+      expect(rows.map((row) => row['standard_answer']), ['2', '']);
+      expect(rows.first['explanation'], contains(footer));
+      expect(rows.last['explanation'], '六');
     });
   }
 
@@ -870,8 +1055,10 @@ void main() {
       expect(rows.map((row) => row['q_num']), ['1', '2', '3']);
       expect(
           rows.map((row) => row['content']), ['求甲球的质量。', '求乙球的平均速度。', '求丙数。']);
-      expect(rows.map((row) => row['standard_answer']),
-          swap ? [speed, mass, '六'] : ['2', '2', '六']);
+      expect(rows.map((row) => row['standard_answer']), ['2', '2', '']);
+      expect(rows[0]['explanation'], contains(swap ? speed : mass));
+      expect(rows[1]['explanation'], contains(swap ? mass : speed));
+      expect(rows[2]['explanation'], '六');
     });
   }
   test('DOCX Review declines new quantity evidence for a duplicate number',
@@ -891,7 +1078,9 @@ void main() {
     ]);
     final rows = task.parsedData!;
     expect(rows.map((row) => row['q_num']), ['1', '2']);
-    expect(rows.map((row) => row['standard_answer']), [footer, '六']);
+    expect(rows.map((row) => row['standard_answer']), ['2', '']);
+    expect(rows.first['explanation'], contains(footer));
+    expect(rows.last['raw_explanation'], '六');
   });
 
   for (final (tail, thirdAnswer) in [
@@ -918,7 +1107,9 @@ void main() {
       expect(rows.map((row) => row['q_num']), ['1', '3']);
       expect(rows.map((row) => row['content']), ['哪项符合条件？', '计算三加三的结果。']);
       expect(rows.first['options'], ['A. 甲', 'B. 乙']);
-      expect(rows.map((row) => row['standard_answer']), ['B', thirdAnswer]);
+      expect(rows.map((row) => row['standard_answer']), ['B', '']);
+      expect(rows.last['raw_explanation'],
+          thirdAnswer.isEmpty ? isNull : thirdAnswer);
     });
   }
 
@@ -943,7 +1134,8 @@ void main() {
     expect(rows.map((row) => row['q_num']), ['1', '2']);
     expect(rows.first['options'], ['A. 甲', 'B. 乙']);
     expect(rows.first['explanation'], contains('答案：A 是常见误解。'));
-    expect(rows.map((row) => row['standard_answer']), ['B', '六']);
+    expect(rows.map((row) => row['standard_answer']), ['B', '']);
+    expect(rows.last['raw_explanation'], '六');
   });
 
   test('DOCX Review keeps both answers in a multi-question terminal table',
@@ -1011,7 +1203,8 @@ void main() {
     expect(rows.map((row) => row['q_num']), ['1', '2', '3', '4']);
     expect(rows.map((row) => row['content']),
         ['求甲数。', '求乙数。', '三加三得多少？', '四加四得多少？']);
-    expect(rows.map((row) => row['standard_answer']), ['二', '四', '六', '八']);
+    expect(rows.map((row) => row['standard_answer']), ['二', '四', '', '']);
+    expect(rows.skip(2).map((row) => row['explanation']), ['六', '八']);
     expect(rows.first['explanation'], contains('甲由两个单位组成'));
     expect(rows[1]['explanation'], contains('乙是甲的两倍'));
   });
@@ -1041,7 +1234,9 @@ void main() {
         expect(rows.map((row) => row['q_num']), ['1', '2']);
         expect(rows.first['content'], contains('一加一等于多少？'));
         expect(rows.last['content'], stem);
-        expect(rows.map((row) => row['standard_answer']), ['二', secondAnswer]);
+        expect(rows.map((row) => row['standard_answer']), ['二', '']);
+        expect(rows.last['raw_explanation'],
+            secondAnswer.isEmpty ? isNull : secondAnswer);
       });
     }
   }
@@ -1079,7 +1274,8 @@ void main() {
     expect(rows.map((row) => row['q_num']), ['1', '2']);
     expect(rows.first['content'], contains('填写结果。'));
     expect(rows.last['content'], 'A 与 B 两点相距多少？');
-    expect(rows.map((row) => row['standard_answer']), ['二', '五米']);
+    expect(rows.map((row) => row['standard_answer']), ['', '']);
+    expect(rows.map((row) => row['raw_explanation']), ['二', '五米']);
   });
 
   for (final heading in ['参考答案', '答案']) {
@@ -1162,7 +1358,8 @@ void main() {
       final rows = task.parsedData!;
       expect(rows.map((row) => row['q_num']), ['1', '2']);
       expect(rows.map((row) => row['content']), ['选出正确的项。', '答案应保留几位小数？']);
-      expect(rows.map((row) => row['standard_answer']), ['A', '两位']);
+      expect(rows.map((row) => row['standard_answer']), ['A', '']);
+      expect(rows.last['raw_explanation'], '两位');
     });
   }
 
@@ -1204,7 +1401,9 @@ void main() {
       expect(rows.map((row) => row['q_num']), ['1', '2']);
       expect(rows.first['content'], contains('一加一等于多少？'));
       expect(rows.last['content'], stem);
-      expect(rows.map((row) => row['standard_answer']), expected);
+      expect(rows.map((row) => row['standard_answer']), [expected.first, '']);
+      expect(rows.last['raw_explanation'],
+          expected.last.isEmpty ? isNull : expected.last);
     });
   }
 
@@ -1248,7 +1447,8 @@ void main() {
       final rows = task.parsedData!;
       expect(rows.map((row) => row['q_num']), ['1', '3']);
       expect(rows.last['content'], '求三个六的和。');
-      expect(rows.map((row) => row['standard_answer']), [quantity, '十八']);
+      expect(rows.map((row) => row['standard_answer']), [quantity, '']);
+      expect(rows.last['raw_explanation'], '十八');
     });
   }
 
@@ -1281,7 +1481,11 @@ void main() {
       for (final row in task.parsedData!) row['q_num']: row['standard_answer']
     };
     expect(task.parsedData, hasLength(3));
-    expect(byNumber, {'1': 'B', '2': '蓝色', '3': 'A'});
+    expect(byNumber, {'1': '见下文', '2': '蓝色', '3': 'A'});
+    expect(
+        task.parsedData!
+            .firstWhere((r) => r['q_num'] == '1')['raw_explanation'],
+        contains('正确答案：B'));
   });
 
   test('DOCX Review confirms an imperative stem from a later spaced key',
@@ -1298,7 +1502,8 @@ void main() {
     final rows = task.parsedData!;
     expect(rows.map((row) => row['q_num']), ['1', '3']);
     expect(rows.last['content'], contains('求第二组的和。'));
-    expect(rows.map((row) => row['standard_answer']), ['甲', '六']);
+    expect(rows.map((row) => row['standard_answer']), ['甲', '']);
+    expect(rows.last['raw_explanation'], '六');
   });
 
   test('DOCX Review does not promote an unmatched key item to a question',
@@ -1335,7 +1540,11 @@ void main() {
       final rows = task.parsedData!;
       expect(rows.map((row) => row['q_num']), ['1', '2']);
       expect(rows[0]['options'], ['A. 甲', 'B. 乙']);
-      expect(rows.map((row) => row['standard_answer']), ['B', '蓝色']);
+      expect(rows.map((row) => row['standard_answer']),
+          [section == '解析' ? '见下文' : 'B', '蓝色']);
+      if (section == '解析') {
+        expect(rows.first['raw_explanation'], '正确答案：B');
+      }
     });
   }
 
@@ -1364,7 +1573,8 @@ void main() {
     ]);
     final rows = task.parsedData!;
     expect(rows.map((row) => row['q_num']), ['1', '2', '3']);
-    expect(rows.map((row) => row['standard_answer']), ['B', '见图', 'A']);
+    expect(rows.map((row) => row['standard_answer']), ['见下文', '见图', 'A']);
+    expect(rows.first['raw_explanation'], contains('正确答案：B'));
   });
 
   for (final (first, intro, choice, expected) in [
@@ -1638,7 +1848,8 @@ void main() {
     final rows = task.parsedData!;
     expect(rows.map((row) => row['q_num']), ['1', '2']);
     expect(rows.map((row) => row['content']), ['求甲数。', '计算三加三的结果。']);
-    expect(rows.map((row) => row['standard_answer']), ['二', '六']);
+    expect(rows.map((row) => row['standard_answer']), ['二', '']);
+    expect(rows.last['raw_explanation'], '六');
   });
   test(
       'DOCX Review restores the source prompt immediately after a counted example',
@@ -1658,7 +1869,8 @@ void main() {
     final rows = task.parsedData!;
     expect(rows.map((row) => row['q_num']), ['1', '2']);
     expect(rows.map((row) => row['content']), ['求甲数。', '计算三加三的结果。']);
-    expect(rows.map((row) => row['standard_answer']), ['二', '六']);
+    expect(rows.map((row) => row['standard_answer']), ['二', '']);
+    expect(rows.last['raw_explanation'], '六');
     expect(rows.first['explanation'], contains('1. 正确答案：B'));
   });
   test('DOCX Review keeps a numbered source stem about a wrong answer',
@@ -1679,7 +1891,8 @@ void main() {
     expect(rows.map((row) => row['q_num']), ['2', '1']);
     expect(rows.first['content'], '学生的错误作答如下：');
     expect(rows.first['options'], ['A. 甲', 'B. 乙']);
-    expect(rows.map((row) => row['standard_answer']), ['A', '二']);
+    expect(rows.map((row) => row['standard_answer']), ['', '二']);
+    expect(rows.first['raw_explanation'], 'A');
   });
   for (final (name, key, expected) in [
     (

@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'docx_field_boundaries.dart';
 import 'text_question_region.dart';
 
 class AnswerBlockMatcher {
@@ -18,7 +19,7 @@ class AnswerBlockMatcher {
   static final RegExp _numberPrefix = RegExp(
     r'^\s*(?:第\s*)?(?<number>\d{1,3})(?!\d)(?<gap>\s*)'
     r'(?:(?<marker>题|[、:：.．])(?<spacing>\s*))?'
-    r'(?:(?<label>正确答案|答案)(?=[:：\s]|$|'
+    r'(?:(?<label>标准答案|正确答案|答案)(?=[:：\s]|$|'
     '$_choiceToken$_choiceBoundary'
     r')\s*)?[:：]?\s*',
   );
@@ -51,28 +52,6 @@ class AnswerBlockMatcher {
     r'(?:(?:单项选择|多项选择|单选|多选|选择|判断|客观|填空|简答)(?:题)?(?:部分)?(?:的)?\s*)?'
     r'(?:正式(?:的)?)?(?:标准|正确|参考)?答案\s*(?:如下|见下表)?\s*[:：。]?$',
   );
-  static final RegExp _resultLink = RegExp(
-    r'(?:(?<inference>(?:计算|算|推|求|可)得|(?:得|算|推|求)(?:到|出)|可知|得)|(?<copula>等于|为|是)|有)\s*$',
-  );
-  static const _resultNames = {'答案', '结果', '结论'};
-  static const _operation =
-      r'(?:计算|化简|代入|合并|求[和差积商]|求解|解(?:方程|不等式)(?:组)?|移项|约分|通分|消元|验算|换算)';
-  static final RegExp _completedOperation = RegExp(
-    '^(?:(?:经(?:过)?|通过)?$_operation(?:.*(?:后|完毕))?|.+相[加减乘除](?:后)?)\$',
-  );
-  static final RegExp _inferenceInContext = RegExp(
-    '^(?:(?:由|从|根据|依据|按照|结合|经过).+?|$_operation.*?)(?:可知|得知|推知|推出|推断)(.*)\$',
-  );
-  static final RegExp _resultSubject = RegExp(
-    r'^(?:(?:这个|该|其|它的|所求|所得)?(?:数|数值|数量|值|结果|答案|结论|解)|'
-    r'(?:其|它的|该|所求的?|所得的?)(?:(?![由从将把到至的是为])[\u4e00-\u9fff])*(?:量|度|率|值|数|积|径|长))?$',
-  );
-  static final RegExp _basisLead = RegExp(r'^(?:由|从|根据|依据|按照|结合)\s*\S');
-  static final RegExp _clauseTail = RegExp(r'[，,；;：:]\s*$');
-  static final RegExp _basisForBareVerb = RegExp(
-    r'^(?:(?:根据|依据|按照|结合).+|(?:由|从)(?:此|.*(?:题意|题设|条件|公式|定理|定义|数据|图|表|等式|方程))(?:中)?)$',
-  );
-  static final RegExp _endPunctuation = RegExp(r'[。．.!！]$');
   static final RegExp _decimalAnswer = RegExp(r'^[0-9０-９]+[.．][0-9０-９]');
   static final RegExp _startsWithDigit = RegExp(r'^[0-9０-９]');
   static final RegExp _equality = RegExp(r'[=＝]');
@@ -111,35 +90,68 @@ class AnswerBlockMatcher {
     unicode: true,
   );
 
-  ({
-    String questionBodyText,
-    Map<int, String> answers,
-    String answerBlockText
-  }) splitAnswerBlock(String rawText, {List<DocxLocalSection>? localSections}) {
+  ({String questionBodyText, Map<int, String> answers, String answerBlockText})
+      splitAnswerBlock(String rawText,
+          {List<DocxLocalSection>? localSections,
+          Map<int, String>? explanations}) {
     final headings = _answerStart.allMatches(rawText).toList();
-    if (headings.isEmpty) {
+    final examples = _exampleParagraphs(rawText);
+    final matches = headings
+        .where((heading) => !examples.containsKey(heading.start))
+        .toList();
+    final omitted = examples.values.toSet();
+    final initialBody = LineSplitter.split(
+            rawText.substring(0, matches.firstOrNull?.start ?? rawText.length))
+        .where((line) => line.trim().isNotEmpty)
+        .toList();
+    final sourceNumbers = <int>{};
+    int? owner;
+    for (var i = 0; i < initialBody.length;) {
+      if (omitted.contains(i)) {
+        final start = i;
+        while (i < initialBody.length && omitted.contains(i)) {
+          i++;
+        }
+        final quote =
+            initialBody.sublist(start, i).map((line) => line.trim()).join('\n');
+        // An illustration can precede the first real key (or be its only
+        // apparent heading). Preserve its range without parsing its numbers.
+        localSections?.add((
+          start: start,
+          end: i,
+          owner: owner ?? -1,
+          answer: null,
+          explanation: quote
+        ));
+        if (owner != null && localSections == null && explanations != null) {
+          explanations[owner] = [
+            if (explanations[owner] case final prior?) prior,
+            quote
+          ].join('\n');
+        }
+      } else {
+        final number = _sourceNumber.firstMatch(initialBody[i++]);
+        if (number != null) {
+          owner = int.parse(number[1]!);
+          sourceNumbers.add(owner);
+        }
+      }
+    }
+    if (matches.isEmpty) {
       return (
         questionBodyText: rawText,
         answers: const <int, String>{},
         answerBlockText: ''
       );
     }
-    final examples = _exampleParagraphs(rawText, headings.first.start);
-    final matches = headings
-        .where((heading) => !examples.containsKey(heading.start))
-        .toList();
-    final omitted = examples.values.toSet();
 
     _AnswerKey? lastValid;
     _AnswerKey? pendingLocal;
-    final earlierAnswers = <int, String>{};
-    final localAnswers = <int, ({String answer, bool ownsStem})>{};
-    final initialBody =
-        LineSplitter.split(rawText.substring(0, matches.first.start))
-            .where((line) => line.trim().isNotEmpty)
-            .toList();
-    final sourceQuestions = <int, _PhysicalQuantity?>{};
-    var lastSource = _recordSourceQuestions(initialBody, sourceQuestions);
+    final admittedAnswers = <Map<int, String>>[];
+    final sources = <Set<int>>[];
+    final limits = <int>[];
+    final localRanges = <({int first, int last, int owner, int end})>[];
+    var firstTerminal = 0;
     var paragraph = initialBody.length;
     final sectionParagraphs = <({int heading, int contents})>[];
     final laterKeys = <int, ({int section, String answer})>{};
@@ -185,6 +197,7 @@ class AnswerBlockMatcher {
     for (var i = 0; i < matches.length; i++) {
       final heading = matches[i];
       final lines = sections[i];
+      sources.add(Set.of(sourceNumbers));
       final noteParent = lastValid ??
           (lines.isNotEmpty && _sourceNumber.firstMatch(lines.first) == null
               ? pendingLocal
@@ -192,8 +205,7 @@ class AnswerBlockMatcher {
       final nestedNote = heading[1] == '解析' && noteParent != null;
       final key = nestedNote
           ? noteParent
-          : _AnswerKey(heading.start, sourceQuestions.keys.toSet(),
-              firstSection: i);
+          : _AnswerKey(heading.start, Set.of(sourceNumbers), firstSection: i);
       final parentAnswers = nestedNote ? key.protectAnswers() : <int>{};
       final optionGroups = _numberedOptionGroups(lines);
       if (!nestedNote) {
@@ -230,6 +242,17 @@ class AnswerBlockMatcher {
             explicitMarker: line.startsWith('第'), corroborated: corroborated);
         final localResponse =
             afterResponse && (!nestedNote || points.afterProse);
+        final localNotePrompt = heading[1] == '解析' &&
+            j > 0 &&
+            lines.isNotEmpty &&
+            _numberPrefix.firstMatch(lines.first) == null &&
+            line.startsWith('第') &&
+            _startsSourcePrompt(line) &&
+            !key.sourceNumbers.contains(sourceNumber);
+        if (mayResume && localNotePrompt) {
+          newStem = j;
+          break;
+        }
         if (mayResume && _isNewStem(line, key, localResponse, i, laterKeys)) {
           newStem = j;
           break;
@@ -251,7 +274,8 @@ class AnswerBlockMatcher {
           final prefix = _numberPrefix.firstMatch(lines[j])!;
           final value = lines[j].substring(prefix.end).trim();
           final choice = _choiceAnswer.firstMatch(value);
-          if (!parentAnswers.contains(number) &&
+          if (_role(heading[1]!) == _SectionRole.answer &&
+              !parentAnswers.contains(number) &&
               !key.sourceNumbers.contains(number) &&
               prefix.namedGroup('label') == null &&
               choice == null &&
@@ -303,42 +327,23 @@ class AnswerBlockMatcher {
               : _SectionContext.appendix;
         }
       }
+      admittedAnswers.add(_role(heading[1]!) == _SectionRole.answer
+          ? Map.of(key.answers)
+          : <int, String>{});
+      limits.add(newStem == null
+          ? originalSections[i].length
+          : lineParagraphs[i][newStem] - sectionParagraphs[i].contents);
       if (newStem != null) {
-        // A rejected cut keeps the new stem in the body. Keep the answers
-        // already attached to source questions before that cut.
-        if (lastValid != null) {
-          earlierAnswers.addAll(lastValid.confirmedSourceAnswers);
-        }
-        earlierAnswers.addAll(key.confirmedSourceAnswers);
         if (key.sourceNumbers.isNotEmpty) {
-          final retained = <String>[];
-          final stemParagraph = lineParagraphs[i][newStem];
-          for (var k = key.firstSection; k <= i; k++) {
-            if (k != key.firstSection) retained.add(matches[k][1]!);
-            retained.addAll(k == i
-                ? originalSections[k]
-                    .take(stemParagraph - sectionParagraphs[k].contents)
-                : originalSections[k]);
-          }
-          final owner = key.sourceNumbers.last;
-          final local = _localSection(
-              sectionParagraphs[key.firstSection].heading,
-              stemParagraph,
-              owner,
-              retained,
-              key);
-          localSections?.add(local);
-          if (local.answer case final String answer) {
-            localAnswers[owner] =
-                (answer: answer, ownsStem: owner == lastSource);
-            if (earlierAnswers.containsKey(owner)) {
-              earlierAnswers[owner] = answer;
-            }
-          }
+          localRanges.add((
+            first: key.firstSection,
+            last: i,
+            owner: key.sourceNumbers.last,
+            end: lineParagraphs[i][newStem]
+          ));
         }
-        lastSource =
-            _recordSourceQuestions(lines.skip(newStem), sourceQuestions) ??
-                lastSource;
+        sourceNumbers.addAll(_sourceNumbers(lines.skip(newStem)));
+        firstTerminal = i + 1;
         lastValid = null;
         pendingLocal = null;
         continue;
@@ -370,109 +375,239 @@ class AnswerBlockMatcher {
         pendingLocal = key;
       }
     }
-    if (lastValid != null) {
-      final answers = {...earlierAnswers, ...lastValid.answers};
-      if (matches[lastValid.firstSection][1] == '解析') {
-        for (final entry in localAnswers.entries) {
-          final note = lastValid.allSubjective[entry.key];
-          if (note != null &&
-              !lastValid.choices.containsKey(entry.key) &&
-              !lastValid.labelledAnswers.contains(entry.key) &&
-              _restatesAnswer(note, entry.value.answer,
-                  entry.value.ownsStem ? sourceQuestions[entry.key] : null)) {
-            answers[entry.key] = entry.value.answer;
+    // Layout discovery above identifies where source questions resume. Field
+    // authority comes only from each original heading and its bounded rows.
+    final answers = <int, String>{};
+    final tailNotes = <int, List<String>>{};
+    final localNotes = <int, List<String>>{};
+    var rangeIndex = 0;
+    int? tailCut;
+    int? finalLocalOwner;
+    for (var i = 0; i < matches.length; i++) {
+      final range =
+          rangeIndex < localRanges.length ? localRanges[rangeIndex] : null;
+      final local = range != null && i >= range.first && i <= range.last;
+      final role = _role(matches[i][1]!);
+      final notes = local ? localNotes : tailNotes;
+      final bodyNumbers = sources[i];
+      final original = originalSections[i].take(limits[i]).toList();
+      if (i == firstTerminal &&
+          matches[i][1] == '答案' &&
+          bodyNumbers.isNotEmpty &&
+          sections[i].isNotEmpty &&
+          sections[i].every((line) => !_fieldRow.hasMatch(line))) {
+        // A standalone local answer at the end of the last question has no
+        // subsequent source stem to close it. Its following note shares it.
+        finalLocalOwner = bodyNumbers.last;
+      } else if (role != _SectionRole.explanation) {
+        finalLocalOwner = null;
+      }
+      final owner =
+          local ? range.owner : finalLocalOwner ?? bodyNumbers.singleOrNull;
+      if (role == _SectionRole.answer) {
+        for (final entry in admittedAnswers[i].entries) {
+          if (bodyNumbers.isEmpty || bodyNumbers.contains(entry.key)) {
+            answers[entry.key] = entry.value;
           }
         }
       }
-      return (
-        questionBodyText: rawText.substring(0, lastValid.start).trim(),
-        answers: answers,
-        answerBlockText: rawText.substring(lastValid.start),
-      );
+      _readSectionFields(role, original, sectionParagraphs[i].contents, omitted,
+          bodyNumbers, owner, admittedAnswers[i], answers, notes);
+      if (local && i == range.last) {
+        localSections?.add((
+          start: sectionParagraphs[range.first].heading,
+          end: range.end,
+          owner: range.owner,
+          answer: answers[range.owner],
+          explanation: localNotes.remove(range.owner)?.join('\n') ?? ''
+        ));
+        for (final entry in localNotes.entries) {
+          (tailNotes[entry.key] ??= []).addAll(entry.value);
+        }
+        localNotes.clear();
+        rangeIndex++;
+      }
+      if (i >= firstTerminal &&
+          (role != _SectionRole.answer ||
+              bodyNumbers.isNotEmpty ||
+              admittedAnswers[i].isNotEmpty)) {
+        tailCut ??= matches[i].start;
+      }
     }
-
-    // Without a terminal answer block the complete body remains available.
+    for (final entry in tailNotes.entries) {
+      explanations?[entry.key] = entry.value.join('\n');
+    }
     return (
-      questionBodyText: rawText,
-      answers: earlierAnswers,
-      answerBlockText: ''
+      questionBodyText:
+          tailCut == null ? rawText : rawText.substring(0, tailCut).trim(),
+      answers: answers,
+      answerBlockText: tailCut == null ? '' : rawText.substring(tailCut),
     );
   }
 
-  int? _recordSourceQuestions(
-      Iterable<String> lines, Map<int, _PhysicalQuantity?> questions) {
-    int? number;
-    final body = <String>[];
-    void finish() {
-      final id = number;
-      if (id == null) return;
-      // A duplicate source number cannot identify which prompt owns a local
-      // response. Keep its number for the existing key and stem parsing.
-      questions[id] = questions.containsKey(id)
-          ? null
-          : _PhysicalQuantity.requestedBy(body);
-    }
+  Set<int> _sourceNumbers(Iterable<String> lines) => {
+        for (final line in lines)
+          if (_sourceNumber.firstMatch(line) case final match?)
+            int.parse(match[1]!),
+      };
 
-    for (final line in lines) {
-      final marker = _sourceNumber.firstMatch(line);
-      if (marker != null) {
-        finish();
-        number = int.parse(marker[1]!);
-        body
-          ..clear()
-          ..add(line.substring(marker.end));
-      } else if (number != null) {
-        body.add(line);
-      }
+  _SectionRole _role(String heading) => switch (heading) {
+        '解析' => _SectionRole.explanation,
+        '答案与解析' || '答案及解析' => _SectionRole.mixed,
+        _ => _SectionRole.answer,
+      };
+
+  static final _fieldRow = RegExp(
+    r'^(?:[（(]\s*(\d{1,3})\s*[)）]\s*|(?:第\s*)?(\d{1,3})(?!\d)'
+    r'(?:\s*(?:题\s*[:：]?|[.．、:：])\s*|\s+|(?=[A-DＡ-Ｄ√×]|(?:正确答案|标准答案|答案|解析)[:：])))',
+  );
+  static final _answerLabel = RegExp(r'^(?:标准答案|正确答案|参考答案|答案)\s*[:：]\s*');
+  static final _noteLabel = RegExp(r'^(?:答案解析|解析|分析|详解)\s*[:：]\s*');
+  static final _mixedShortKey = RegExp(
+    '^$_choiceToken\$|'
+    r'^[+＋−－\-]?[0-9０-９]+(?:[.．][0-9０-９]+)?(?:[/／][0-9０-９]+)?[%％]?$',
+  );
+  static final _noteBoundary =
+      RegExp(r'(?:\s+|[，,。．.;；]\s*)(?:答案解析|解析|分析|详解)\s*[:：]\s*');
+  static final _answerBoundary =
+      RegExp(r'(?:([。.!！])\s*|[，,；;]\s*|\s+)(?:标准答案|正确答案|答案)\s*[:：]\s*');
+  static final _pointIntro =
+      RegExp(r'以下|下面|下列|接下来|如下|按(?:照)?[^，。；]{0,8}(?:点|步|条)说明');
+
+  ({String? answer, String note}) _mixedFields(String text) {
+    final answerLabel = _answerLabel.firstMatch(text);
+    final noteLabel = _noteLabel.firstMatch(text);
+    if (noteLabel != null) {
+      final body = text.substring(noteLabel.end);
+      final boundary = unquotedDocxFields(body, _answerBoundary).firstOrNull;
+      return boundary == null
+          ? (answer: null, note: body)
+          : (
+              answer: body.substring(boundary.end).trim(),
+              note: body
+                  .substring(0, boundary.start + (boundary[1]?.length ?? 0))
+                  .trim()
+            );
     }
-    finish();
-    return number;
+    final body = text.substring(answerLabel?.end ?? 0);
+    final boundary = unquotedDocxFields(body, _noteBoundary).firstOrNull;
+    final value = body.substring(0, boundary?.start).trim();
+    if (answerLabel != null ||
+        (boundary != null && _mixedShortKey.hasMatch(value))) {
+      return (
+        answer: value,
+        note: boundary == null ? '' : body.substring(boundary.end)
+      );
+    }
+    return (answer: null, note: text);
   }
 
-  bool _restatesAnswer(
-      String note, String localAnswer, _PhysicalQuantity? requested) {
-    final statement = note.endsWith(localAnswer)
-        ? note
-        : note.replaceFirst(_endPunctuation, '').trimRight();
-    if (!statement.endsWith(localAnswer)) return false;
-    // A result clause can explain a known answer. In a longer number or noun
-    // the same suffix is part of the new answer, including its punctuation.
-    final prefix =
-        statement.substring(0, statement.length - localAnswer.length);
-    final predicate = _resultLink.firstMatch(prefix);
-    if (predicate == null) return false;
-    final context = prefix
-        .substring(0, predicate.start)
-        .replaceFirst(_clauseTail, '')
-        .trim();
-    // A change of state can have the same source preposition and final copula
-    // as a derivation. The accepted row stays intact without a completed
-    // operation or an inference explicitly tied to its basis.
-    final inferred = _inferenceInContext.firstMatch(context);
-    if (inferred != null) {
-      // In “由题意可知这个数是二”, the subject points back to the result.
-      // Any substantive relation after “可知” is part of the complete answer.
-      final subject = inferred[1]!.trim();
-      if (requested != null && predicate.namedGroup('copula') != null) {
-        final sameQuantity = requested.matchesInference(subject);
-        if (sameQuantity != null) return sameQuantity;
+  void _readSectionFields(
+      _SectionRole role,
+      List<String> lines,
+      int firstParagraph,
+      Set<int> omitted,
+      Set<int> sources,
+      int? defaultOwner,
+      Map<int, String> admitted,
+      Map<int, String> answers,
+      Map<int, List<String>> notes) {
+    var owner = defaultOwner;
+    var inNote = false;
+    var subpoints = 0;
+    var nextPoint = 1;
+    void append(String text) {
+      final number = owner;
+      if (number != null && text.isNotEmpty && sources.contains(number)) {
+        (notes[number] ??= []).add(text);
       }
-      return _resultSubject.hasMatch(subject);
     }
-    if (predicate.namedGroup('copula') != null &&
-        _resultNames.contains(context)) {
-      return true;
+
+    for (var i = 0; i < lines.length; i++) {
+      final line = lines[i];
+      if (omitted.contains(firstParagraph + i)) {
+        append(line);
+        continue;
+      }
+      final row = _fieldRow.firstMatch(line);
+      if (subpoints > 0 && row != null) {
+        if (!line.startsWith('第') &&
+            int.parse((row[1] ?? row[2])!) == nextPoint) {
+          append(line);
+          subpoints--;
+          nextPoint++;
+          continue;
+        }
+        subpoints = 0;
+      }
+      if (subpoints > 0) {
+        append(line);
+        continue;
+      }
+      if (role == _SectionRole.answer &&
+          i == 0 &&
+          defaultOwner != null &&
+          (row == null ||
+              num.tryParse(line) != null ||
+              RegExp(r'^\d+[.．]\d+\s*\p{L}+$', unicode: true).hasMatch(line)) &&
+          !_explanationLine.hasMatch(line) &&
+          !_opensAnswerGroup(line) &&
+          _isSafeSubjectiveAnswer(line)) {
+        final boundary = _noteBoundary.firstMatch(line);
+        answers.putIfAbsent(
+            defaultOwner, () => line.substring(0, boundary?.start).trim());
+        if (boundary != null) append(line.substring(boundary.end));
+        continue;
+      }
+      final value = row == null ? line : line.substring(row.end).trim();
+      if (row != null) {
+        final number = int.parse((row[1] ?? row[2])!);
+        if (role != _SectionRole.answer || admitted.containsKey(number)) {
+          owner = sources.contains(number) || sources.isEmpty ? number : null;
+          inNote = false;
+        }
+      }
+      switch (role) {
+        case _SectionRole.explanation:
+          append(value);
+        case _SectionRole.mixed:
+          final fields = _mixedFields(value);
+          final answer = fields.answer;
+          if (answer != null && answer.isNotEmpty && owner != null) {
+            answers[owner] = answer;
+          }
+          append(fields.note);
+        case _SectionRole.answer:
+          if (_opensAnswerGroup(line)) continue;
+          final boundary = _noteBoundary.firstMatch(value);
+          final label = _noteLabel.firstMatch(value);
+          if (boundary != null || label != null) {
+            inNote = true;
+            append(value.substring((boundary ?? label)!.end));
+          } else if (row == null || inNote) {
+            append(line);
+            inNote = true;
+          } else {
+            final answerPart =
+                value.substring(_answerLabel.firstMatch(value)?.end ?? 0);
+            final choice = _choiceAnswer.firstMatch(answerPart);
+            if (choice != null) {
+              final tail = answerPart
+                  .substring(choice.end)
+                  .replaceFirst(RegExp(r'^[\s，,。.;；]+'), '');
+              if (tail.isNotEmpty) {
+                append(tail);
+                inNote = true;
+              }
+            }
+          }
+      }
+      if ((role != _SectionRole.answer || row == null || inNote) &&
+          _pointIntro.hasMatch(value)) {
+        subpoints = _declaredCount(_pointCount, line) ?? 0;
+        nextPoint = 1;
+      }
     }
-    if (_completedOperation.hasMatch(context)) return true;
-    final inference = predicate.namedGroup('inference');
-    if (inference == null ||
-        context.endsWith('的') ||
-        _resultLink.hasMatch(context)) {
-      return false;
-    }
-    return inference == '得'
-        ? _basisForBareVerb.hasMatch(context)
-        : _basisLead.hasMatch(context);
   }
 
   String? _exampleDirective(String line) {
@@ -486,7 +621,8 @@ class AnswerBlockMatcher {
     // Scope belongs to the latest direction in the sentence. A reference to
     // earlier mistakes can introduce an official answer in its next clause.
     String? directive;
-    for (final clause in line.split(_clauseBreak)) {
+    final prose = line.substring(_noteLabel.firstMatch(line)?.end ?? 0);
+    for (final clause in prose.split(_clauseBreak)) {
       final text = clause.trim();
       if (_forwardExample.hasMatch(text) ||
           _quotationIntro.hasMatch(text) ||
@@ -518,7 +654,7 @@ class AnswerBlockMatcher {
     return finalClause != null && _answerGroupHeading.hasMatch(finalClause);
   }
 
-  Map<int, int> _exampleParagraphs(String rawText, int firstHeading) {
+  Map<int, int> _exampleParagraphs(String rawText) {
     // Keep the original paragraph ordinal for local Review explanations and
     // the original character offset for ignoring headings inside the example.
     final omitted = <int, int>{};
@@ -529,7 +665,6 @@ class AnswerBlockMatcher {
       final line = match[0]!.trim();
       if (line.isEmpty) continue;
       paragraph++;
-      if (match.start <= firstHeading) continue;
       if (remaining != null && remaining > 0) {
         // A counted example owns exactly these nonempty source paragraphs.
         // Its contents cannot start, shorten or extend their enclosing span.
@@ -585,46 +720,6 @@ class AnswerBlockMatcher {
     final tens = parts.first.isEmpty ? 1 : digits.indexOf(parts.first);
     final units = parts.last.isEmpty ? 0 : digits.indexOf(parts.last);
     return tens > 0 && units >= 0 ? tens * 10 + units : null;
-  }
-
-  DocxLocalSection _localSection(
-      int start, int end, int owner, List<String> lines, _AnswerKey key) {
-    final confirmed = key.choices[owner] ?? key.allSubjective[owner];
-    String? bareAnswer;
-    final note = <String>[];
-    var readingNote = false;
-    for (var j = 0; j < lines.length; j++) {
-      final line = lines[j];
-      final prefix = _numberPrefix.firstMatch(line);
-      final numberedAnswer =
-          prefix != null && int.parse(prefix.namedGroup('number')!) == owner;
-      if (!readingNote &&
-          (j == 0 || numberedAnswer) &&
-          !_explanationLine.hasMatch(line)) {
-        final inline = _inlineExplanation.firstMatch(line);
-        if (j == 0 && (!numberedAnswer || num.tryParse(line) != null)) {
-          bareAnswer = line.substring(0, inline?.start).trim();
-        }
-        if (inline != null) {
-          readingNote = true;
-          note.add(line.substring(inline.end).trim());
-        }
-        continue;
-      }
-      readingNote = true;
-      final header = _explanationLine.firstMatch(line);
-      final body = header == null ? line : line.substring(header.end).trim();
-      if (body.isNotEmpty) note.add(body);
-    }
-    return (
-      start: start,
-      end: end,
-      owner: owner,
-      answer: bareAnswer != null && num.tryParse(bareAnswer) != null
-          ? bareAnswer
-          : (confirmed ?? bareAnswer),
-      explanation: note.join('\n')
-    );
   }
 
   _SectionContext _sectionContext(
@@ -848,99 +943,7 @@ class AnswerBlockMatcher {
   }
 }
 
-class _PhysicalQuantity {
-  const _PhysicalQuantity(this.owner, this.measure);
-  final String owner;
-  final String measure;
-
-  static final _measure = RegExp(
-    r'(?:(?:平均|瞬时|初始|最终|最大|最小|总|净|相对|绝对))*'
-    r'(?:质量|密度|速度|速率|温度|长度|宽度|高度|距离|路程|面积|体积|时间|加速度|压力|压强|功率|能量|电压|电流|电阻)$',
-  );
-  static final _ownerName = RegExp(r'^[\p{L}\p{N}]+$', unicode: true);
-  static final _compound = RegExp(r'[的与和及或由从把将到至是为]|分别|同时');
-  static final _command = RegExp(r'^(?:请)?(?:先|再|另|同时|分别)?(?:试求|求出?|计算出?)\s*');
-  static final _howMuch = RegExp(r'(?:等于|是|为)?多少$');
-  static final _clause = RegExp(r'[，,。；;：:\n？?!！]');
-  static final _label = RegExp(r'^(?:[甲乙丙丁戊己庚辛壬癸A-ZＡ-Ｚ]|\d+号)(?=.)');
-  static final _unmarkedOwner = RegExp(
-    r'^(?:其|它|该|[甲乙丙丁戊己庚辛壬癸A-ZＡ-Ｚ]|(?:[甲乙丙丁戊己庚辛壬癸A-ZＡ-Ｚ]|\d+号|该)?(?:物体|物块|小球|球|小车|车))$',
-  );
-  static final _plural = RegExp(r'[甲乙丙丁戊己庚辛壬癸]{2}|各自|两个|两球|两车|多个');
-
-  static _PhysicalQuantity? requestedBy(List<String> body) {
-    final clauses = body
-        .expand((line) => line.split(_clause))
-        .map((part) => part.trim())
-        .where((part) => part.isNotEmpty)
-        .toList();
-    if (clauses.isEmpty) return null;
-    for (final part in clauses.take(clauses.length - 1)) {
-      if (_command.hasMatch(part) || _howMuch.hasMatch(part)) return null;
-    }
-    final last = clauses.last;
-    final command = _command.firstMatch(last);
-    final howMuch = _howMuch.firstMatch(last);
-    if (command == null && howMuch == null) return null;
-    return parse(last.substring(command?.end ?? 0, howMuch?.start).trim());
-  }
-
-  static _PhysicalQuantity? parse(String phrase, {String? knownOwner}) {
-    final quantity = _measure.firstMatch(phrase);
-    if (quantity == null) return null;
-    final possessive = phrase.indexOf('的');
-    var owner = '';
-    var measure = phrase;
-    if (possessive >= 0) {
-      owner = phrase.substring(0, possessive).trimRight();
-      measure = phrase.substring(possessive + 1).trimLeft();
-      if (owner.isEmpty) return null;
-    } else {
-      final prefix = phrase.substring(0, quantity.start).trimRight();
-      if (knownOwner != null &&
-          knownOwner.isNotEmpty &&
-          prefix.startsWith(knownOwner)) {
-        owner = knownOwner;
-        measure = phrase.substring(owner.length).trimLeft();
-      } else if (_unmarkedOwner.hasMatch(prefix)) {
-        owner = prefix;
-        measure = quantity[0]!;
-      }
-      // With no ownership boundary, keep the whole quantity name. Removing a
-      // nominal modifier could turn angular velocity into velocity.
-    }
-    if (!_ownerName.hasMatch(measure) ||
-        _compound.hasMatch(measure) ||
-        _plural.hasMatch(phrase) ||
-        (owner.isNotEmpty &&
-            (!_ownerName.hasMatch(owner) || _compound.hasMatch(owner)))) {
-      return null;
-    }
-    return _PhysicalQuantity(owner, measure);
-  }
-
-  bool? matchesInference(String text) {
-    // Generic pointers such as 其值 use the existing result rule. A named
-    // physical quantity must agree in full, including any owner or modifier.
-    if (!_measure.hasMatch(text)) return null;
-    final stated = parse(text, knownOwner: owner);
-    if (stated == null || stated.measure != measure) return false;
-    final subject = stated.owner;
-    if (subject.isEmpty ||
-        subject == owner ||
-        subject == '其' ||
-        subject == '它' ||
-        subject == '该') {
-      return true;
-    }
-    final namedOwner = owner.startsWith('该') ? owner.substring(1) : owner;
-    if (subject == namedOwner) return true;
-    if (!subject.startsWith('该') || namedOwner.isEmpty) return false;
-    final referent = subject.substring(1);
-    return referent == namedOwner ||
-        referent == namedOwner.replaceFirst(_label, '');
-  }
-}
+enum _SectionRole { answer, explanation, mixed }
 
 enum _SectionContext { appendix, needsLaterKey, unnumbered, numbered }
 

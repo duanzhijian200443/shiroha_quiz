@@ -5,6 +5,41 @@ import 'package:shiroha_quiz/services/import_pipeline/text_question_regionizer.d
 
 void main() {
   group('AnswerBlockMatcher Tests', () {
+    test('混合区按同题标记拆字段，保留无标记行的完整说明', () {
+      const body = '1. 甲题？\n2. 乙题？\n4. 丁题？\n5. 戊题？';
+      for (final heading in ['答案与解析', '答案及解析']) {
+        final explanations = <int, String>{};
+        final result = const AnswerBlockMatcher().splitAnswerBlock(
+          '$body\n$heading\n'
+          '4. B\n'
+          '1. 答案：42 解析：求和所得。\n'
+          '5. 由题意可知质量为2。\n'
+          '2. B 解析：逐项核对。',
+          explanations: explanations,
+        );
+        expect(result.questionBodyText, body);
+        expect(result.answers, {1: '42', 2: 'B'});
+        expect(explanations, {
+          1: '求和所得。',
+          2: '逐项核对。',
+          4: 'B',
+          5: '由题意可知质量为2。',
+        });
+      }
+    });
+
+    test('纯解析中的行首答案标签与孤立题号均不能提供标准答案', () {
+      const body = '1. 第一问？\n3. 第三问？';
+      final explanations = <int, String>{};
+      final result = const AnswerBlockMatcher().splitAnswerBlock(
+        '$body\n解析\n3. 答案：B\n1. 2.5\n8. 答案：C',
+        explanations: explanations,
+      );
+      expect(result.questionBodyText, body);
+      expect(result.answers, isEmpty);
+      expect(explanations, {1: '2.5', 3: '答案：B'});
+    });
+
     test('追加辨析或无号选项保留已确认的答案和正文切点', () {
       const matcher = AnswerBlockMatcher();
       for (final body in ['题干', '1. 甲题。\n2. 乙题。\n4. 丁题。']) {
@@ -19,7 +54,7 @@ void main() {
               final raw = '$body\n$header\n${leading}1. B\n2. A$notes';
               final split = matcher.splitAnswerBlock(raw);
               expect(split.questionBodyText, body);
-              expect(split.answers, {1: 'B', 2: 'A'});
+              expect(split.answers, header == '参考答案' ? {1: 'B', 2: 'A'} : {});
             }
           }
         }
@@ -30,9 +65,15 @@ void main() {
       const matcher = AnswerBlockMatcher();
       const body = '1. 甲题。\nA. 甲\nB. 乙\n答案\nB\n1. B\n'
           '3. 新题。\nA. 丙\nB. 丁';
-      final terminal = matcher.splitAnswerBlock('$body\n解析\n3. A');
+      final explanations = <int, String>{};
+      final terminal = matcher.splitAnswerBlock('$body\n解析\n3. A',
+          explanations: explanations);
       expect(terminal.questionBodyText, body);
-      expect(terminal.answers, {1: 'B', 3: 'A'});
+      expect(terminal.answers, {1: 'B'});
+      expect(explanations[3], 'A');
+      final key = matcher.splitAnswerBlock('$body\n参考答案\n3. A');
+      expect(key.questionBodyText, body);
+      expect(key.answers, {1: 'B', 3: 'A'});
       final noTail = matcher.splitAnswerBlock(body);
       expect(noTail.questionBodyText, body);
       expect(noTail.answers, {1: 'B'});
@@ -59,7 +100,7 @@ void main() {
           '1 红色 解析：样品性质。\n2 x = 8\n3 白色';
       expect(matcher.splitAnswerBlock(derivation).answers, {1: '红色', 3: '白色'});
       final appended = matcher.splitAnswerBlock('题干\n答案\n1 红色\n2 蓝色\n解析\n3. A');
-      expect(appended.answers, {1: '红色', 2: '蓝色', 3: 'A'});
+      expect(appended.answers, {1: '红色', 2: '蓝色'});
     });
 
     test('每个标题只用本段证据，题内答案和选项行保留在题干中', () {
@@ -69,11 +110,15 @@ void main() {
       for (final heading in ['解析', '参考答案', '答案及解析']) {
         final split = matcher.splitAnswerBlock('$body\n$heading\n1A\n2B');
         expect(split.questionBodyText, body);
-        expect(split.answers, {1: 'A', 2: 'B'});
+        if (heading == '参考答案') {
+          expect(split.answers, {1: 'A', 2: 'B'});
+        } else {
+          expect(split.answers, {1: 'A'});
+        }
       }
       final inlineOnly = matcher.splitAnswerBlock(body);
       expect(inlineOnly.questionBodyText, body);
-      expect(inlineOnly.answers, isEmpty);
+      expect(inlineOnly.answers, {1: 'A'});
     });
 
     test('纯主观旧格式与混合键采用各自的编号边界', () {
@@ -139,13 +184,13 @@ void main() {
       final result = const AnswerBlockMatcher()
           .splitAnswerBlock('$questionText\n解析\n1. A');
       expect(result.questionBodyText, questionText);
-      expect(result.answers, {1: 'A'});
+      expect(result.answers, isEmpty);
     });
 
     test('独立解析段保留上题归属，明确的新答案行结束续行', () {
       const matcher = AnswerBlockMatcher();
       for (final note in ['解析', '分析：如下。']) {
-        final result = matcher.splitAnswerBlock([
+        final lines = [
           '题干',
           '参考答案',
           '1B，另有普通说明。',
@@ -154,13 +199,20 @@ void main() {
           '2 : 3 = 4 : 6',
           '2.5',
           '2A = 8',
+          if (note == '解析') '参考答案',
           '4.2.5 解析：计算。',
           '第5题：2 : 3 = 4 : 6',
           '6:3',
-        ].join('\n'));
+        ];
+        final result = matcher.splitAnswerBlock(lines.join('\n'));
         expect(result.questionBodyText, '题干');
         expect(result.answers,
             {1: 'B', 3: 'x = 4', 4: '2.5', 5: '2 : 3 = 4 : 6', 6: '3'});
+        if (note == '解析') {
+          lines.removeAt(lines.lastIndexOf('参考答案'));
+          final explanationOnly = matcher.splitAnswerBlock(lines.join('\n'));
+          expect(explanationOnly.answers, {1: 'B', 3: 'x = 4'});
+        }
       }
     });
 
@@ -247,7 +299,7 @@ void main() {
     test('答案区在中间时，只要符合连续序列也能识别', () {
       const rawText = '''
 前面的内容
-解析
+参考答案
 1. A
 2. B
 3. C
@@ -267,8 +319,8 @@ void main() {
 第 1 题 测试
 第 2 题 测试2
 答案与解析
-1. A
-2. B
+1. 答案：A
+2. B 解析：第二个选项成立。
 ''';
       final matcher = const AnswerBlockMatcher();
       final split = matcher.splitAnswerBlock(rawText);

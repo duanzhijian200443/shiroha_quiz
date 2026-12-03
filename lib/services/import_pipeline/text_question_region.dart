@@ -51,6 +51,7 @@ class TextQuestionRegion {
   TextQuestionRegion copyWith({
     int? number,
     String? rawText,
+    String? localExplanation,
     int? startOffset,
     int? endOffset,
     String? answerText,
@@ -62,7 +63,7 @@ class TextQuestionRegion {
       number: number ?? this.number,
       rawText: rawText ?? this.rawText,
       assemblyText: assemblyText,
-      localExplanation: localExplanation,
+      localExplanation: localExplanation ?? this.localExplanation,
       startOffset: startOffset ?? this.startOffset,
       endOffset: endOffset ?? this.endOffset,
       answerText: answerText ?? this.answerText,
