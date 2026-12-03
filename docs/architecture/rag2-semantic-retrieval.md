@@ -86,19 +86,63 @@ tool arguments, a file selection, an existing Grant or a cache hit.
 [External P6](../product/agent-refactor/external-agent-boundary.md#p6-explicit-file-snapshot-lexical-retrieval-and-passages-accepted-scope)
 and [Built-in turn grant](rag1-project-retrieval.md#5-agent-egress-permission)
 
-The invocation owner rechecks live consent, scope, frozen F1 tuples,
-recipient/model selection, cancellation and deadline after asynchronous
-source, index and encoder work and before each new batch, query, fallback,
-cache publication or result release. A changed effective scope terminates
-the call without admitting newly added files. Reverify current F1 payload
-integrity before publication/release, matching each hit to the verified
-chunk projection. Serialize the final eligibility check with the owner's
-dispatch or publication decision.
-Revocation, expiry, scope drift, source removal/reparse, model/recipient
-change or cancellation closes admission. Drop late responses and withhold
-results and late cache publication. Keep outstanding work owned until it
-settles. A request already sent, or a cache commit already made, retains
-its actual effect. A lost acknowledgement leaves its effect unknown.
+Before **each** irreversible remote document batch or query send, including a
+warm-index query, the invocation and transport owners must complete these steps.
+
+1. Check the active request, exact receiver/model, required operation consents
+   and frozen file scope. Freshly load **every** selected file through F1
+   `getCurrentArtifact`. Verify actual sidecar size, digest, codec and decoded
+   file/source identities against the frozen tuple. For a document batch,
+   match each outgoing position, chunk ID, content hash and text to the safe
+   projection of those verified bytes. A missing or corrupt file fails the
+   whole call even when its SQLite metadata and cached vector are identical.
+   [F1 integrity](f1-parsed-artifact-lifecycle.md#6-storage-and-atomic-publish)
+2. After asynchronous verification, recheck current tuples, exact scope,
+   consent/recipient revision, selection, cancellation, deadline and the live
+   request and data-instance tokens below. A remote adapter must keep that
+   fresh evidence valid through handoff, with source changes excluded or
+   detected by the source owner. The existing F1 snapshot proves the read
+   at its observation time. If continuity to actual send admission cannot
+   be established, withhold the send. Serialize the final check with that
+   admission and release the source guards at handoff. A deferred transport
+   dispatch or retry must repeat the gate when it can send. Earlier batches
+   and metadata reads supply no reusable integrity proof.
+
+Recheck the same live controls after asynchronous source, index and encoder
+work and before fallback, cache publication or result release. Reverify
+current F1 payloads before publication/release and match each hit to its
+verified chunk. After the last verification await, serialize the check of
+current tuples, scope, recipient grants and original tokens with publication
+or actual output dispatch. Revocation, expiry, scope drift, source corruption,
+removal, reparse or a changed recipient/model closes request admission. Actual
+earlier sends and commits retain their effects. A lost acknowledgement
+leaves the effect unknown.
+
+### Request close and B0 maintenance
+
+Bind each semantic invocation and its fallback to the original in-memory
+request token and current LIVE data-instance generation. On close or
+cancellation, retire that token before waiting. At restore quiescence entry,
+close semantic admission and retire the LIVE generation and its requests/consents before
+waiting for work or touching LIVE. Keep admission closed across restore,
+raw rollback and startup recovery. Every continuation, including fallback,
+validates both original tokens at actual entry to a DB read/transaction,
+file I/O, encoder, remote send, cleanup, cache publication or output. Recheck
+at each irreversible send or transaction commit, including stage, fallback
+index and reclamation writes. It cannot borrow a new generation or start a
+child under a retired request's mutation lease.
+
+Cancel queued work and join admitted source/encoder/transport I/O, actual
+transactions, stage writers, readers and cleanup through settlement. Abort
+work still reversible at withdrawal. An already-admitted irreversible
+commit or send can only settle under its original owner. A caller timeout
+or a dropped result cannot discharge this ownership. B0 may enter LIVE
+replacement only after that drain and its normal quiescence checks succeed.
+If settlement is unconfirmed, replacement
+stays blocked. After validated reopening, only fresh requests under a new
+in-memory generation and current authority may act. Restoring byte-identical
+F1 tuples, grants or index heads cannot revive an old callback. Terminal B0
+recovery failure keeps admission closed. [B0 restore and rollback](b0-shiroha-backup-restore.md#10-restore-commit--rollback)
 
 ## 3. Batch validation and exact ranking
 
@@ -128,8 +172,11 @@ yield zero hits and zero encoder calls, with exclusion information preserved.
 The offline profile admits at most 64 files, 200 query scalars, 256 chunks
 across the scope, 1 MiB of total document-input UTF-8, 4,096 coordinates
 per vector and 16 documents per batch, with one encoder call outstanding per
-invocation. Limit is 1–20, default 8. Count input while collecting the
-projection and check shapes/counts before allocating vector buffers.
+invocation. Limit is 1–20, default 8. The existing chunker materializes a
+whole file's projection first. Count those chunks and bytes across files
+at encoder admission. The 256-chunk cap bounds the encoding and ranking
+inputs. F1 decoding and the chunker's own peak work precede that bound.
+Check shapes/counts before allocating vector buffers.
 Preflight known input limits before the first encode. Bound adapter replies
 to the expected batch size and dimension while decoding. A complete hit
 body may use at most 6,000 UTF-8 bytes and the returned hit bodies at most
@@ -159,15 +206,30 @@ Recheck scope, F1 tuples, current access, cancellation and deadline first.
 Run lexical retrieval once on exactly the frozen file IDs and query, using
 its own query grammar and limits with a read-current-only, generation-bound
 source. A missing source during fallback cannot trigger lazy provisioning.
-Require the original generations and all selected files at release. Discard
-partial or drifted lexical results. Report `lexicalV1` and the safe fallback
-reason. Retain any earlier egress effects.
+Require the original generations and all selected files at release.
+
+For fallback, the lexical index owner must attest **complete top-k** inside
+the same read transaction that verifies the frozen tuple and exact visible
+build of every selected file, even one with no matches, and executes RAG-1's
+ordered FTS query. Inspect the raw ranked rows up to the requested limit
+**before** any per-hit clipping or aggregate-byte break. Fewer than k rows
+on natural cursor exhaustion is complete. Require
+every selected row's original UTF-8 body to fit the per-hit cap and their
+sum to fit the result cap. If clipping or omission would be needed, return
+`resourceLimit` with zero released hits. Only an internal
+`completeTopK(hits)` outcome from that read permits fallback release.
+Missing evidence, including a legacy hit list of plausible length, fails
+as `fallbackUnverified`. Source or build drift fails closed. This opt-in
+index result stays internal. Ordinary lexical callers and the P6 wire keep
+their existing limits and outputs. On success report `lexicalV1` and the
+safe fallback reason. Retain any earlier egress effects.
 
 Terminal failures take precedence even if an encoder is unavailable. The
 offline seam distinguishes `accessDenied` (including missing or revoked
 consent), `scopeChanged`, `sourceChanged` or a specific F1 integrity failure,
 `selectionChanged`, `cancelled`, `deadlineExceeded`, `invalidEmbedding`
-(including a malformed batch), `resourceLimit` and `outcomeUnknown`.
+(including a malformed batch), `resourceLimit`, `fallbackUnverified` and
+`outcomeUnknown`.
 All terminate the request and prohibit fallback.
 
 ## 5. Durable cache requirements for a later offline implementation
@@ -181,13 +243,19 @@ package-format change is part of this contract delivery.
    model revision, and format/algorithm version. Retain row count and a
    digest covering the ordered identities and encoded vector bytes. Queries,
    query vectors, egress grants and provider responses are never durable.
-2. Build in an isolated, invisible stage. Validate manifest, complete
-   position coverage, dimensions, finite values, count and digest. Publish
-   one complete head per file/space at a single atomic commit under the B0
-   mutation owner. Compare-and-swap (CAS) the observed head revision and
-   expected current F1 tuple while the selection and invocation may still
-   publish. A multi-file search requires an exact complete build for every
-   frozen file. A failed later build cannot present earlier files as a
+2. Build in an isolated, invisible stage. Data must use the existing B0
+   mutation lease for the full physical lifetime of **every** durable write,
+   including stage creation, writes/flush/close, publication, retry,
+   quarantine, generation deletion and orphan reclamation. The invocation
+   owner joins their nested I/O under §2. After close, outstanding work can
+   only settle. Later orphan cleanup must rediscover unreachable builds
+   under its own current admission before an exact-build deletion. Validate
+   manifest, complete position coverage, dimensions, finite values, count
+   and digest. Publish one complete head per file/space at a single atomic
+   commit. Compare-and-swap (CAS) the observed head revision and expected
+   current F1 tuple while the selection and invocation may still publish.
+   A multi-file search requires an exact complete build for every frozen
+   file. A failed later build cannot present earlier files as a
    complete result. On a warm read, verify the current tuple, space, manifest,
    count, vector shapes/values and digest before use.
 3. On competing writers or a lost commit acknowledgement, reread the
@@ -240,11 +308,41 @@ I/O. Pause it at call entry and completion to inject lifecycle changes.
 | Inputs and empty projection | Add an out-of-scope file and excluded raw content to the fixtures. Neither reaches D or hits. With only excluded content, D=Q=H=0 and exclusions are reported. An empty scope fails. |
 | Egress | On a cold remote-fake route omit source consent, then query consent, then swap the authorized receiver. Each denies with D=Q=H=0. Both consents allow D/Q while H requires its own recipient grant. Exercise ordinary external P6 lexical file READ with a fileContent Grant and assert D=Q=0 and its original hit whitelist. |
 | Space and batch validation | Change model revision, transforms, input role, dimension or batch identity, including on a local encoder. Try duplicate, missing, extra and out-of-range positions, an empty vector, NaN, infinity and zero norm on documents and query. Fail the whole search, expose no hits and publish no invalid build. |
-| Resource limits | Exercise input and output limits at the limit and one over, lowering the per-hit cap to reach it with real chunks. Cover multibyte bodies and aggregate chunks across files. A file with 17 chunks produces batches of 16 and 1 at the profile default. Reject known over-budget inputs before D/Q and oversized replies before retaining them. No partial top-k. |
+| Resource limits | Exercise input and output limits at the limit and one over, lowering the per-hit cap to reach it with real chunks. Cover multibyte bodies and chunks across files. A file with 17 chunks produces batches of 16 and 1. At 257 projected chunks the encoder sees D=Q=0. Reject oversized replies before retaining them. No partial top-k. |
 | Access and source races | Pause between document batches, during Q and before result/cache release. Revoke the active consent, detach a selected file, corrupt or replace its F1 generation, change receiver/model, cancel or expire. Current gate rejects, no later dispatch, fallback, H or late publish. Releasing the paused fake only settles started work. |
 | Fallback | Inject each permitted error with fallback off and on. Expect the typed error or one labeled lexical attempt. During that attempt change a file generation or revoke delivery and assert no hits released. For any terminal error in §4, assert zero lexical attempts. |
 | Later persistent index | Compete two builders, interrupt before/after commit, lose an acknowledgement, retry, delete/reparse during build and run delayed cleanup. Readers see only verified complete exact winners, with the retry bound in §5. On a warm remote-fake hit D=0 and Q still needs consent. Switch model revision at the same dimension and force a miss. |
 | Later portable backup | Populate a visible build and an invisible stage. Export, inspect and restore the portable copy. Assert zero derived rows/files, unchanged live cache, no automatic encoder calls, and refusal of a tampered staged copy containing vectors. |
+
+### Boundary fixtures
+
+1. **Same-tuple sidecar corruption.** After D=1, change only a selected
+   sidecar's bytes, keeping its metadata tuple and visible head intact.
+   Before the next batch, expect an F1 integrity failure, D=1, Q=H=0 and
+   zero new publications. Repeat immediately before Q after the last batch
+   and on a warm query. Q and H remain zero. In a separate run, revoke or
+   cancel while the last asynchronous payload check is paused. Completing
+   the check cannot pass the final send gate.
+2. **Natural short list and byte-limited prefix.** Use a limit of eight
+   and matching chunks of 3,454 UTF-8 bytes each. Six genuine matches
+   total 20,724 bytes and may return all six with complete-top-k evidence.
+   With eight matches, row seven raises the sum to 24,178 bytes. The
+   ordinary 24,000-byte RAG-1 result has six hits in either case. The
+   fallback must return `resourceLimit` and release none in the second case.
+   Also lower the per-hit cap below one body and supply only a legacy
+   six-hit response in separate runs. Expect `resourceLimit` and
+   `fallbackUnverified`, respectively, with no hit release.
+3. **Paused work across raw rollback.** Pause the encoder after D=1 and
+   retain its continuation. Request restore and observe immediate withdrawal.
+   While its underlying I/O is unsettled, assert no LIVE swap. Settle and
+   join the cancelled transport and its owner. Let the test retain a
+   duplicate notification carrying the retired token. Fault the restore
+   into raw rollback, recover identical F1 tuples and index heads, then
+   deliver the duplicate. It opens zero reads,
+   writes, retries or cleanup operations, adds zero D/Q/H and publishes
+   nothing. Repeat while a stage flush or orphan deletion holds a lease
+   and verify B0 waits for actual completion. Deliver the old callback
+   after an ordinary request close as well, with the same zero new effects.
 
 These fixtures establish mechanics only. A later real-model decision needs
 an explicitly selected local model or remote provider/model, compatible
