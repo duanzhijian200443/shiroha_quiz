@@ -1,49 +1,80 @@
 # Shiroha Quiz
 
-A local-first Flutter desktop app for the Chinese CS 408 postgraduate entrance exam
-(考研计算机 408). You import your **own** PDF/DOCX question banks, review them with
-spaced-repetition scheduling, and can opt in to AI assistance or a read-only MCP
-endpoint for external clients.
+A local-first Flutter app for Windows and Android for the Chinese CS 408
+postgraduate entrance exam (考研计算机 408). Import your own question banks,
+practise new questions and review due items with spaced repetition.
 
-> 中文简介：Shiroha Quiz 是一个本地优先的 408 刷题桌面应用（Windows）。题库由你自己导入
-> （PDF/DOCX，支持 OCR 与人工校对流程），数据全部保存在本机；AI 功能可选、需要你自己配置
-> 服务商密钥；本仓库不附带任何真题、题库或第三方学习资料。
+> Shiroha Quiz 是 Windows 和 Android 上的本地优先 408 刷题应用。自备题库后即可练习和复习。
+> 使用在线 AI 或 OCR 时，按配置将所选内容发送给服务商。仓库不附带真题、题库或第三方学习资料。
 
 ## Features
 
 - **Local-first**: no account, no cloud sync, no third-party analytics or telemetry
   SDKs. Runtime data lives under the OS application-support directory
   (`<Application Support>/Shiroha/<profile>`).
-- **Import your own documents**: PDF/DOCX parsing with page/region provenance,
-  explicit OCR activation for scanned pages, and a typed draft → review → confirm
-  flow before anything is persisted.
+- **Document import.** Select a target bank and a PDF or DOCX. Track the import
+  under 今日 → 解析任务 and review the draft before saving questions. OCR is
+  available for scanned pages. Eligible perfect imports can auto-save if you
+  turn on that option.
 - **Typed content model**: questions, options, answers and explanations are stored as
   structural `RichContent` (Markdown, LaTeX math, images, tables).
-- **Study modes**: Today (今日 / 普通 / 特训 / 考试), wrong-book (错题本), FSRS-style
-  review scheduling, and bounded study plans.
+- **Practice and review.** 今日 offers 新题挑战 and 复习巩固 for the selected training
+  content or category. You can also practise from a bank, 错题本 or an adopted
+  study plan. Under 我的 → 设置与数据 → 练习设置 choose 即时答题 to confirm one
+  answer at a time or 集中答题 to submit a round together. Reopening an
+  unfinished round restores its saved mode and progress.
 - **Optional AI, bring your own key**: OpenAI-compatible endpoints, DeepSeek,
   Zhipu/BigModel, SiliconFlow, Gemini-compatible endpoints, or a local Ollama
   endpoint. Keys are kept in the OS secure storage and never enter the database,
   logs, or exports. Question-import OCR and Practice photo answers are explicit
   user actions.
-- **Assistant and MCP**: a built-in assistant backed by application tools, plus a
-  read-only MCP server over local stdio (exactly six read tools, no write tools in
-  v0). Any agent or AI mutation requires explicit user confirmation.
-- **Backup and data management**: `.shiroha` backup/restore, plus destructive
-  operations that require explicit confirmation.
+- **Assistant and external clients.** The built-in assistant uses Application
+  tools. Local stdio MCP v0 offers six read-only tools. On Android 10+, use
+  我的 → 外部 Agent 授权 to grant access and enable HTTPS on private Wi-Fi.
+  Its Profile 3 offers 11 tools for scoped reads, generated-question proposals
+  and proposal status. Generation requires a foreground window and a saved
+  policy for local Review or direct saving. Opt-in background access is limited
+  to question reads. Lock-screen continuation requires an already authenticated
+  session. [Android setup and permissions](docs/product/agent-refactor/android-http-mcp-v1.md)
+- **Backup and local import.** Under 我的 → 备份与数据管理, export or restore a
+  `.shiroha` full backup. Restoring replaces the local learning data after
+  confirmation. Use 导入结构化题目包 for a `.shiroha-content` question snapshot.
+  Choose an existing target bank and accept or reject each question before saving.
 
 ## Requirements
 
-- Flutter `stable` with Dart `^3.5.0` (see `pubspec.yaml`).
-- Windows desktop — this repository contains only the Windows platform target.
-- SQLite: the app uses the system `winsqlite3` on Windows.
+- Flutter 3.41.9 stable matches the PR builds. Run `flutter doctor` to check
+  the toolchain for your target.
+- Windows desktop builds use Visual Studio 2022 with **Desktop development with
+  C++**. The app uses the system `winsqlite3`.
+- Android builds use the Android SDK and JDK 17. To run the app, start an
+  emulator or connect an Android device with USB debugging enabled.
 
 ## Getting started
 
-```bash
+From the repository root, resolve the locked packages and choose a target.
+
+```sh
 flutter pub get
+```
+
+**Windows**
+
+```sh
 flutter run -d windows
 ```
+
+**Android**
+
+List devices and use the ID of the Android target in the second command.
+
+```sh
+flutter devices
+flutter run -d <android-device-id>
+```
+
+To compile without launching, run `flutter build windows --debug` on Windows or
+`flutter build apk --debug` with the Android toolchain.
 
 Focused checks used during development:
 
@@ -69,6 +100,7 @@ PowerShell):
 | `docs/` | Architecture contracts, ADRs and product specifications |
 | `tool/` | Offline acceptance / OCR-smoke tooling |
 | `windows/` | Windows desktop runner |
+| `android/` | Android app and platform integration |
 | `ARCHITECTURE.md` | Canonical dependency and boundary contract |
 
 ## Documents and third-party rights

@@ -37,6 +37,8 @@ jobs:
       planDigest: ${{ steps.plan.outputs.planDigest }}
       static: ${{ steps.plan.outputs.unitStatic }}
       native: ${{ steps.plan.outputs.unitWindowsNative }}
+      windowsApp: ${{ steps.plan.outputs.unitWindowsApp }}
+      androidApp: ${{ steps.plan.outputs.unitAndroidApp }}
       trainC: ${{ steps.plan.outputs.unitTrainCFinalizationParity }}
       contracts: ${{ steps.plan.outputs.unitContracts }}
     steps:
@@ -109,6 +111,46 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Local relay configure failed' }
           cmake --build build/ci-local-relay --config Debug --target shiroha_relay_native
           if ($LASTEXITCODE -ne 0) { throw 'Local relay build failed' }
+
+  windows_app:
+    name: Windows app Debug build
+    needs: impact
+    if: needs.impact.outputs.windowsApp == 'execute'
+    runs-on: windows-2022
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: 3.41.9
+          cache: true
+      - name: Resolve locked Flutter packages
+        run: flutter pub get --enforce-lockfile
+      - name: Build the default Windows application
+        run: flutter build windows --debug --no-pub
+
+  android_app:
+    name: Android app Debug build
+    needs: impact
+    if: needs.impact.outputs.androidApp == 'execute'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: 3.41.9
+          cache: true
+      - name: Resolve locked Flutter packages
+        run: flutter pub get --enforce-lockfile
+      - name: Build the default Android APK
+        run: flutter build apk --debug --no-pub
 
   static:
     name: Static changed-Dart checks
@@ -311,6 +353,8 @@ jobs:
       - train_c_finalization_parity
       - contracts
       - windows_native
+      - windows_app
+      - android_app
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 8
@@ -334,6 +378,8 @@ jobs:
           RESULT_IMPACT: ${{ needs.impact.result }}
           RESULT_STATIC: ${{ needs.static.result }}
           RESULT_WINDOWS_NATIVE: ${{ needs.windows_native.result }}
+          RESULT_WINDOWS_APP: ${{ needs.windows_app.result }}
+          RESULT_ANDROID_APP: ${{ needs.android_app.result }}
           RESULT_TRAIN_C_FINALIZATION_PARITY: ${{ needs.train_c_finalization_parity.result }}
           RESULT_CONTRACTS: ${{ needs.contracts.result }}
         run: |

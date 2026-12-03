@@ -44,6 +44,7 @@ jobs:
           flutter-version: 3.41.9
 """
 SHARDS = [f"Contract shard {index}/4" for index in range(1, 5)]
+APP_BUILDS = ["Android app Debug build", "Windows app Debug build"]
 
 
 class FakeApi:
@@ -339,18 +340,22 @@ class GateTest(GateFixture):
         plan, event = self.build(head)
         report = self.validate(plan, event, self.results(plan), FakeApi())
         self.assertEqual(report["verdict"], "PASS")
-        self.assertEqual(report["totals"]["notApplicable"], 4)
+        self.assertEqual(report["totals"]["notApplicable"], 6)
         self.assertEqual(report["totals"]["executed"], 0)
+        self.assertEqual(report["appBuildJobs"], [])
 
     def test_full_dart_plan_requires_four_contract_shards(self):
         head = self.commit({"lib/app.dart": "code\n"})
         plan, event = self.build(head)
         api = FakeApi(jobs={(2000, 1): jobs_for(
-            ["Static changed-Dart checks", "TRAIN C finalization parity"] + SHARDS, head=head)})
+            ["Static changed-Dart checks", "TRAIN C finalization parity"] + APP_BUILDS + SHARDS, head=head)})
         report = self.validate(plan, event, self.results(plan), api)
         self.assertEqual(report["verdict"], "PASS")
         self.assertEqual(report["shards"], SHARDS)
-        self.assertEqual(report["totals"]["executed"], 3)
+        self.assertEqual(report["totals"]["executed"], 5)
+        self.assertEqual([job["name"] for job in report["appBuildJobs"]], APP_BUILDS)
+        self.assertTrue(all(job["headSha"] == head and job["runId"] == 2000 and job["runAttempt"] == 1
+                            and job["conclusion"] == "success" for job in report["appBuildJobs"]))
         self.assertEqual(report["runAttempt"], 1)
         self.assertEqual([job["name"] for job in report["shardJobs"]], SHARDS)
         self.assertTrue(all(job["headSha"] == head and job["runId"] == 2000
@@ -371,8 +376,8 @@ class GateTest(GateFixture):
         plan, event = self.build(head)
         api = FakeApi(jobs={(2000, 1): jobs_for(
             ["Static changed-Dart checks", "TRAIN C finalization parity"] + SHARDS)})
-        for job in ("static", "train_c_finalization_parity", "contracts"):
-            for value in ("failure", "cancelled", "skipped"):
+        for job in ("static", "train_c_finalization_parity", "contracts", "windows_app", "android_app"):
+            for value in ("failure", "cancelled", "skipped", ""):
                 with self.subTest(job=job, value=value):
                     with self.assertRaisesRegex(gate.GateError, f"unit_{job}_execute"):
                         self.validate(plan, event, self.results(plan, {job: value}), api)
@@ -419,7 +424,7 @@ class GateTest(GateFixture):
     def test_matrix_membership_is_fail_closed(self):
         head = self.commit({"lib/app.dart": "code\n"})
         plan, event = self.build(head)
-        base_jobs = ["Static changed-Dart checks", "TRAIN C finalization parity"]
+        base_jobs = ["Static changed-Dart checks", "TRAIN C finalization parity"] + APP_BUILDS
         for names, code in (
                 (base_jobs + SHARDS[:3], "shard_missing"),
                 (base_jobs + SHARDS + ["Contract shard 5/4"], "shard_mismatch"),
@@ -442,7 +447,7 @@ class GateTest(GateFixture):
     def test_pending_matrix_observation_is_polled_until_settled(self):
         head = self.commit({"lib/app.dart": "code\n"})
         plan, event = self.build(head)
-        names = ["Static changed-Dart checks", "TRAIN C finalization parity"] + SHARDS
+        names = ["Static changed-Dart checks", "TRAIN C finalization parity"] + APP_BUILDS + SHARDS
         pending = jobs_for(names, head=head)
         pending[-1]["conclusion"] = None
         api = SequenceApi([pending, jobs_for(names, head=head)])
@@ -466,7 +471,7 @@ class GateTest(GateFixture):
         api = FakeApi(
             jobs={(1001, 1): jobs_for(["Static changed-Dart checks", "TRAIN C finalization parity"] +
                                       SHARDS, head=code),
-                  (2000, 1): jobs_for(SHARDS)},
+                  (2000, 1): jobs_for(APP_BUILDS, head=head)},
             artifacts={1001: [{"id": 55, "name": "ci-impact-plan", "expired": False,
                                "expires_at": EVIDENCE_EXPIRES_AT}]},
             blobs={55: source_artifact.getvalue()}, runs=[source_run])
@@ -478,6 +483,10 @@ class GateTest(GateFixture):
         self.assertEqual(results["static"], "skipped")
         self.assertEqual(results["windows_native"], "skipped")
         self.assertEqual(self.validate(plan, event, results, api)["verdict"], "PASS")
+        api.jobs[(2000, 1)] = []
+        with self.assertRaisesRegex(gate.GateError, "app_build_missing"):
+            self.validate(plan, event, results, api)
+        api.jobs[(2000, 1)] = jobs_for(APP_BUILDS, head=head)
         # The same claim must stop certifying once the source evidence expires.
         api.artifacts[1001][0]["expires_at"] = (NOW - timedelta(seconds=1)).strftime(
             "%Y-%m-%dT%H:%M:%SZ")
@@ -501,6 +510,30 @@ class GateTest(GateFixture):
             ["TRAIN C finalization parity"] + SHARDS)})
         with self.assertRaisesRegex(gate.GateError, "classification_mismatch"):
             self.validate(broken, event, self.results(broken), api)
+
+    def test_planned_app_builds_need_unique_current_success_and_cannot_be_reused(self):
+        head = self.commit({"lib/app.dart": "code\n"})
+        plan, event = self.build(head)
+        for unit, name in (("android_app", APP_BUILDS[0]), ("windows_app", APP_BUILDS[1])):
+            records = jobs_for(SHARDS + APP_BUILDS, head=head)
+            other = [job for job in records if job["name"] != name]
+            build = next(job for job in records if job["name"] == name)
+            for jobs, code in ((other, "app_build_missing"),
+                               (records + [dict(build, id=99)], "app_build_duplicate"),
+                               (other + [dict(build, conclusion="failure")], "app_build_not_success"),
+                               (other + [dict(build, run_attempt=2)], "job_attempt_mismatch")):
+                with self.subTest(unit=unit, code=code):
+                    api = FakeApi(jobs={(2000, 1): jobs})
+                    with self.assertRaisesRegex(gate.GateError, code):
+                        self.validate(plan, event, self.results(plan), api)
+            for status, code in ((impact.REUSE, "reuse_unit_not_allowed"),
+                                 (impact.NOT_APPLICABLE, "classification_mismatch")):
+                with self.subTest(unit=unit, status=status):
+                    broken = json.loads(json.dumps(plan))
+                    broken["units"][unit]["status"] = status
+                    impact.seal(broken)
+                    with self.assertRaisesRegex(gate.GateError, code):
+                        self.validate(broken, event, self.results(broken), FakeApi())
 
     def test_reuse_unit_must_be_recorded_in_the_reuse_block(self):
         head = self.commit({"lib/app.dart": "code\n"})
