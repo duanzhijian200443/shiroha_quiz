@@ -424,11 +424,13 @@ class ReviewRepository implements StudyMetricsQueryPort {
       return db.rawQuery(
         '''
         SELECT
-          COUNT(DISTINCT q.id) AS question_count,
-          COUNT(DISTINCT CASE WHEN rs.state = 3 THEN q.id END) AS mastered_count,
-          COUNT(DISTINCT CASE WHEN rs.next_review_time <= ? THEN q.id END) AS due_count,
-          COUNT(DISTINCT CASE WHEN rl.review_time >= ? THEN q.id END) AS today_practice_count,
-          COUNT(DISTINCT CASE WHEN (
+          COUNT(q.id) AS question_count,
+          COUNT(CASE WHEN rs.state = 3 THEN q.id END) AS mastered_count,
+          COUNT(CASE WHEN rs.next_review_time <= ? THEN q.id END) AS due_count,
+          COUNT(CASE WHEN q.id IN (
+            SELECT question_id FROM review_logs WHERE review_time >= ?
+          ) THEN q.id END) AS today_practice_count,
+          COUNT(CASE WHEN (
             EXISTS (
               SELECT 1 FROM answer_attempts aa
               WHERE aa.question_id = q.id AND aa.correctness = 0
@@ -437,7 +439,6 @@ class ReviewRepository implements StudyMetricsQueryPort {
           ) THEN q.id END) AS wrong_count
         FROM questions q
         LEFT JOIN review_states rs ON rs.question_id = q.id
-        LEFT JOIN review_logs rl ON rl.question_id = q.id
         WHERE (? IS NULL OR q.bank_name = ?)
         ${wrongBookOnly ? '''AND (
           EXISTS (SELECT 1 FROM answer_attempts aa WHERE aa.question_id = q.id AND aa.correctness = 0)

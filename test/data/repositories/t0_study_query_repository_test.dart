@@ -249,6 +249,59 @@ void main() {
   });
 
   group('metrics seam', () {
+    test('overview counts distinct questions across log and wrong-book scopes',
+        () async {
+      final db = await openTestDatabase();
+      const noState = 'without-state';
+      await insertLegacyQuestion(db,
+          id: noState, createdAt: 70, bankName: bankPhysics);
+      await insertReviewLog(db, questionId: idTyped1, reviewTime: 100);
+      await insertReviewLog(db, questionId: 'repo_legacy', reviewTime: 99);
+      const nextDay = 100 + Duration.secondsPerDay;
+      await insertReviewLog(db, questionId: noState, reviewTime: nextDay);
+      await insertReviewLog(db, questionId: noState, reviewTime: nextDay + 1);
+      for (final (id, question, correctness) in [
+        ('wrong-1', noState, 0),
+        ('wrong-2', noState, 0),
+        ('correct', 'repo_other', 1),
+      ]) {
+        await db.insert('answer_attempts', {
+          'attempt_id': id,
+          'question_id': question,
+          'session_kind': 'normal',
+          'modality': 'choice',
+          'answer_payload_json': '{}',
+          'correctness': correctness,
+          'answered_at': 100,
+        });
+      }
+
+      final repository = ReviewRepository();
+      Future<List<int>> counts(
+          {String? bank, bool wrongBookOnly = false}) async {
+        final value = await repository.getStudyOverviewCounts(
+          bankName: bank,
+          nowUnixSeconds: 200,
+          todayStartUnixSeconds: 100,
+          wrongBookOnly: wrongBookOnly,
+        );
+        return [
+          value.questionCount,
+          value.masteredCount,
+          value.dueCount,
+          value.todayPracticeCount,
+          value.wrongQuestionCount,
+        ];
+      }
+
+      expect(await counts(), [4, 1, 2, 2, 3]);
+      expect(await counts(bank: bankMath), [2, 1, 1, 1, 2]);
+      expect(await counts(wrongBookOnly: true), [3, 1, 1, 2, 3]);
+      expect(await counts(bank: bankPhysics, wrongBookOnly: true),
+          [1, 0, 0, 1, 1]);
+      expect(await counts(bank: 'absent'), [0, 0, 0, 0, 0]);
+    });
+
     test('overview counts, scheduled window, and due now', () async {
       final db = await openTestDatabase();
       await insertReviewLog(db, questionId: idTyped1, reviewTime: 150);

@@ -327,12 +327,12 @@ final class TrainingConfigurationRepository
       ''', positive)).single['n'] as int;
           newCount = HomeTrainingSuccess(TrainingCount(count));
           final row = (await txn.rawQuery('''
-        SELECT COUNT(DISTINCT q.id) AS total,
-          COUNT(DISTINCT CASE WHEN rs.state = 3 THEN q.id END) AS mastered,
-          COUNT(DISTINCT CASE WHEN rl.review_time >= ? AND rl.review_time < ?
-            THEN q.id END) AS practiced
+        SELECT COUNT(q.id) AS total,
+          COUNT(CASE WHEN rs.state = 3 THEN q.id END) AS mastered,
+          COUNT(CASE WHEN q.id IN (
+            SELECT question_id FROM review_logs WHERE review_time >= ? AND review_time < ?
+          ) THEN q.id END) AS practiced
         FROM questions q LEFT JOIN review_states rs ON rs.question_id = q.id
-        LEFT JOIN review_logs rl ON rl.question_id = q.id
         WHERE q.bank_name IN (${List.filled(banks.length, '?').join(',')})
       ''', [
             dayStartUtc.millisecondsSinceEpoch ~/ 1000,
