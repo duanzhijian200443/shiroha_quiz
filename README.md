@@ -36,10 +36,14 @@ practise new questions and review due items with spaced repetition.
   policy for local Review or direct saving. Opt-in background access is limited
   to question reads. Lock-screen continuation requires an already authenticated
   session. [Android setup and permissions](docs/product/agent-refactor/android-http-mcp-v1.md)
-- **Backup and local import.** Under 我的 → 备份与数据管理, export or restore a
-  `.shiroha` full backup. Restoring replaces the local learning data after
-  confirmation. Use 导入结构化题目包 for a `.shiroha-content` question snapshot.
-  Choose an existing target bank and accept or reject each question before saving.
+- **Windows full backups.** In 我的 → 备份与数据管理, choose 导出全量备份 to save a
+  `.shiroha` file or 从备份恢复 to restore one. Confirming a restore replaces
+  the local learning data.
+- **Android full backups.** Export currently fails before the save dialog
+  opens. The restore picker requires Android to recognize the `.shiroha` file type.
+- **Local question packages.** In 我的 → 备份与数据管理 → 导入结构化题目包, select
+  a `.shiroha-content` file and an existing target bank. Accept or reject
+  each question before saving.
 
 ## Requirements
 
