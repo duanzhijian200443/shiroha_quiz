@@ -42,7 +42,9 @@ Future<ImportTask> _waitForTask(
 }
 
 Future<ImportTask> _reviewSyntheticDocx(
-    TaskManager manager, List<String> paragraphs) async {
+    TaskManager manager, List<String> paragraphs,
+    {ExplanationRetentionMode retention =
+        ExplanationRetentionMode.subjectiveOnly}) async {
   final directory = await Directory.systemTemp.createTemp('docx_review_');
   addTearDown(() => directory.delete(recursive: true));
   final body = paragraphs.map((line) {
@@ -81,6 +83,7 @@ Future<ImportTask> _reviewSyntheticDocx(
     sourceDescription: 'sample.docx',
     mode: ImportParseMode.text,
     documentImportEntry: true,
+    explanationRetentionMode: retention,
     bankName: 'Synthetic bank',
     folderName: 'Synthetic folder',
     parse: (taskId) => pipeline.parseFiles(ImportParseRequest(
@@ -88,6 +91,7 @@ Future<ImportTask> _reviewSyntheticDocx(
       filePaths: [file.path],
       fileNames: const ['sample.docx'],
       mode: ImportParseMode.text,
+      explanationRetentionMode: retention,
       maxConcurrency: 1,
     )),
   );
@@ -471,6 +475,300 @@ void main() {
     expect(rows[0]['content'], contains('一加一等于多少？'));
     expect(rows[1]['content'], '三加三等于多少？');
     expect(rows.map((row) => row['standard_answer']), ['二', '六']);
+  });
+
+  for (final (local, note, stem, answer) in [
+    ('二', '解析：两个单位相加。', '三加三等于多少？', '六'),
+    ('二', '说明：两个单位合并即可。', '计算三加三的结果。', ''),
+    ('1. 二', '', '计算三加三的结果。', ''),
+    ('1. 二', '', '计算三加三的结果。', '六'),
+    ('1. 二', '解析：两个单位合并即可。', '计算三加三的结果。', ''),
+    ('1. 答案：二', '解析：两个单位合并即可。', '写出三加三的结果。', ''),
+  ]) {
+    for (final heading in ['答案', '参考答案']) {
+      test(
+          'DOCX Review keeps a local response in $heading ($local $note $stem $answer)',
+          () async {
+        final task = await _reviewSyntheticDocx(manager, [
+          '1. 一加一等于多少？',
+          heading,
+          local,
+          if (note.isNotEmpty) note,
+          '2. $stem',
+          '解析',
+          '1. 二',
+          if (answer.isNotEmpty) '2. $answer',
+        ]);
+        final rows = task.parsedData!;
+        expect(rows.map((row) => row['q_num']), ['1', '2']);
+        expect(rows.first['content'], contains('一加一等于多少？'));
+        expect(rows.last['content'], stem);
+        expect(rows.map((row) => row['standard_answer']), ['二', answer]);
+      });
+    }
+  }
+
+  for (final (intro, points, following) in [
+    ('说明：以下两点分析第一题。', ['1. 为什么选择乙？', '2. 为什么排除甲？'], 0),
+    ('下面两点只解释第一题。', ['1. 为什么选择乙？', '2. 为什么排除甲？'], 0),
+    ('解析：以下两点解释第一题。', ['（1）为什么选择乙？', '（2）为什么排除甲？'], 2),
+    ('解析：以下两点解释第一题。', ['1. 为什么选择乙？', '2. 为什么排除甲？'], 2),
+    ('说明：以下两点分析第一题。', ['1. 为什么选择乙？', '2. 为什么排除甲？'], 3),
+  ]) {
+    test(
+        'DOCX Review separates explanation subpoints from source numbering ($intro ${points.first} $following)',
+        () async {
+      final task = await _reviewSyntheticDocx(manager, [
+        '1. 哪项符合条件？',
+        'A. 甲',
+        'B. 乙',
+        '参考答案',
+        '1. B',
+        intro,
+        ...points,
+        if (following != 0) ...[
+          '第$following题 计算三加三的结果。',
+          '解析',
+          '1. B',
+          '$following. 六',
+        ],
+      ]);
+      final rows = task.parsedData!;
+      expect(rows.map((row) => row['q_num']),
+          ['1', if (following != 0) '$following']);
+      expect(rows.first['content'], '哪项符合条件？');
+      expect(rows.first['options'], ['A. 甲', 'B. 乙']);
+      expect(rows.first['standard_answer'], 'B');
+      if (following != 0) {
+        expect(rows.last['content'], '计算三加三的结果。');
+        expect(rows.last['standard_answer'], '六');
+      }
+    });
+  }
+
+  test(
+      'DOCX Review preserves the next option group after a local explanation and a partial key',
+      () async {
+    final task = await _reviewSyntheticDocx(manager, const [
+      '1. 哪项符合条件？',
+      'A. 甲',
+      'B. 乙',
+      '答案',
+      '1. B',
+      '解析：乙满足条件。',
+      '2. 下列哪个数是偶数？',
+      'A. 三',
+      'B. 四',
+      '解析',
+      '1. B',
+    ]);
+    final rows = task.parsedData!;
+    expect(rows.map((row) => row['q_num']), ['1', '2']);
+    expect(rows.map((row) => row['content']), ['哪项符合条件？', '下列哪个数是偶数？']);
+    expect(rows.map((row) => row['options']), [
+      ['A. 甲', 'B. 乙'],
+      ['A. 三', 'B. 四']
+    ]);
+    expect(rows.map((row) => row['standard_answer']), ['B', '']);
+  });
+
+  for (final appendix in [
+    <String>[],
+    ['解析', '1. 两个单位相加得二。']
+  ]) {
+    test(
+        'DOCX Review keeps a complete operation without a matching footer ($appendix)',
+        () async {
+      final task = await _reviewSyntheticDocx(manager, [
+        '1. 一加一等于多少？',
+        '答案',
+        '1. 二',
+        '2. 计算三加三的结果。',
+        ...appendix,
+      ]);
+      final rows = task.parsedData!;
+      expect(rows.map((row) => row['q_num']), ['1', '2']);
+      expect(rows.first['content'], '一加一等于多少？');
+      expect(rows.last['content'], '计算三加三的结果。');
+      expect(rows.map((row) => row['standard_answer']), ['二', '']);
+    });
+  }
+
+  for (final correction in ['1. 三', '1. 答案：三。']) {
+    test('DOCX Review keeps a distinct final correction ($correction)',
+        () async {
+      final task = await _reviewSyntheticDocx(manager, [
+        '1. 求甲数。',
+        '答案',
+        '1. 答案：二',
+        '解析',
+        '两个单位相加。',
+        '2. 求乙数。',
+        '解析',
+        correction,
+        '2. 六',
+      ]);
+      final rows = task.parsedData!;
+      expect(rows.map((row) => row['content']), ['求甲数。', '求乙数。']);
+      expect(rows.map((row) => row['standard_answer']),
+          [correction.endsWith('。') ? '三。' : '三', '六']);
+    });
+  }
+
+  test('DOCX Review carries a bare response through a standalone local note',
+      () async {
+    final task = await _reviewSyntheticDocx(manager, const [
+      '1. 求甲数。',
+      '答案',
+      '二',
+      '解析',
+      '两个单位相加。',
+      '2. 计算三加三的结果。',
+      '解析',
+      '1. 二',
+    ]);
+    final rows = task.parsedData!;
+    expect(rows.map((row) => row['content']), ['求甲数。', '计算三加三的结果。']);
+    expect(rows.map((row) => row['standard_answer']), ['二', '']);
+    expect(rows.first['explanation'], contains('两个单位相加'));
+  });
+
+  test('DOCX Review does not promote a noun after a repeated owner key',
+      () async {
+    final task = await _reviewSyntheticDocx(manager, const [
+      '1. 写出一种输入设备。',
+      '答案',
+      '1. 鼠标',
+      '2. 计算机。',
+      '解析',
+      '1. 鼠标',
+    ]);
+    final rows = task.parsedData!;
+    expect(rows.map((row) => row['q_num']), ['1']);
+    expect(rows.single['content'], '写出一种输入设备。');
+    expect(rows.single['standard_answer'], '鼠标');
+  });
+
+  for (final (tail, thirdAnswer) in [
+    (['1. B', '2. 乙', '3. 六'], '六'),
+    (['1. B'], ''),
+  ]) {
+    test(
+        'DOCX Review respects the declared two subpoints with a partial or extra key ($tail)',
+        () async {
+      final task = await _reviewSyntheticDocx(manager, [
+        '1. 哪项符合条件？',
+        'A. 甲',
+        'B. 乙',
+        '答案',
+        '1. B',
+        '说明：以下两点分析第一题。',
+        '1. 为什么选择乙？',
+        '2. 为什么排除甲？',
+        '3. 计算三加三的结果。',
+        '解析',
+        ...tail,
+      ]);
+      final rows = task.parsedData!;
+      expect(rows.map((row) => row['q_num']), ['1', '3']);
+      expect(rows.map((row) => row['content']), ['哪项符合条件？', '计算三加三的结果。']);
+      expect(rows.first['options'], ['A. 甲', 'B. 乙']);
+      expect(rows.map((row) => row['standard_answer']), ['B', thirdAnswer]);
+    });
+  }
+
+  test('DOCX Review keeps a quoted answer inside its local explanation',
+      () async {
+    final task = await _reviewSyntheticDocx(
+        manager,
+        const [
+          '1. 哪项符合条件？',
+          'A. 甲',
+          'B. 乙',
+          '答案',
+          '1. B',
+          '解析：注意。答案：A 是常见误解。',
+          '2. 三加三等于多少？',
+          '解析',
+          '1. B',
+          '2. 六',
+        ],
+        retention: newDocumentImportExplanationRetentionMode);
+    final rows = task.parsedData!;
+    expect(rows.map((row) => row['q_num']), ['1', '2']);
+    expect(rows.first['options'], ['A. 甲', 'B. 乙']);
+    expect(rows.first['explanation'], contains('答案：A 是常见误解。'));
+    expect(rows.map((row) => row['standard_answer']), ['B', '六']);
+  });
+
+  test('DOCX Review keeps both answers in a multi-question terminal table',
+      () async {
+    final task = await _reviewSyntheticDocx(manager, const [
+      '1. 写出一种输入设备。',
+      '2. 写出另一种输入设备。',
+      '参考答案',
+      '1. 鼠标',
+      '2. 键盘',
+      '下面两点说明第一题。',
+      '1. 为什么选鼠标？',
+      '2. 为什么排除显示器？',
+    ]);
+    final rows = task.parsedData!;
+    expect(rows.map((row) => row['q_num']), ['1', '2']);
+    expect(rows.map((row) => row['standard_answer']), ['鼠标', '键盘']);
+  });
+
+  for (final separateHeading in [false, true]) {
+    test(
+        'DOCX Review binds a bare answer and its final point list ($separateHeading)',
+        () async {
+      final task = await _reviewSyntheticDocx(manager, [
+        '1. 哪项符合条件？',
+        'A. 甲',
+        'B. 乙',
+        '答案',
+        'B',
+        if (separateHeading) '解析',
+        '下面两点说明第一题。',
+        '1. 为什么选择乙？',
+        '2. 为什么排除甲？',
+      ]);
+      final rows = task.parsedData!;
+      expect(rows.map((row) => row['q_num']), ['1']);
+      expect(rows.single['content'], '哪项符合条件？');
+      expect(rows.single['options'], ['A. 甲', 'B. 乙']);
+      expect(rows.single['standard_answer'], 'B');
+    });
+  }
+
+  test(
+      'DOCX Review attaches consecutive local sections to their original stems',
+      () async {
+    final task = await _reviewSyntheticDocx(manager, const [
+      '1. 求甲数。',
+      '答案',
+      '二',
+      '解析：甲由两个单位组成。',
+      '',
+      '2. 求乙数。',
+      '参考答案',
+      '2. 四',
+      '说明：乙是甲的两倍。',
+      '',
+      '3. 三加三得多少？',
+      '4. 四加四得多少？',
+      '解析',
+      '1. 二',
+      '3. 六',
+      '4. 八',
+    ]);
+    final rows = task.parsedData!;
+    expect(rows.map((row) => row['q_num']), ['1', '2', '3', '4']);
+    expect(rows.map((row) => row['content']),
+        ['求甲数。', '求乙数。', '三加三得多少？', '四加四得多少？']);
+    expect(rows.map((row) => row['standard_answer']), ['二', '四', '六', '八']);
+    expect(rows.first['explanation'], contains('甲由两个单位组成'));
+    expect(rows[1]['explanation'], contains('乙是甲的两倍'));
   });
 
   for (final heading in ['答案', '参考答案']) {

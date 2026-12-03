@@ -16,7 +16,8 @@ class MockRegionizer implements TextQuestionRegionizer {
       {this.overrideMaxQuestionNumberDetected = 0});
 
   @override
-  RegionizerResult split(String rawText, Map<int, String> matchedAnswers) {
+  RegionizerResult split(String rawText, Map<int, String> matchedAnswers,
+      {List<DocxLocalSection> localSections = const []}) {
     return RegionizerResult(mockedRegions, {
       'maxQuestionNumberDetected': overrideMaxQuestionNumberDetected > 0
           ? overrideMaxQuestionNumberDetected
@@ -33,7 +34,7 @@ class MockAnswerMatcher implements AnswerBlockMatcher {
 
   @override
   ({String answerBlockText, Map<int, String> answers, String questionBodyText})
-      splitAnswerBlock(String text) {
+      splitAnswerBlock(String text, {List<DocxLocalSection>? localSections}) {
     return (
       answerBlockText: '',
       answers: answers,

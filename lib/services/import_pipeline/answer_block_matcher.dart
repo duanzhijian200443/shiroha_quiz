@@ -1,5 +1,7 @@
 import 'dart:convert';
 
+import 'text_question_region.dart';
+
 class AnswerBlockMatcher {
   const AnswerBlockMatcher();
 
@@ -50,11 +52,19 @@ class AnswerBlockMatcher {
     r'^(?:请|试问|试求|求|计算|证明|简述|写出|选出|选择|填写|判断|回答|比较|列举|说明)',
   );
   static final RegExp _explanatoryProse = RegExp(r'(本题|因为|所以|解析|分析|考查)');
+  static final RegExp _pointCount = RegExp(
+    r'([0-9]{1,2}|[一二两三四五六七八九十]+)\s*(?:点|项|步|条|个方面)',
+  );
+  static final RegExp _operandStructure = RegExp(
+    r'[\s\p{N}\p{S}一二两三四五六七八九十零百千的与（(]',
+    unicode: true,
+  );
 
-  ({String questionBodyText, Map<int, String> answers, String answerBlockText})
-      splitAnswerBlock(
-    String rawText,
-  ) {
+  ({
+    String questionBodyText,
+    Map<int, String> answers,
+    String answerBlockText
+  }) splitAnswerBlock(String rawText, {List<DocxLocalSection>? localSections}) {
     final matches = _answerStart.allMatches(rawText).toList();
     if (matches.isEmpty) {
       return (
@@ -65,9 +75,16 @@ class AnswerBlockMatcher {
     }
 
     _AnswerKey? lastValid;
+    _AnswerKey? pendingLocal;
     final earlierAnswers = <int, String>{};
-    final precedingNumbers = _sourceNumbers(
-        LineSplitter.split(rawText.substring(0, matches.first.start)));
+    final localAnswers = <int, String>{};
+    final initialBody =
+        LineSplitter.split(rawText.substring(0, matches.first.start))
+            .where((line) => line.trim().isNotEmpty)
+            .toList();
+    final precedingNumbers = _sourceNumbers(initialBody);
+    var paragraph = initialBody.length;
+    final sectionParagraphs = <({int heading, int contents})>[];
     final laterKeys = <int, ({int section, String answer})>{};
     final sections = <List<String>>[];
     for (var i = 0; i < matches.length; i++) {
@@ -78,6 +95,12 @@ class AnswerBlockMatcher {
           .where((line) => line.isNotEmpty)
           .toList();
       sections.add(lines);
+      final headingLines = LineSplitter.split(matches[i][0]!)
+          .where((line) => line.trim().isNotEmpty)
+          .length;
+      sectionParagraphs
+          .add((heading: paragraph, contents: paragraph + headingLines));
+      paragraph += headingLines + lines.length;
       if (i > 0) {
         // Read each later section as a possible independent key. Use the same
         // entry rules as the final pass, including space-separated answers.
@@ -94,10 +117,15 @@ class AnswerBlockMatcher {
     for (var i = 0; i < matches.length; i++) {
       final heading = matches[i];
       final lines = sections[i];
-      final nestedNote = heading[1] == '解析' && lastValid != null;
+      final noteParent = lastValid ??
+          (lines.isNotEmpty && _sourceNumber.firstMatch(lines.first) == null
+              ? pendingLocal
+              : null);
+      final nestedNote = heading[1] == '解析' && noteParent != null;
       final key = nestedNote
-          ? lastValid
-          : _AnswerKey(heading.start, Set.of(precedingNumbers));
+          ? noteParent
+          : _AnswerKey(heading.start, Set.of(precedingNumbers),
+              firstSection: i);
       final parentAnswers = nestedNote ? key.protectAnswers() : <int>{};
       final optionGroups = _numberedOptionGroups(lines);
       if (!nestedNote) {
@@ -108,13 +136,35 @@ class AnswerBlockMatcher {
       // already present before the cut, the same layout can explain its options.
       int? newStem;
       key.inExplanation = nestedNote;
+      final markers = lines.map(_sourceNumber.firstMatch).toList();
+      final points = _ExplanationPoints(markers);
       for (var j = 0; j < lines.length; j++) {
         final afterResponse = j > 0 || nestedNote;
-        final readingNote = nestedNote || key.inExplanation;
-        final localResponse = j > 0 && !readingNote;
-        if (_isNewStem(lines[j], key, localResponse, i, laterKeys)) {
+        final line = lines[j];
+        final source = markers[j];
+        final sourceNumber = source == null ? null : int.parse(source[1]!);
+        final owner = key.sourceNumbers.lastOrNull;
+        final later = laterKeys[sourceNumber];
+        final corroborated = later != null && later.section > i;
+        final mayResume = points.permitsStem(j, sourceNumber,
+            explicitMarker: line.startsWith('第'), corroborated: corroborated);
+        final localResponse =
+            afterResponse && (!nestedNote || points.afterProse);
+        if (mayResume && _isNewStem(line, key, localResponse, i, laterKeys)) {
           newStem = j;
           break;
+        }
+        if (points.afterProse &&
+            sourceNumber != null &&
+            owner != null &&
+            !(mayResume && optionGroups.containsKey(j)) &&
+            (points.last != null ||
+                key.hasAnswer(sourceNumber) ||
+                (key.context != _SectionContext.appendix &&
+                    sourceNumber <= owner)) &&
+            _numberPrefix.firstMatch(line)?.namedGroup('label') == null) {
+          points.last = sourceNumber;
+          continue;
         }
         final number = optionGroups[j];
         if (number != null) {
@@ -145,23 +195,32 @@ class AnswerBlockMatcher {
           key.context = _SectionContext.appendix;
           continue;
         }
-        final line = lines[j];
+        final entry = _numberPrefix.firstMatch(line);
+        if (afterResponse &&
+            entry == null &&
+            source == null &&
+            (key.context != _SectionContext.appendix || key.hasAnswers)) {
+          // The prose belongs to the preceding response. A following
+          // numbered explanation can restart at 1 independently of the body.
+          points.afterProse = true;
+          points.count = _declaredPointCount(line) ?? points.count;
+          parentAnswers.addAll(key.protectAnswers());
+        }
+        final readingNote = nestedNote || key.inExplanation;
         _readEntry(line, key, parentAnswers);
         // A numbered list in a note, or a key for another source number,
         // belongs to the appendix. Its subsequent numbers cannot reopen the body.
-        if (afterResponse && key.context != _SectionContext.appendix) {
-          final entry = _numberPrefix.firstMatch(line);
-          if (_explanationLine.hasMatch(line)) {
-            key.context = _SectionContext.appendix;
-          } else if (entry != null) {
-            final sameOwner = int.parse(entry.namedGroup('number')!) ==
-                key.sourceNumbers.last;
-            key.context = sameOwner &&
-                    !readingNote &&
-                    key.context != _SectionContext.needsLaterKey
-                ? _SectionContext.numbered
-                : _SectionContext.appendix;
-          }
+        if (afterResponse &&
+            key.context != _SectionContext.appendix &&
+            entry != null &&
+            !points.afterProse) {
+          final sameOwner =
+              int.parse(entry.namedGroup('number')!) == key.sourceNumbers.last;
+          key.context = sameOwner &&
+                  !readingNote &&
+                  key.context != _SectionContext.needsLaterKey
+              ? _SectionContext.numbered
+              : _SectionContext.appendix;
         }
       }
       if (newStem != null) {
@@ -171,16 +230,75 @@ class AnswerBlockMatcher {
           earlierAnswers.addAll(lastValid.confirmedSourceAnswers);
         }
         earlierAnswers.addAll(key.confirmedSourceAnswers);
+        if (key.sourceNumbers.isNotEmpty) {
+          final retained = <String>[];
+          for (var k = key.firstSection; k <= i; k++) {
+            if (k != key.firstSection) retained.add(matches[k][1]!);
+            retained.addAll(k == i ? lines.take(newStem) : sections[k]);
+          }
+          final owner = key.sourceNumbers.last;
+          final local = _localSection(
+              sectionParagraphs[key.firstSection].heading,
+              sectionParagraphs[i].contents + newStem,
+              owner,
+              retained,
+              key);
+          localSections?.add(local);
+          if (local.answer case final String answer) {
+            localAnswers[owner] = answer;
+            if (earlierAnswers.containsKey(owner)) {
+              earlierAnswers[owner] = answer;
+            }
+          }
+        }
         precedingNumbers.addAll(_sourceNumbers(lines.skip(newStem)));
         lastValid = null;
+        pendingLocal = null;
         continue;
       }
-      if (key.hasAnswers) lastValid = key;
+      if (points.last != null &&
+          key.context == _SectionContext.unnumbered &&
+          key.sourceNumbers.isNotEmpty &&
+          sections[key.firstSection].isNotEmpty) {
+        // Even without a following real stem, a bare response can own a
+        // numbered explanation. Its points must not be sent to the regionizer.
+        final owner = key.sourceNumbers.last;
+        final response = sections[key.firstSection].first;
+        if (!key.hasAnswer(owner) || num.tryParse(response) != null) {
+          key.allSubjective[owner] = response;
+          key.subjective[owner] = response;
+        }
+      }
+      if (key.hasAnswers) {
+        lastValid = key;
+        pendingLocal = null;
+      } else if (key.context == _SectionContext.unnumbered) {
+        pendingLocal = key;
+      }
     }
     if (lastValid != null) {
+      final answers = {...earlierAnswers, ...lastValid.answers};
+      if (matches[lastValid.firstSection][1] == '解析') {
+        for (final entry in localAnswers.entries) {
+          final note = lastValid.allSubjective[entry.key];
+          if (note != null &&
+              note.endsWith('。') &&
+              note.length > entry.value.length + 1 &&
+              note
+                  .substring(0, note.length - 1)
+                  .trimRight()
+                  .endsWith(entry.value) &&
+              !lastValid.choices.containsKey(entry.key) &&
+              !lastValid.labelledAnswers.contains(entry.key)) {
+            // A numbered explanation can describe an already answered item.
+            // Explicit corrections and new answers retain their usual precedence.
+            answers[entry.key] = entry.value;
+          }
+        }
+      }
       return (
         questionBodyText: rawText.substring(0, lastValid.start).trim(),
-        answers: {...earlierAnswers, ...lastValid.answers},
+        answers: answers,
         answerBlockText: rawText.substring(lastValid.start),
       );
     }
@@ -198,6 +316,63 @@ class AnswerBlockMatcher {
           if (_sourceNumber.firstMatch(line) case final match?)
             int.parse(match[1]!),
       };
+
+  int? _declaredPointCount(String line) {
+    final count = _pointCount.firstMatch(line)?[1];
+    if (count == null) return null;
+    final arabic = int.tryParse(count);
+    if (arabic != null) return arabic;
+    const digits = '零一二三四五六七八九';
+    final parts = count.replaceAll('两', '二').split('十');
+    if (parts.length == 1) {
+      final digit = digits.indexOf(parts.first);
+      return digit > 0 ? digit : null;
+    }
+    if (parts.length != 2) return null;
+    final tens = parts.first.isEmpty ? 1 : digits.indexOf(parts.first);
+    final units = parts.last.isEmpty ? 0 : digits.indexOf(parts.last);
+    return tens > 0 && units >= 0 ? tens * 10 + units : null;
+  }
+
+  DocxLocalSection _localSection(
+      int start, int end, int owner, List<String> lines, _AnswerKey key) {
+    final confirmed = key.choices[owner] ?? key.allSubjective[owner];
+    String? bareAnswer;
+    final note = <String>[];
+    var readingNote = false;
+    for (var j = 0; j < lines.length; j++) {
+      final line = lines[j];
+      final prefix = _numberPrefix.firstMatch(line);
+      final numberedAnswer =
+          prefix != null && int.parse(prefix.namedGroup('number')!) == owner;
+      if (!readingNote &&
+          (j == 0 || numberedAnswer) &&
+          !_explanationLine.hasMatch(line)) {
+        final inline = _inlineExplanation.firstMatch(line);
+        if (j == 0 && (!numberedAnswer || num.tryParse(line) != null)) {
+          bareAnswer = line.substring(0, inline?.start).trim();
+        }
+        if (inline != null) {
+          readingNote = true;
+          note.add(line.substring(inline.end).trim());
+        }
+        continue;
+      }
+      readingNote = true;
+      final header = _explanationLine.firstMatch(line);
+      final body = header == null ? line : line.substring(header.end).trim();
+      if (body.isNotEmpty) note.add(body);
+    }
+    return (
+      start: start,
+      end: end,
+      owner: owner,
+      answer: bareAnswer != null && num.tryParse(bareAnswer) != null
+          ? bareAnswer
+          : (confirmed ?? bareAnswer),
+      explanation: note.join('\n')
+    );
+  }
 
   _SectionContext _sectionContext(
       String heading,
@@ -249,14 +424,19 @@ class AnswerBlockMatcher {
       return false;
     }
     final question = _questionForm.hasMatch(value);
-    final instruction = _instruction.hasMatch(value);
+    final command = _instruction.firstMatch(value);
+    final instruction = command != null;
     final completeSentence = value.endsWith('。');
     // A local response followed directly by a complete prompt supplies body
     // evidence even when the later table omits that item's answer.
     if (afterLocalResponse &&
         key.context != _SectionContext.needsLaterKey &&
         (question ||
-            (key.context == _SectionContext.unnumbered &&
+            ((key.context == _SectionContext.unnumbered ||
+                    line.startsWith('第') ||
+                    (command != null &&
+                        _operandStructure
+                            .hasMatch(value.substring(command.end)))) &&
                 instruction &&
                 completeSentence))) {
       return true;
@@ -335,6 +515,7 @@ class AnswerBlockMatcher {
           (_compactChoiceTail.hasMatch(tail) &&
               !(key.inExplanation && _variableRelation.hasMatch(tail)))) {
         key.choices[number] = choice[1]!;
+        if (labelled) key.labelledAnswers.add(number);
         key.inExplanation = _noteContent.hasMatch(tail);
         key.lastSpaceNumber = null;
         return;
@@ -366,6 +547,11 @@ class AnswerBlockMatcher {
       key.lastSpaceNumber = null;
     }
     key.allSubjective[number] = answer;
+    if (labelled) {
+      key.labelledAnswers.add(number);
+    } else {
+      key.labelledAnswers.remove(number);
+    }
     key.inExplanation = note != null;
   }
 
@@ -411,13 +597,46 @@ class AnswerBlockMatcher {
 
 enum _SectionContext { appendix, needsLaterKey, unnumbered, numbered }
 
+// Explanation points have their own numbering. Once a list starts, a source
+// stem needs evidence that the list ended or that the number starts over.
+class _ExplanationPoints {
+  _ExplanationPoints(List<RegExpMatch?> markers) {
+    for (var i = 0; i < markers.length; i++) {
+      final marker = markers[i];
+      if (marker != null) _lastOccurrence[int.parse(marker[1]!)] = i;
+    }
+  }
+
+  final _lastOccurrence = <int, int>{};
+  bool afterProse = false;
+  int? last;
+  int? count;
+
+  bool permitsStem(int position, int? number,
+      {required bool explicitMarker, required bool corroborated}) {
+    final previous = last;
+    if (previous == null) return true;
+    if (number == null || _lastOccurrence[number] != position) return false;
+    final limit = count;
+    if (limit != null && previous < limit && number == previous + 1) {
+      return false;
+    }
+    return explicitMarker ||
+        number <= previous ||
+        previous == limit ||
+        corroborated;
+  }
+}
+
 class _AnswerKey {
-  _AnswerKey(this.start, this.sourceNumbers);
+  _AnswerKey(this.start, this.sourceNumbers, {this.firstSection = 0});
   final int start;
+  final int firstSection;
   final Set<int> sourceNumbers;
   final choices = <int, String>{};
   final subjective = <int, String>{};
   final allSubjective = <int, String>{};
+  final labelledAnswers = <int>{};
   _SectionContext context = _SectionContext.appendix;
   bool inExplanation = false;
   int? lastSpaceNumber;

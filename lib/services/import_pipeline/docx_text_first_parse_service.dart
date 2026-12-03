@@ -6,6 +6,7 @@ import '../../application/import/import_advanced_preferences.dart';
 import 'import_question_field_policy.dart';
 import 'local_question_assembler.dart';
 import 'single_question_repair_service.dart';
+import 'text_question_region.dart';
 import 'text_question_regionizer.dart';
 import 'document_signals.dart';
 
@@ -77,10 +78,13 @@ class DocxTextFirstParseService {
       'repairPreferenceLoadFailed': repairPreferenceLoadFailed,
     };
 
-    final answerSplit = _answerMatcher.splitAnswerBlock(rawText);
+    final localSections = <DocxLocalSection>[];
+    final answerSplit =
+        _answerMatcher.splitAnswerBlock(rawText, localSections: localSections);
 
-    final regionResult =
-        _regionizer.split(answerSplit.questionBodyText, answerSplit.answers);
+    final regionResult = _regionizer.split(
+        answerSplit.questionBodyText, answerSplit.answers,
+        localSections: localSections);
 
     diagnostics['regionizer'] = regionResult.diagnostics;
     diagnostics['answerCount'] = answerSplit.answers.length;

@@ -1,3 +1,13 @@
+/// Paragraph positions in the original DOCX text, counting nonempty paragraphs.
+/// The first position is a local heading; the end is the next source stem.
+typedef DocxLocalSection = ({
+  int start,
+  int end,
+  int owner,
+  String? answer,
+  String explanation,
+});
+
 enum TextQuestionKind {
   choice,
   multiChoice,
@@ -16,6 +26,8 @@ enum RegionHealth {
 class TextQuestionRegion {
   final int number;
   final String rawText;
+  final String? assemblyText;
+  final String? localExplanation;
   final int startOffset;
   final int endOffset;
   final String? answerText;
@@ -26,6 +38,8 @@ class TextQuestionRegion {
   const TextQuestionRegion({
     required this.number,
     required this.rawText,
+    this.assemblyText,
+    this.localExplanation,
     required this.startOffset,
     required this.endOffset,
     this.answerText,
@@ -47,6 +61,8 @@ class TextQuestionRegion {
     return TextQuestionRegion(
       number: number ?? this.number,
       rawText: rawText ?? this.rawText,
+      assemblyText: assemblyText,
+      localExplanation: localExplanation,
       startOffset: startOffset ?? this.startOffset,
       endOffset: endOffset ?? this.endOffset,
       answerText: answerText ?? this.answerText,

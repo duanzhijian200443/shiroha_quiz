@@ -22,7 +22,7 @@ class LocalQuestionAssembler {
     final diagnostics = <String>[
       ...region.diagnostics,
     ];
-    var working = _normalizeText(region.rawText);
+    var working = _normalizeText(region.assemblyText ?? region.rawText);
 
     final inlineAnswer = _extractInlineAnswer(working);
     working = inlineAnswer.remainingText;
@@ -36,7 +36,11 @@ class LocalQuestionAssembler {
       inlineAnswer.answer ?? region.answerText ?? '',
     );
 
-    final explanation = inlineExplanation.explanation?.trim() ?? '';
+    final explanation = [
+      if (inlineExplanation.explanation case final String text) text.trim(),
+      if (region.localExplanation case final String text when text.isNotEmpty)
+        text,
+    ].join('\n');
     final content = _cleanStem(optionExtract.stem);
 
     final type = _classifyType(
