@@ -22,6 +22,16 @@ final class BackupExportSummary {
   final int managedBytes;
 }
 
+/// One system directory selection. Only the adapter sees its temporary URI
+/// grant and private package location.
+abstract interface class BackupDirectoryExport {
+  Future<bool> select();
+  Future<BackupExportSummary> publish(
+    Future<BackupExportSummary> Function(String path) writeVerifiedPackage,
+  );
+  Future<void> close();
+}
+
 final class BackupRestorePreview {
   const BackupRestorePreview({
     required this.packageVersion,

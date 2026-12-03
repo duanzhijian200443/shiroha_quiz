@@ -684,6 +684,54 @@ consistent DB snapshot
   deleted or changed, this export must fail and delete the temporary package.
   It must never publish an incomplete backup.
 
+### Android directory export
+
+An explicit export opens the system directory picker. The returned temporary
+read/write tree grant applies to that selection. On Android 11 and later,
+supported selections are the primary local volume's `Documents` directory and
+its subdirectories, and subdirectories of `Download`. Android 10 supports
+subdirectories of `Download` through the Downloads collection. An unsupported
+version or a provider, directory or permission that cannot prove these
+conditions produces a fixed safe error. This includes hidden and ambiguous
+path components that MediaStore could rewrite. The user can select again. Cancellation
+in the picker creates no package.
+
+The system ExternalStorageProvider must identify a writable directory, and
+`MediaStore.getMediaUri` must resolve that same directory to a primary-volume
+Files row. Android retains the tree and directory row ID for this operation.
+The normal B0 export writes and verifies the package in private temporary
+storage. Its original snapshot, scrub, resource checks and exclusive operation
+span generation and publication. The user's time in the picker precedes this
+exclusive operation.
+
+The native publisher inserts its own randomly named `.part` row with
+`IS_PENDING=1`. It verifies owner, volume, relative path and parent row ID,
+checks free space on the opened destination descriptor including the §12
+reserve, streams the verified package, syncs and closes it, then reads it back
+to check length and SHA-256. It rechecks the original grant, directory and row
+before a single MediaStore update publishes an independent random `.shiroha`
+name and clears `IS_PENDING`. Existing files retain their identities. Success
+returns the published basename from the original row, including a system
+collision suffix when assigned.
+
+If the update reply is lost, its original row determines the outcome. A
+confirmed published row survives cleanup. An indeterminate outcome asks the
+user to check the chosen directory. Cleanup targets only the export's private
+cache and its own still-pending row. Android can expire pending rows after
+process death. On Android 10 the publisher sets a one-day expiry and clears
+it with publication. Later versions derive expiry from the pending state.
+Leaving the screen or destroying its Activity withdraws an
+uncommitted export. An already admitted commit is reconciled on its original
+row. Windows continues to use the selected save path and its sibling package
+replacement procedure.
+
+The platform contracts are the [system directory picker](https://developer.android.com/training/data-storage/shared/documents-files#grant-access-directory),
+[MediaStore URI conversion](https://developer.android.com/reference/android/provider/MediaStore#getMediaUri(android.content.Context,%20android.net.Uri))
+and [pending item ownership](https://developer.android.com/reference/android/provider/MediaStore.MediaColumns#IS_PENDING).
+The supported collection-specific renames use the platform implementations for
+[Android 10](https://android.googlesource.com/platform/packages/providers/MediaProvider/+/refs/tags/android-10.0.0_r47/src/com/android/providers/media/MediaProvider.java)
+and [Android 11](https://android.googlesource.com/platform/packages/providers/MediaProvider/+/refs/tags/android-11.0.0_r1/src/com/android/providers/media/MediaProvider.java).
+
 ## 6. Manifest v1
 
 `manifest.json` is a strict versioned DTO. B0 v0 must not leak free-form

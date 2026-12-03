@@ -1,14 +1,18 @@
 import 'dart:io';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+import 'package:shiroha_quiz/application/backup/backup_restore_coordinator.dart';
+import 'package:shiroha_quiz/application/backup/backup_restore_gate.dart';
 import 'package:shiroha_quiz/core/database/database_helper.dart';
 import 'package:shiroha_quiz/data/repositories/backup_database_authority.dart';
 import 'package:shiroha_quiz/data/repositories/backup_snapshot_repository.dart';
 import 'package:shiroha_quiz/domain/backup/backup_failure.dart';
 import 'package:shiroha_quiz/domain/backup/backup_manifest.dart';
 import 'package:shiroha_quiz/services/backup/backup_archive_io.dart';
+import 'package:shiroha_quiz/services/backup/android_backup_directory_export.dart';
 import 'package:shiroha_quiz/services/backup/backup_disk_space.dart';
 import 'package:shiroha_quiz/services/backup/backup_restore_runtime.dart';
 import 'package:shiroha_quiz/services/file_library/managed_file_storage_adapter.dart';
@@ -33,6 +37,7 @@ final class _PublishFailureFaults extends BackupFaultInjector {
 }
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
   sqfliteFfiInit();
   databaseFactory = databaseFactoryFfi;
 
@@ -235,6 +240,93 @@ void main() {
     final live = await DatabaseHelper.instance.database;
     final liveEngine = (await live.query('ai_engines')).single;
     expect(liveEngine['api_key'], apiKeySentinel);
+  });
+
+  test(
+      'Android directory receives the verified B0 package under the original gate',
+      () async {
+    await populate(apiKeySentinel: 'SYNTHETIC_B0_KEY');
+    final original = File(p.join(temp.path, 'source'))
+      ..writeAsStringSync('abc123');
+    await storage.copyIntoManagedStorage(
+        externalPath: original.path, storageKey: 'library/file-1');
+
+    const channel = MethodChannel('shiroha/backup_directory_export');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final privateFile = File(p.join(temp.path, 'private', 'verified.shiroha'));
+    const publicName =
+        'shiroha_backup_00000000-0000-4000-8000-000000000001 (1).shiroha';
+    final publicFile = File(p.join(temp.path, publicName));
+    final calls = <String>[];
+    String? token;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call.method);
+      final args = call.arguments as Map;
+      if (call.method == 'select') {
+        expect(BackupRestoreMutationGate.instance.isMaintenance, isFalse);
+        token = args['token'] as String;
+        return privateFile.path;
+      }
+      expect(args['token'], token);
+      if (call.method == 'publish') {
+        expect(BackupRestoreMutationGate.instance.isMaintenance, isTrue);
+        final size = await privateFile.length();
+        expect(args.keys, unorderedEquals(['token', 'size', 'requiredSpace']));
+        expect(args['size'], size);
+        expect(args['requiredSpace'],
+            size + BackupFreeSpacePolicy.workingReserve(size));
+        await privateFile.copy(publicFile.path);
+        return publicName;
+      }
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final coordinator = BackupRestoreCoordinator(
+      operations: runtime,
+      createDirectoryExport: AndroidBackupDirectoryExport.new,
+    );
+    final selection = coordinator.beginDirectoryExport()!;
+    try {
+      expect(await selection.select(), isTrue);
+      final summary = await selection.publish();
+      expect(summary.fileName, publicName);
+      expect(summary.fileCount, 1);
+    } finally {
+      await selection.close();
+    }
+    expect(calls, ['select', 'publish', 'close']);
+    expect(privateFile.parent.existsSync(), isFalse);
+
+    final decoded = await BackupArchiveIo.extractAndValidate(
+      packagePath: publicFile.path,
+      stagingRoot: p.join(temp.path, 'verify'),
+    );
+    expect(File(p.join(decoded.managedFilesRoot, 'file-1')).readAsStringSync(),
+        'abc123');
+    final db = await databaseFactory.openDatabase(decoded.databasePath);
+    try {
+      expect((await db.query('ai_engines')).single['api_key'], '');
+      expect(await db.query('import_tasks'), isEmpty);
+    } finally {
+      await db.close();
+    }
+    final live = await DatabaseHelper.instance.database;
+    expect(
+        (await live.query('ai_engines')).single['api_key'], 'SYNTHETIC_B0_KEY');
+
+    calls.clear();
+    await storage.resolveManagedFile('library/file-1').delete();
+    final failed = coordinator.beginDirectoryExport()!;
+    try {
+      expect(await failed.select(), isTrue);
+      await expectLater(failed.publish(), throwsA(isA<BackupException>()));
+    } finally {
+      await failed.close();
+    }
+    expect(calls, ['select', 'close']);
+    expect(privateFile.parent.existsSync(), isFalse);
+    expect(publicFile.existsSync(), isTrue);
   });
 
   test('existing destination survives a verified sibling publish failure',

@@ -7,16 +7,27 @@ import '../../domain/backup/backup_manifest.dart';
 import 'backup_contracts.dart';
 import 'backup_restore_gate.dart';
 
+/// Presentation can select, publish or withdraw its own export. The private
+/// package path and exclusive B0 gate stay behind these actions.
+typedef BackupDirectoryExportRequest = ({
+  Future<bool> Function() select,
+  Future<BackupExportSummary> Function() publish,
+  Future<void> Function() close,
+});
+
 final class BackupRestoreCoordinator {
   BackupRestoreCoordinator({
     required BackupRestoreOperations operations,
+    BackupDirectoryExport Function()? createDirectoryExport,
     Future<void> Function()? compositionReload,
     void Function(String diagnosticId)? onRollbackFailed,
   })  : _operations = operations,
+        _createDirectoryExport = createDirectoryExport,
         _compositionReload = compositionReload,
         _onRollbackFailed = onRollbackFailed;
 
   final BackupRestoreOperations _operations;
+  final BackupDirectoryExport Function()? _createDirectoryExport;
   final Future<void> Function()? _compositionReload;
   final void Function(String diagnosticId)? _onRollbackFailed;
   bool _busy = false;
@@ -71,11 +82,27 @@ final class BackupRestoreCoordinator {
   }
 
   Future<BackupExportSummary> exportTo(String destinationPath) {
+    return _export(() => _operations.exportTo(destinationPath));
+  }
+
+  BackupDirectoryExportRequest? beginDirectoryExport() {
+    final target = _createDirectoryExport?.call();
+    if (target == null) return null;
+    return (
+      select: target.select,
+      publish: () => _export(() => target.publish(_operations.exportTo)),
+      close: target.close,
+    );
+  }
+
+  Future<BackupExportSummary> _export(
+    Future<BackupExportSummary> Function() publish,
+  ) {
     return _runExclusive(
       operationKind: TraceOperationKind.backupExport,
       failFastQuiescence: true,
       action: () async {
-        final result = await _operations.exportTo(destinationPath);
+        final result = await publish();
         LogWriter.info(
           'B0 export completed',
           module: 'Backup',

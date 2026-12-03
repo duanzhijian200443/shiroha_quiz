@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 
@@ -38,6 +40,8 @@ class _BackupRestoreScreenState extends State<BackupRestoreScreen> {
   String? _message;
   BackupRestorePreview? _preview;
   String? _packagePath;
+  bool _fileOperationInFlight = false;
+  BackupDirectoryExportRequest? _directoryExport;
 
   bool get _prepared => widget.backupRestore.preparedRestore != null;
 
@@ -51,47 +55,87 @@ class _BackupRestoreScreenState extends State<BackupRestoreScreen> {
     }
   }
 
-  bool get _commitStarted => _state == _BackupUiState.restoring;
+  @override
+  void didUpdateWidget(BackupRestoreScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.backupRestore != widget.backupRestore) {
+      unawaited(_directoryExport?.close());
+      _preview = widget.backupRestore.preparedRestore?.preview;
+      _packagePath = null;
+      _message = null;
+      _state = _preview == null
+          ? _BackupUiState.idle
+          : _BackupUiState.readyToConfirm;
+    }
+  }
+
+  @override
+  void dispose() {
+    unawaited(_directoryExport?.close());
+    super.dispose();
+  }
 
   Future<void> _export() async {
-    final destination = await FilePicker.platform.saveFile(
-      dialogTitle: '导出 Shiroha 备份',
-      fileName: 'shiroha_backup.shiroha',
-      type: FileType.custom,
-      allowedExtensions: const <String>['shiroha'],
-    );
-    if (destination == null || !mounted) return;
-    setState(() {
-      _state = _BackupUiState.exporting;
-      _message = null;
-    });
+    if (_fileOperationInFlight) return;
+    setState(() => _fileOperationInFlight = true);
+    final coordinator = widget.backupRestore;
+    final directory = coordinator.beginDirectoryExport();
+    _directoryExport = directory;
     try {
-      final summary = await widget.backupRestore.exportTo(destination);
-      if (!mounted) return;
+      String? destination;
+      if (directory != null) {
+        if (!await directory.select()) return;
+      } else {
+        destination = await FilePicker.platform.saveFile(
+          dialogTitle: '导出 Shiroha 备份',
+          fileName: 'shiroha_backup.shiroha',
+          type: FileType.custom,
+          allowedExtensions: const <String>['shiroha'],
+        );
+        if (destination == null) return;
+      }
+      if (!mounted ||
+          coordinator != widget.backupRestore ||
+          ModalRoute.of(context)?.isCurrent == false) {
+        return;
+      }
+      setState(() {
+        _state = _BackupUiState.exporting;
+        _message = null;
+      });
+      final summary = directory != null
+          ? await directory.publish()
+          : await coordinator.exportTo(destination!);
+      if (!mounted || coordinator != widget.backupRestore) return;
       setState(() {
         _state = _BackupUiState.success;
         _message = '备份已导出：${summary.fileName}（${summary.fileCount} 个文件）';
       });
     } catch (error) {
-      if (!mounted) return;
+      if (!mounted || coordinator != widget.backupRestore) return;
       _fail(error);
+    } finally {
+      await directory?.close();
+      _directoryExport = null;
+      if (mounted) setState(() => _fileOperationInFlight = false);
     }
   }
 
   Future<void> _pickRestore() async {
-    if (_prepared) return;
-    final picked = await FilePicker.platform.pickFiles(
-      dialogTitle: '选择 .shiroha 备份文件',
-      type: FileType.custom,
-      allowedExtensions: const <String>['shiroha'],
-    );
-    final path = picked?.files.single.path;
-    if (path == null || !mounted || _prepared) return;
-    setState(() {
-      _state = _BackupUiState.validatingRestore;
-      _message = null;
-    });
+    if (_prepared || _fileOperationInFlight) return;
+    setState(() => _fileOperationInFlight = true);
     try {
+      final picked = await FilePicker.platform.pickFiles(
+        dialogTitle: '选择 .shiroha 备份文件',
+        type: FileType.custom,
+        allowedExtensions: const <String>['shiroha'],
+      );
+      final path = picked?.files.single.path;
+      if (path == null || !mounted || _prepared) return;
+      setState(() {
+        _state = _BackupUiState.validatingRestore;
+        _message = null;
+      });
       final preview = await widget.backupRestore.inspectPackage(path);
       if (!mounted) return;
       setState(() {
@@ -102,6 +146,8 @@ class _BackupRestoreScreenState extends State<BackupRestoreScreen> {
     } catch (error) {
       if (!mounted) return;
       _fail(error);
+    } finally {
+      if (mounted) setState(() => _fileOperationInFlight = false);
     }
   }
 
@@ -197,6 +243,10 @@ class _BackupRestoreScreenState extends State<BackupRestoreScreen> {
       BackupFailure.unsupportedSchemaVersion => '数据库版本过新',
       BackupFailure.integrityMismatch => '备份文件已损坏',
       BackupFailure.resourceLimitExceeded => '存储空间不足',
+      BackupFailure.unsupportedExportDirectory =>
+        '请重新选择本机 Documents 目录或其子目录，或 Download 下的子目录。Android 10 仅支持 Download 子目录。',
+      BackupFailure.unsupportedExportPlatform => '导出备份需要 Android 10 或更高版本',
+      BackupFailure.exportUnconfirmed => '未能确认导出结果，请先检查所选目录',
       BackupFailure.rollbackFailed => '恢复失败，需要维护处理',
       BackupFailure.restoreBlocked => '恢复维护中，暂时无法操作',
       BackupFailure.restoreBusy => '已有备份/恢复任务正在进行',
@@ -223,11 +273,12 @@ class _BackupRestoreScreenState extends State<BackupRestoreScreen> {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     final snapshot = SnapshotImportScope.maybeOf(context);
-    final busy = _state != _BackupUiState.idle &&
-        _state != _BackupUiState.readyToConfirm &&
-        _state != _BackupUiState.failed &&
-        _state != _BackupUiState.success;
-    return Scaffold(
+    final busy = _fileOperationInFlight ||
+        _state != _BackupUiState.idle &&
+            _state != _BackupUiState.readyToConfirm &&
+            _state != _BackupUiState.failed &&
+            _state != _BackupUiState.success;
+    final screen = Scaffold(
       backgroundColor: theme.scaffoldBackgroundColor,
       appBar: AppBar(title: const Text('备份与数据管理')),
       body: SafeArea(
@@ -362,19 +413,19 @@ class _BackupRestoreScreenState extends State<BackupRestoreScreen> {
                           const SizedBox(height: 16),
                           if (!_prepared)
                             FilledButton.icon(
-                              onPressed: _confirmRestore,
+                              onPressed: busy ? null : _confirmRestore,
                               icon: const Icon(Icons.verified_outlined),
                               label: const Text('验证并准备恢复'),
                             )
                           else
                             FilledButton.icon(
-                              onPressed: _commitRestore,
+                              onPressed: busy ? null : _commitRestore,
                               icon: const Icon(Icons.swap_horiz),
                               label: const Text('开始恢复'),
                             ),
                           const SizedBox(height: 8),
                           TextButton(
-                            onPressed: _commitStarted ? null : _cancelStaged,
+                            onPressed: busy ? null : _cancelStaged,
                             child: const Text('取消'),
                           ),
                         ],
@@ -497,6 +548,12 @@ class _BackupRestoreScreenState extends State<BackupRestoreScreen> {
           ),
         ),
       ),
+    );
+    return PopScope<Object?>(
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) unawaited(_directoryExport?.close());
+      },
+      child: screen,
     );
   }
 }

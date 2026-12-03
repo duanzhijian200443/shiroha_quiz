@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shiroha_quiz/application/backup/backup_contracts.dart';
@@ -14,6 +16,7 @@ final class _ScreenOperations implements BackupRestoreOperations {
   int cancelCalls = 0;
   int commitCalls = 0;
   int inspectCalls = 0;
+  int exportCalls = 0;
   BackupException? commitFailure;
 
   @override
@@ -21,6 +24,7 @@ final class _ScreenOperations implements BackupRestoreOperations {
 
   @override
   Future<BackupExportSummary> exportTo(String destinationPath) async {
+    exportCalls++;
     return const BackupExportSummary(
       fileName: 'backup.shiroha',
       schemaVersion: BackupValues.currentSchemaVersion,
@@ -72,6 +76,31 @@ final class _ScreenOperations implements BackupRestoreOperations {
   }
 }
 
+final class _DirectorySelection implements BackupDirectoryExport {
+  final selection = Completer<bool>();
+  Completer<void>? publication;
+  int picks = 0;
+  bool closed = false;
+
+  @override
+  Future<bool> select() {
+    picks++;
+    return selection.future;
+  }
+
+  @override
+  Future<BackupExportSummary> publish(
+    Future<BackupExportSummary> Function(String path) writeVerifiedPackage,
+  ) async {
+    final summary = await writeVerifiedPackage('synthetic-private-package');
+    await publication?.future;
+    return summary;
+  }
+
+  @override
+  Future<void> close() async => closed = true;
+}
+
 final _preview = BackupRestorePreview(
   packageVersion: 1,
   schemaVersion: BackupValues.currentSchemaVersion,
@@ -104,6 +133,94 @@ Widget _screen(
 }
 
 void main() {
+  testWidgets('one picker per tap sequence, cancel or unsupported can reselect',
+      (tester) async {
+    final operations = _ScreenOperations();
+    var target = _DirectorySelection();
+    final coordinator = BackupRestoreCoordinator(
+      operations: operations,
+      createDirectoryExport: () => target,
+    );
+    await tester.pumpWidget(_screen(coordinator));
+    final button = find.byKey(const ValueKey('backup-export-button'));
+    await tester.tap(button);
+    await tester.tap(button);
+    expect(target.picks, 1);
+    expect(coordinator.isBusy, isFalse);
+    target.selection.complete(false);
+    await tester.pumpAndSettle();
+    expect(operations.exportCalls, 0);
+    expect(target.closed, isTrue);
+
+    target = _DirectorySelection();
+    await tester.tap(button);
+    target.selection.completeError(
+      const BackupException(BackupFailure.unsupportedExportDirectory),
+    );
+    await tester.pumpAndSettle();
+    expect(find.textContaining('请重新选择本机 Documents'), findsOneWidget);
+    expect(operations.exportCalls, 0);
+    target = _DirectorySelection();
+    await tester.tap(button);
+    target.selection.complete(true);
+    await tester.pumpAndSettle();
+    expect(operations.exportCalls, 1);
+    expect(find.textContaining('备份已导出'), findsOneWidget);
+  });
+
+  testWidgets('disposing a picker ignores its late successful selection',
+      (tester) async {
+    final target = _DirectorySelection();
+    final operations = _ScreenOperations();
+    await tester.pumpWidget(_screen(BackupRestoreCoordinator(
+      operations: operations,
+      createDirectoryExport: () => target,
+    )));
+    await tester.tap(find.byKey(const ValueKey('backup-export-button')));
+    await tester.pumpWidget(const SizedBox.shrink());
+    expect(target.closed, isTrue);
+    target.selection.complete(true);
+    await tester.pumpAndSettle();
+    expect(operations.exportCalls, 0);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('popping an exporting route withdraws it before a late success',
+      (tester) async {
+    final navigator = GlobalKey<NavigatorState>();
+    final target = _DirectorySelection()..publication = Completer<void>();
+    final operations = _ScreenOperations();
+    final coordinator = BackupRestoreCoordinator(
+      operations: operations,
+      createDirectoryExport: () => target,
+    );
+    await tester.pumpWidget(MaterialApp(
+      navigatorKey: navigator,
+      home: const Scaffold(body: Text('home')),
+    ));
+    unawaited(navigator.currentState!.push<void>(MaterialPageRoute(
+      builder: (_) => BackupRestoreScreen(
+        backupRestore: coordinator,
+        onRestoreCompleted: () {},
+      ),
+    )));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('backup-export-button')));
+    target.selection.complete(true);
+    await tester.pump();
+    expect(operations.exportCalls, 1);
+    expect(coordinator.isBusy, isTrue);
+    navigator.currentState!.pop();
+    expect(target.closed, isTrue);
+    await tester.pumpAndSettle();
+    target.publication!.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('home'), findsOneWidget);
+    expect(find.textContaining('备份已导出'), findsNothing);
+    expect(coordinator.isBusy, isFalse);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('a terminal restore replaces the normal navigation root',
       (tester) async {
     addTearDown(BackupRestoreMutationGate.resetForTesting);
