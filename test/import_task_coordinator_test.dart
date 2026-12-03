@@ -473,6 +473,135 @@ void main() {
     expect(rows.map((row) => row['standard_answer']), ['二', '六']);
   });
 
+  for (final heading in ['答案', '参考答案']) {
+    for (final (stem, local, secondAnswer) in [
+      ('A 与 B 两点相距多少？', '二', '五米'),
+      ('B 与 A 两点相距多少？', '1. 二', '五米'),
+      ('A 与 B 两点相距多少？', '二', ''),
+      ('B 与 A 两点相距多少？', '1. 二', ''),
+      ('答案42是否正确？', '二', '是'),
+      ('计算两点间的距离。', '二', '五米'),
+    ]) {
+      test(
+          'DOCX Review resumes the body at $heading after $local for $stem ($secondAnswer)',
+          () async {
+        final task = await _reviewSyntheticDocx(manager, [
+          '1. 一加一等于多少？',
+          heading,
+          local,
+          '2. $stem',
+          '解析',
+          '1. 二',
+          if (secondAnswer.isNotEmpty) '2. $secondAnswer',
+        ]);
+        final rows = task.parsedData!;
+        expect(rows.map((row) => row['q_num']), ['1', '2']);
+        expect(rows.first['content'], contains('一加一等于多少？'));
+        expect(rows.last['content'], stem);
+        expect(rows.map((row) => row['standard_answer']), ['二', secondAnswer]);
+      });
+    }
+  }
+
+  for (final heading in ['参考答案', '答案']) {
+    for (final withNote in [false, true]) {
+      test('DOCX Review ignores an orphan in $heading (note $withNote)',
+          () async {
+        final task = await _reviewSyntheticDocx(manager, [
+          '1. 写出一种输入设备。',
+          heading,
+          '1. 鼠标',
+          '2. 计算机。',
+          if (withNote) ...['解析', '1. 鼠标属于输入设备。'],
+        ]);
+        final rows = task.parsedData!;
+        expect(rows.map((row) => row['q_num']), ['1']);
+        expect(rows.single['content'], '写出一种输入设备。');
+        expect(rows.single['standard_answer'], '鼠标');
+      });
+    }
+  }
+
+  test('DOCX Review can resume an empty local heading at a corroborated stem',
+      () async {
+    final task = await _reviewSyntheticDocx(manager, const [
+      '1. 填写结果。',
+      '答案',
+      '2. A 与 B 两点相距多少？',
+      '解析',
+      '1. 二',
+      '2. 五米',
+    ]);
+    final rows = task.parsedData!;
+    expect(rows.map((row) => row['q_num']), ['1', '2']);
+    expect(rows.first['content'], contains('填写结果。'));
+    expect(rows.last['content'], 'A 与 B 两点相距多少？');
+    expect(rows.map((row) => row['standard_answer']), ['二', '五米']);
+  });
+
+  for (final heading in ['参考答案', '答案']) {
+    for (final lastPoint in ['为什么排除甲？', 'A 与 B 为何不能同时成立？']) {
+      test('DOCX Review keeps numbered commentary in $heading for $lastPoint',
+          () async {
+        final task = await _reviewSyntheticDocx(manager, [
+          '1. 哪项符合条件？',
+          'A. 甲',
+          'B. 乙',
+          heading,
+          '1. B',
+          '解析',
+          '下面按两点说明第一题。',
+          '1. 为什么选择乙？',
+          '2. $lastPoint',
+        ]);
+        final rows = task.parsedData!;
+        expect(rows.map((row) => row['q_num']), ['1']);
+        expect(rows.single['content'], '哪项符合条件？');
+        expect(rows.single['options'], ['A. 甲', 'B. 乙']);
+        expect(rows.single['standard_answer'], 'B');
+      });
+    }
+  }
+
+  for (final (first, second, expected) in [
+    ('答案42', '正确答案2.5', ['42', '2.5']),
+    ('答案：42', '正确答案：2.5', ['42', '2.5']),
+    ('正确答案-2', '答案3.0厘米', ['-2', '3.0厘米']),
+  ]) {
+    test('DOCX Review reads labelled numeric values $first and $second',
+        () async {
+      final task = await _reviewSyntheticDocx(manager, [
+        '1. 求六乘七的积。',
+        '2. 求五除以二。',
+        '参考答案',
+        '1.$first',
+        '2.$second',
+      ]);
+      final rows = task.parsedData!;
+      expect(rows.map((row) => row['q_num']), ['1', '2']);
+      expect(rows.map((row) => row['content']), ['求六乘七的积。', '求五除以二。']);
+      expect(rows.map((row) => row['standard_answer']), expected);
+    });
+  }
+
+  test(
+      'DOCX Review keeps numbered questions inside an inline option explanation',
+      () async {
+    final task = await _reviewSyntheticDocx(manager, const [
+      '1. 哪项符合条件？',
+      'A. 甲',
+      'B. 乙',
+      '答案',
+      '1. B 解析：以下按两点说明第一题。',
+      '1. 为什么选择乙？',
+      '2. 为什么排除甲？',
+    ]);
+    final rows = task.parsedData!;
+    expect(rows.map((row) => row['q_num']), ['1']);
+    expect(rows.single['content'], '哪项符合条件？');
+    expect(rows.single['standard_answer'], 'B');
+  });
+
   for (final repeatFirstAnswer in [false, true]) {
     test('DOCX Review treats 答案 inside a stem as prose ($repeatFirstAnswer)',
         () async {

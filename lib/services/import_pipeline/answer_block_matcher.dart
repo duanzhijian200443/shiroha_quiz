@@ -10,6 +10,9 @@ class AnswerBlockMatcher {
 
   static const _choiceToken = r'(?:[A-DＡ-Ｄ]{1,4}|[√×]|对|错|正确|错误)';
   static const _choiceBoundary = r'(?=[\s，,。．.;；]|$)';
+  static final RegExp _compactNumericLabel = RegExp(
+    r'^(?:正确答案|答案)(?=[+＋\-−－]?[.．]?[0-9０-９])',
+  );
   static final RegExp _numberPrefix = RegExp(
     r'^\s*(?:第\s*)?(?<number>\d{1,3})(?!\d)(?<gap>\s*)'
     r'(?:(?<marker>题|[、:：.．])(?<spacing>\s*))?'
@@ -97,12 +100,19 @@ class AnswerBlockMatcher {
           : _AnswerKey(heading.start, Set.of(precedingNumbers));
       final parentAnswers = nestedNote ? key.protectAnswers() : <int>{};
       final optionGroups = _numberedOptionGroups(lines);
+      if (!nestedNote) {
+        key.context = _sectionContext(
+            heading[1]!, lines, key.sourceNumbers, i, laterKeys);
+      }
       // A numbered stem with its options is body evidence. For a number
       // already present before the cut, the same layout can explain its options.
       int? newStem;
       key.inExplanation = nestedNote;
       for (var j = 0; j < lines.length; j++) {
-        if (_isNewStem(lines[j], key.sourceNumbers, i, laterKeys)) {
+        final afterResponse = j > 0 || nestedNote;
+        final readingNote = nestedNote || key.inExplanation;
+        final localResponse = j > 0 && !readingNote;
+        if (_isNewStem(lines[j], key, localResponse, i, laterKeys)) {
           newStem = j;
           break;
         }
@@ -117,6 +127,7 @@ class AnswerBlockMatcher {
               choice == null &&
               !((nestedNote || key.inExplanation) &&
                   _explanatoryProse.hasMatch(value)) &&
+              (key.context != _SectionContext.appendix || !key.hasAnswers) &&
               (key.sourceNumbers.isNotEmpty ||
                   !(key.hasAnswer(number) ||
                       (key.inExplanation && key.hasAnswers)))) {
@@ -131,9 +142,27 @@ class AnswerBlockMatcher {
             _readEntry(lines[j], key, parentAnswers);
           }
           key.inExplanation = true;
+          key.context = _SectionContext.appendix;
           continue;
         }
-        _readEntry(lines[j], key, parentAnswers);
+        final line = lines[j];
+        _readEntry(line, key, parentAnswers);
+        // A numbered list in a note, or a key for another source number,
+        // belongs to the appendix. Its subsequent numbers cannot reopen the body.
+        if (afterResponse && key.context != _SectionContext.appendix) {
+          final entry = _numberPrefix.firstMatch(line);
+          if (_explanationLine.hasMatch(line)) {
+            key.context = _SectionContext.appendix;
+          } else if (entry != null) {
+            final sameOwner = int.parse(entry.namedGroup('number')!) ==
+                key.sourceNumbers.last;
+            key.context = sameOwner &&
+                    !readingNote &&
+                    key.context != _SectionContext.needsLaterKey
+                ? _SectionContext.numbered
+                : _SectionContext.appendix;
+          }
+        }
       }
       if (newStem != null) {
         // A rejected cut keeps the new stem in the body. Keep the answers
@@ -170,31 +199,74 @@ class AnswerBlockMatcher {
             int.parse(match[1]!),
       };
 
-  bool _isNewStem(String line, Set<int> sourceNumbers, int section,
+  _SectionContext _sectionContext(
+      String heading,
+      List<String> lines,
+      Set<int> body,
+      int section,
       Map<int, ({int section, String answer})> laterKeys) {
-    if (sourceNumbers.isEmpty) return false;
+    if (lines.isEmpty || body.isEmpty) return _SectionContext.appendix;
+    final first = lines.first;
+    final prefix = _numberPrefix.firstMatch(first);
+    final ownerKey = laterKeys[body.last];
+    final isAnswerHeading = heading != '解析';
+    if (prefix == null ||
+        num.tryParse(first) != null ||
+        (ownerKey != null &&
+            ownerKey.section > section &&
+            ownerKey.answer == first)) {
+      if (!_isSafeSubjectiveAnswer(first)) return _SectionContext.appendix;
+      return isAnswerHeading
+          ? _SectionContext.unnumbered
+          : _SectionContext.needsLaterKey;
+    }
+    final number = int.parse(prefix.namedGroup('number')!);
+    if (body.contains(number)) {
+      return isAnswerHeading && number == body.last
+          ? _SectionContext.numbered
+          : _SectionContext.appendix;
+    }
+    // The first row can itself follow an empty local answer heading. A
+    // possible local heading needs a later key before it can restore any stem.
+    if (isAnswerHeading) return _SectionContext.needsLaterKey;
+    return _SectionContext.appendix;
+  }
+
+  bool _isNewStem(String line, _AnswerKey key, bool afterLocalResponse,
+      int section, Map<int, ({int section, String answer})> laterKeys) {
+    if (key.context == _SectionContext.appendix) return false;
     final source = _sourceNumber.firstMatch(line);
     if (source == null) return false;
     final number = int.parse(source[1]!);
-    if (sourceNumbers.contains(number) ||
+    if (key.sourceNumbers.contains(number) ||
         _numberPrefix.firstMatch(line)?.namedGroup('label') != null) {
       return false;
     }
     final value = line.substring(source.end).trim();
-    if (_inlineExplanation.hasMatch(value) || _choiceAnswer.hasMatch(value)) {
+    if (_inlineExplanation.hasMatch(value)) return false;
+    final choice = _choiceAnswer.firstMatch(value);
+    if (choice != null && !_noteContent.hasMatch(value.substring(choice.end))) {
       return false;
     }
-    // An actual prompt survives even when the appendix has no answer for it.
-    if (_questionForm.hasMatch(value)) return true;
+    final question = _questionForm.hasMatch(value);
     final instruction = _instruction.hasMatch(value);
     final completeSentence = value.endsWith('。');
-    if (instruction && completeSentence) return true;
+    // A local response followed directly by a complete prompt supplies body
+    // evidence even when the later table omits that item's answer.
+    if (afterLocalResponse &&
+        key.context != _SectionContext.needsLaterKey &&
+        (question ||
+            (key.context == _SectionContext.unnumbered &&
+                instruction &&
+                completeSentence))) {
+      return true;
+    }
     // A later key can corroborate a declarative sentence or an unpunctuated
     // instruction. Repeating an orphan answer does not create a source stem.
     final later = laterKeys[number];
     if (later == null ||
         later.section <= section ||
-        (!instruction && !completeSentence)) {
+        (!question && !instruction && !completeSentence)) {
       return false;
     }
     final sentence = completeSentence
@@ -240,9 +312,15 @@ class AnswerBlockMatcher {
     final prefix = _numberPrefix.firstMatch(line);
     if (prefix == null) return;
     final number = int.parse(prefix.namedGroup('number')!);
-    final labelled = prefix.namedGroup('label') != null;
+    final rawValue = line.substring(prefix.end).trim();
+    // At this point the numbered line belongs to the key. A compact numeric
+    // label can be removed without changing the grammar used to admit a stem
+    // such as "答案42是否正确？" in the body.
+    final compactLabel = _compactNumericLabel.firstMatch(rawValue);
+    final labelled = prefix.namedGroup('label') != null || compactLabel != null;
     final hasMarker = prefix.namedGroup('marker') != null || labelled;
-    final value = line.substring(prefix.end).trim();
+    final value =
+        compactLabel == null ? rawValue : rawValue.substring(compactLabel.end);
     final choice = _choiceAnswer.firstMatch(value);
     // A labelled choice can resolve a parent's text answer. Other commentary
     // cannot replace it, and an established objective answer stays protected.
@@ -331,6 +409,8 @@ class AnswerBlockMatcher {
   }
 }
 
+enum _SectionContext { appendix, needsLaterKey, unnumbered, numbered }
+
 class _AnswerKey {
   _AnswerKey(this.start, this.sourceNumbers);
   final int start;
@@ -338,6 +418,7 @@ class _AnswerKey {
   final choices = <int, String>{};
   final subjective = <int, String>{};
   final allSubjective = <int, String>{};
+  _SectionContext context = _SectionContext.appendix;
   bool inExplanation = false;
   int? lastSpaceNumber;
 
