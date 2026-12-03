@@ -455,6 +455,107 @@ void main() {
         rows.map((row) => row['standard_answer']), ['B', '', '2.5', 'X = 4']);
   });
 
+  test('DOCX Review retains a subjective stem after an inline short answer',
+      () async {
+    final task = await _reviewSyntheticDocx(manager, const [
+      '1. 一加一等于多少？',
+      '答案',
+      '二',
+      '2. 三加三等于多少？',
+      '解析',
+      '1. 二',
+      '2. 六',
+    ]);
+    final rows = task.parsedData!;
+    expect(rows.map((row) => row['q_num']), ['1', '2']);
+    expect(rows[0]['content'], contains('一加一等于多少？'));
+    expect(rows[1]['content'], '三加三等于多少？');
+    expect(rows.map((row) => row['standard_answer']), ['二', '六']);
+  });
+
+  test('DOCX Review confirms an imperative stem from a later spaced key',
+      () async {
+    final task = await _reviewSyntheticDocx(manager, const [
+      '1. 填写结果。',
+      '答案',
+      '甲',
+      '（3）求第二组的和。',
+      '解析',
+      '1 甲',
+      '3 六',
+    ]);
+    final rows = task.parsedData!;
+    expect(rows.map((row) => row['q_num']), ['1', '3']);
+    expect(rows.last['content'], contains('求第二组的和。'));
+    expect(rows.map((row) => row['standard_answer']), ['甲', '六']);
+  });
+
+  test('DOCX Review does not promote an unmatched key item to a question',
+      () async {
+    final task = await _reviewSyntheticDocx(manager, const [
+      '1. 填写结果。',
+      '答案',
+      '甲',
+      '3. 另一个值',
+      '1. 甲',
+      '解析',
+      '4. 丁',
+    ]);
+    final rows = task.parsedData!;
+    expect(rows.map((row) => row['q_num']), ['1']);
+    expect(rows.single['content'], '填写结果。');
+    expect(rows.single['standard_answer'], '甲');
+  });
+
+  for (final section in ['分析：逐题说明。', '解析']) {
+    test('DOCX Review accepts a labelled choice over a short text in $section',
+        () async {
+      final task = await _reviewSyntheticDocx(manager, [
+        '1. 请选择符合条件的选项。',
+        'A. 甲',
+        'B. 乙',
+        '2. 求颜色。',
+        '参考答案',
+        '1. 见下文',
+        '2. 蓝色',
+        section,
+        '1. 正确答案：B',
+      ]);
+      final rows = task.parsedData!;
+      expect(rows.map((row) => row['q_num']), ['1', '2']);
+      expect(rows[0]['options'], ['A. 甲', 'B. 乙']);
+      expect(rows.map((row) => row['standard_answer']), ['B', '蓝色']);
+    });
+  }
+
+  test('DOCX Review distinguishes a labelled choice from option commentary',
+      () async {
+    final task = await _reviewSyntheticDocx(manager, const [
+      '1. 第一题。',
+      'A. 甲',
+      'B. 乙',
+      '2. 第二题。',
+      'A. 丙',
+      'B. 丁',
+      '3. 第三题。',
+      'A. 戊',
+      'B. 己',
+      '参考答案',
+      '1. 见下文',
+      '2. 见图',
+      '3. A',
+      '解析',
+      '1. 正确答案：B',
+      'A. 甲不符合。',
+      'B. 乙符合。',
+      '2. B 只是选项点评。',
+      '3. 正确答案：B',
+    ]);
+    final rows = task.parsedData!;
+    expect(rows.map((row) => row['q_num']), ['1', '2', '3']);
+    expect(rows.map((row) => row['standard_answer']), ['B', '见图', 'A']);
+  });
+
   const twoChoiceQuestions = [
     '1. 第一题。',
     'A. 甲',

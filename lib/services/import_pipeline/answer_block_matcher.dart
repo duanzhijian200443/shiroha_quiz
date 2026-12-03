@@ -24,8 +24,9 @@ class AnswerBlockMatcher {
     unicode: true,
   );
   static final RegExp _optionLine = RegExp(r'^[（(]?([A-BＡ-Ｂ])(?:[)）.．、])\s*\S');
-  static final RegExp _sourceNumber =
-      RegExp(r'^\s*(?:第\s*|[（(]\s*)?(\d{1,3})(?=\s|(?:小\s*)?题|[)）.．、])');
+  static final RegExp _sourceNumber = RegExp(
+    r'^\s*(?:第\s*|[（(]\s*)?(\d{1,3})(?:\s*(?:(?:小\s*)?题|[)）.．、])\s*|\s+)',
+  );
   static final RegExp _noteContent = RegExp(r'[^\s，,。．.;；]');
   static final RegExp _variableRelation =
       RegExp(r'^\s*\p{L}\s*[=＝+\-−*/×÷^]', unicode: true);
@@ -56,14 +57,32 @@ class AnswerBlockMatcher {
     final earlierAnswers = <int, String>{};
     final precedingNumbers = _sourceNumbers(
         LineSplitter.split(rawText.substring(0, matches.first.start)));
+    final lastAnswerSection = <int, int>{};
+    final sections = <List<String>>[];
     for (var i = 0; i < matches.length; i++) {
-      final heading = matches[i];
       final end =
           i + 1 < matches.length ? matches[i + 1].start : rawText.length;
-      final lines = LineSplitter.split(rawText.substring(heading.end, end))
+      final lines = LineSplitter.split(rawText.substring(matches[i].end, end))
           .map((line) => line.trim())
           .where((line) => line.isNotEmpty)
           .toList();
+      sections.add(lines);
+      if (i > 0) {
+        // Read each later section as a possible independent key. Use the same
+        // entry rules as the final pass, including space-separated answers.
+        final candidate = _AnswerKey(matches[i].start, {});
+        final protected = <int>{};
+        for (final line in lines) {
+          _readEntry(line, candidate, protected);
+        }
+        for (final number in candidate.answers.keys) {
+          lastAnswerSection[number] = i;
+        }
+      }
+    }
+    for (var i = 0; i < matches.length; i++) {
+      final heading = matches[i];
+      final lines = sections[i];
       final nestedNote = heading[1] == '解析' && lastValid != null;
       final key = nestedNote
           ? lastValid
@@ -73,7 +92,9 @@ class AnswerBlockMatcher {
       final optionGroups = _numberedOptionGroups(lines);
       // A numbered stem with its options is body evidence. For a number
       // already present before the cut, the same layout can explain its options.
-      final newStem = nestedNote ? null : _newStemAfterInlineAnswer(lines, key);
+      final newStem = nestedNote
+          ? null
+          : _newStemAfterInlineAnswer(lines, key, i, lastAnswerSection);
       var newQuestion = false;
       key.inExplanation = nestedNote;
       for (var j = 0; j < lines.length; j++) {
@@ -95,9 +116,10 @@ class AnswerBlockMatcher {
           final prefix = _numberPrefix.firstMatch(lines[j])!;
           final value = lines[j].substring(prefix.end).trim();
           final choice = _choiceAnswer.firstMatch(value);
-          if (!key.inExplanation &&
-              choice != null &&
-              !_noteContent.hasMatch(value.substring(choice.end))) {
+          if (choice != null &&
+              (prefix.namedGroup('label') != null ||
+                  (!key.inExplanation &&
+                      !_noteContent.hasMatch(value.substring(choice.end))))) {
             _readEntry(lines[j], key, parentAnswers);
           }
           key.inExplanation = true;
@@ -139,17 +161,33 @@ class AnswerBlockMatcher {
             int.parse(match[1]!),
       };
 
-  int? _newStemAfterInlineAnswer(List<String> lines, _AnswerKey key) {
+  int? _newStemAfterInlineAnswer(List<String> lines, _AnswerKey key,
+      int section, Map<int, int> lastAnswerSection) {
     if (lines.isEmpty || key.sourceNumbers.isEmpty) return null;
     final first = _choiceAnswer.firstMatch(lines.first);
-    if (first == null || first.end != lines.first.length) return null;
-    for (var i = 1; i < lines.length; i++) {
+    final standaloneChoice = first != null && first.end == lines.first.length;
+    final firstNumber = _numberPrefix.firstMatch(lines.first);
+    final unnumberedLead = _isSafeSubjectiveAnswer(lines.first) &&
+        (firstNumber == null || firstNumber.end == lines.first.length);
+    for (var i = 0; i < lines.length; i++) {
       final line = lines[i];
-      final prefix = _numberPrefix.firstMatch(line);
-      if (prefix != null &&
-          !key.sourceNumbers
-              .contains(int.parse(prefix.namedGroup('number')!)) &&
-          !_choiceAnswer.hasMatch(line.substring(prefix.end))) {
+      final source = _sourceNumber.firstMatch(line);
+      if (source == null ||
+          _numberPrefix.firstMatch(line)?.namedGroup('label') != null) {
+        continue;
+      }
+      final number = int.parse(source[1]!);
+      if (key.sourceNumbers.contains(number)) continue;
+      final value = line.substring(source.end).trim();
+      if (value.isEmpty || _inlineExplanation.hasMatch(value)) continue;
+      final answeredLater = (lastAnswerSection[number] ?? -1) > section;
+      final asksQuestion = value.endsWith('?') || value.endsWith('？');
+      if (answeredLater && asksQuestion) return i;
+      // An unnumbered response can belong to the preceding question. A
+      // later numbered key corroborates that the new number belongs in the body.
+      if (i > 0 &&
+          (standaloneChoice || (unnumberedLead && answeredLater)) &&
+          !_choiceAnswer.hasMatch(value)) {
         return i;
       }
     }
@@ -191,14 +229,17 @@ class AnswerBlockMatcher {
     final prefix = _numberPrefix.firstMatch(line);
     if (prefix == null) return;
     final number = int.parse(prefix.namedGroup('number')!);
-    if (parentAnswers.contains(number)) {
+    final labelled = prefix.namedGroup('label') != null;
+    final hasMarker = prefix.namedGroup('marker') != null || labelled;
+    final value = line.substring(prefix.end).trim();
+    final choice = _choiceAnswer.firstMatch(value);
+    // A labelled choice can resolve a parent's text answer. Other commentary
+    // cannot replace it, and an established objective answer stays protected.
+    if (parentAnswers.contains(number) &&
+        (!labelled || choice == null || key.choices.containsKey(number))) {
       key.inExplanation = true;
       return;
     }
-    final hasMarker = prefix.namedGroup('marker') != null ||
-        prefix.namedGroup('label') != null;
-    final value = line.substring(prefix.end).trim();
-    final choice = _choiceAnswer.firstMatch(value);
     if (choice != null) {
       final tail = value.substring(choice.end);
       if (hasMarker ||
