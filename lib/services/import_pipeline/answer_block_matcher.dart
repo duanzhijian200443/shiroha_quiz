@@ -133,12 +133,13 @@ class AnswerBlockMatcher {
     _AnswerKey? lastValid;
     _AnswerKey? pendingLocal;
     final earlierAnswers = <int, String>{};
-    final localAnswers = <int, String>{};
+    final localAnswers = <int, ({String answer, bool ownsStem})>{};
     final initialBody =
         LineSplitter.split(rawText.substring(0, matches.first.start))
             .where((line) => line.trim().isNotEmpty)
             .toList();
-    final precedingNumbers = _sourceNumbers(initialBody);
+    final sourceQuestions = <int, _PhysicalQuantity?>{};
+    var lastSource = _recordSourceQuestions(initialBody, sourceQuestions);
     var paragraph = initialBody.length;
     final sectionParagraphs = <({int heading, int contents})>[];
     final laterKeys = <int, ({int section, String answer})>{};
@@ -191,7 +192,7 @@ class AnswerBlockMatcher {
       final nestedNote = heading[1] == '解析' && noteParent != null;
       final key = nestedNote
           ? noteParent
-          : _AnswerKey(heading.start, Set.of(precedingNumbers),
+          : _AnswerKey(heading.start, sourceQuestions.keys.toSet(),
               firstSection: i);
       final parentAnswers = nestedNote ? key.protectAnswers() : <int>{};
       final optionGroups = _numberedOptionGroups(lines);
@@ -328,13 +329,16 @@ class AnswerBlockMatcher {
               key);
           localSections?.add(local);
           if (local.answer case final String answer) {
-            localAnswers[owner] = answer;
+            localAnswers[owner] =
+                (answer: answer, ownsStem: owner == lastSource);
             if (earlierAnswers.containsKey(owner)) {
               earlierAnswers[owner] = answer;
             }
           }
         }
-        precedingNumbers.addAll(_sourceNumbers(lines.skip(newStem)));
+        lastSource =
+            _recordSourceQuestions(lines.skip(newStem), sourceQuestions) ??
+                lastSource;
         lastValid = null;
         pendingLocal = null;
         continue;
@@ -374,8 +378,9 @@ class AnswerBlockMatcher {
           if (note != null &&
               !lastValid.choices.containsKey(entry.key) &&
               !lastValid.labelledAnswers.contains(entry.key) &&
-              _restatesAnswer(note, entry.value)) {
-            answers[entry.key] = entry.value;
+              _restatesAnswer(note, entry.value.answer,
+                  entry.value.ownsStem ? sourceQuestions[entry.key] : null)) {
+            answers[entry.key] = entry.value.answer;
           }
         }
       }
@@ -394,13 +399,38 @@ class AnswerBlockMatcher {
     );
   }
 
-  Set<int> _sourceNumbers(Iterable<String> lines) => {
-        for (final line in lines)
-          if (_sourceNumber.firstMatch(line) case final match?)
-            int.parse(match[1]!),
-      };
+  int? _recordSourceQuestions(
+      Iterable<String> lines, Map<int, _PhysicalQuantity?> questions) {
+    int? number;
+    final body = <String>[];
+    void finish() {
+      final id = number;
+      if (id == null) return;
+      // A duplicate source number cannot identify which prompt owns a local
+      // response. Keep its number for the existing key and stem parsing.
+      questions[id] = questions.containsKey(id)
+          ? null
+          : _PhysicalQuantity.requestedBy(body);
+    }
 
-  bool _restatesAnswer(String note, String localAnswer) {
+    for (final line in lines) {
+      final marker = _sourceNumber.firstMatch(line);
+      if (marker != null) {
+        finish();
+        number = int.parse(marker[1]!);
+        body
+          ..clear()
+          ..add(line.substring(marker.end));
+      } else if (number != null) {
+        body.add(line);
+      }
+    }
+    finish();
+    return number;
+  }
+
+  bool _restatesAnswer(
+      String note, String localAnswer, _PhysicalQuantity? requested) {
     final statement = note.endsWith(localAnswer)
         ? note
         : note.replaceFirst(_endPunctuation, '').trimRight();
@@ -422,7 +452,12 @@ class AnswerBlockMatcher {
     if (inferred != null) {
       // In “由题意可知这个数是二”, the subject points back to the result.
       // Any substantive relation after “可知” is part of the complete answer.
-      return _resultSubject.hasMatch(inferred[1]!.trim());
+      final subject = inferred[1]!.trim();
+      if (requested != null && predicate.namedGroup('copula') != null) {
+        final sameQuantity = requested.matchesInference(subject);
+        if (sameQuantity != null) return sameQuantity;
+      }
+      return _resultSubject.hasMatch(subject);
     }
     if (predicate.namedGroup('copula') != null &&
         _resultNames.contains(context)) {
@@ -810,6 +845,100 @@ class AnswerBlockMatcher {
       return false;
     }
     return true;
+  }
+}
+
+class _PhysicalQuantity {
+  const _PhysicalQuantity(this.owner, this.measure);
+  final String owner;
+  final String measure;
+
+  static final _measure = RegExp(
+    r'(?:(?:平均|瞬时|初始|最终|最大|最小|总|净|相对|绝对))*'
+    r'(?:质量|密度|速度|速率|温度|长度|宽度|高度|距离|路程|面积|体积|时间|加速度|压力|压强|功率|能量|电压|电流|电阻)$',
+  );
+  static final _ownerName = RegExp(r'^[\p{L}\p{N}]+$', unicode: true);
+  static final _compound = RegExp(r'[的与和及或由从把将到至是为]|分别|同时');
+  static final _command = RegExp(r'^(?:请)?(?:先|再|另|同时|分别)?(?:试求|求出?|计算出?)\s*');
+  static final _howMuch = RegExp(r'(?:等于|是|为)?多少$');
+  static final _clause = RegExp(r'[，,。；;：:\n？?!！]');
+  static final _label = RegExp(r'^(?:[甲乙丙丁戊己庚辛壬癸A-ZＡ-Ｚ]|\d+号)(?=.)');
+  static final _unmarkedOwner = RegExp(
+    r'^(?:其|它|该|[甲乙丙丁戊己庚辛壬癸A-ZＡ-Ｚ]|(?:[甲乙丙丁戊己庚辛壬癸A-ZＡ-Ｚ]|\d+号|该)?(?:物体|物块|小球|球|小车|车))$',
+  );
+  static final _plural = RegExp(r'[甲乙丙丁戊己庚辛壬癸]{2}|各自|两个|两球|两车|多个');
+
+  static _PhysicalQuantity? requestedBy(List<String> body) {
+    final clauses = body
+        .expand((line) => line.split(_clause))
+        .map((part) => part.trim())
+        .where((part) => part.isNotEmpty)
+        .toList();
+    if (clauses.isEmpty) return null;
+    for (final part in clauses.take(clauses.length - 1)) {
+      if (_command.hasMatch(part) || _howMuch.hasMatch(part)) return null;
+    }
+    final last = clauses.last;
+    final command = _command.firstMatch(last);
+    final howMuch = _howMuch.firstMatch(last);
+    if (command == null && howMuch == null) return null;
+    return parse(last.substring(command?.end ?? 0, howMuch?.start).trim());
+  }
+
+  static _PhysicalQuantity? parse(String phrase, {String? knownOwner}) {
+    final quantity = _measure.firstMatch(phrase);
+    if (quantity == null) return null;
+    final possessive = phrase.indexOf('的');
+    var owner = '';
+    var measure = phrase;
+    if (possessive >= 0) {
+      owner = phrase.substring(0, possessive).trimRight();
+      measure = phrase.substring(possessive + 1).trimLeft();
+      if (owner.isEmpty) return null;
+    } else {
+      final prefix = phrase.substring(0, quantity.start).trimRight();
+      if (knownOwner != null &&
+          knownOwner.isNotEmpty &&
+          prefix.startsWith(knownOwner)) {
+        owner = knownOwner;
+        measure = phrase.substring(owner.length).trimLeft();
+      } else if (_unmarkedOwner.hasMatch(prefix)) {
+        owner = prefix;
+        measure = quantity[0]!;
+      }
+      // With no ownership boundary, keep the whole quantity name. Removing a
+      // nominal modifier could turn angular velocity into velocity.
+    }
+    if (!_ownerName.hasMatch(measure) ||
+        _compound.hasMatch(measure) ||
+        _plural.hasMatch(phrase) ||
+        (owner.isNotEmpty &&
+            (!_ownerName.hasMatch(owner) || _compound.hasMatch(owner)))) {
+      return null;
+    }
+    return _PhysicalQuantity(owner, measure);
+  }
+
+  bool? matchesInference(String text) {
+    // Generic pointers such as 其值 use the existing result rule. A named
+    // physical quantity must agree in full, including any owner or modifier.
+    if (!_measure.hasMatch(text)) return null;
+    final stated = parse(text, knownOwner: owner);
+    if (stated == null || stated.measure != measure) return false;
+    final subject = stated.owner;
+    if (subject.isEmpty ||
+        subject == owner ||
+        subject == '其' ||
+        subject == '它' ||
+        subject == '该') {
+      return true;
+    }
+    final namedOwner = owner.startsWith('该') ? owner.substring(1) : owner;
+    if (subject == namedOwner) return true;
+    if (!subject.startsWith('该') || namedOwner.isEmpty) return false;
+    final referent = subject.substring(1);
+    return referent == namedOwner ||
+        referent == namedOwner.replaceFirst(_label, '');
   }
 }
 

@@ -768,6 +768,132 @@ void main() {
     });
   }
 
+  for (final (stem, footer, expected) in [
+    ('求物体的质量。', '由题意可知其质量为2', '2'),
+    ('求物体的质量。', '由题意可知质量为2', '2'),
+    ('求物体的质量。', '由题意可知该物体的质量为2', '2'),
+    ('求物体的平均速度。', '由题意可知其平均速度为2', '2'),
+    ('求物体的平均速度。', '由题意可知平均速度为2', '2'),
+    ('写出质量的变化。', '由题意可知质量由1变为2', '由题意可知质量由1变为2'),
+  ]) {
+    test('DOCX Review matches the requested measure ($stem $footer)', () async {
+      final task = await _reviewSyntheticDocx(manager, [
+        '1. $stem',
+        '答案',
+        '1. 答案：2',
+        '解析',
+        '按试题要求填写。',
+        '2. 求乙数。',
+        '解析',
+        '1. $footer',
+        '2. 六',
+      ]);
+      final rows = task.parsedData!;
+      expect(rows.map((row) => row['q_num']), ['1', '2']);
+      expect(rows.map((row) => row['content']), [stem, '求乙数。']);
+      expect(rows.map((row) => row['standard_answer']), [expected, '六']);
+    });
+  }
+
+  for (final (stem, footer, expected) in [
+    ('已知密度，求物体的质量。', '由题意可知质量为2', '2'),
+    ('已知质量，求密度。', '由题意可知质量为2', '由题意可知质量为2'),
+    ('已知物体的密度，求其速度。', '由题意可知其密度为2', '由题意可知其密度为2'),
+    ('已知物体的密度，求其速度。', '由题意可知速度为2', '2'),
+    ('甲的质量是多少？', '由题意可知甲的质量为2', '2'),
+    ('甲的质量是多少？', '由题意可知乙的质量为2', '由题意可知乙的质量为2'),
+    ('乙球的质量为1，求甲球的质量。', '由题意可知甲球的质量为2', '2'),
+    ('乙球的质量为1，求甲球的质量。', '由题意可知乙球的质量为2', '由题意可知乙球的质量为2'),
+    ('求甲球的质量。', '由题意可知该球的质量为2', '2'),
+    ('已知甲球的速度，求甲球的质量。', '由题意可知速度为2', '由题意可知速度为2'),
+    ('求物体的平均速度。', '由题意可知速度为2', '由题意可知速度为2'),
+    ('求物体的平均速度。', '由题意可知瞬时速度为2', '由题意可知瞬时速度为2'),
+    ('求物体的质量。', '由题意可知其速度和质量为2', '由题意可知其速度和质量为2'),
+    ('求巡航速度。', '由题意可知速度为2', '由题意可知速度为2'),
+    ('求角速度。', '由题意可知速度为2', '由题意可知速度为2'),
+    ('求角速度。', '由题意可知角速度为2', '2'),
+    ('求摩尔质量。', '由题意可知质量为2', '由题意可知质量为2'),
+    ('求摩尔质量。', '由题意可知摩尔质量为2', '2'),
+    ('求该物体的质量。', '由题意可知物体的质量为2', '2'),
+    ('求甲车的巡航速度。', '由题意可知巡航速度为2', '2'),
+    ('求甲乙两球的质量。', '由题意可知质量为2', '由题意可知质量为2'),
+    ('先求速度，求质量。', '由题意可知质量为2', '由题意可知质量为2'),
+    ('求物体的质量和速度。', '由题意可知速度为2', '由题意可知速度为2'),
+    ('求物体的质量。', '由题意可知质量为12', '由题意可知质量为12'),
+    ('求物体的质量。', '由题意可知质量为2千克', '由题意可知质量为2千克'),
+    ('求物体的质量。', '正确答案：12', '12'),
+    ('求物体的质量。', '答案：由题意可知质量为2', '由题意可知质量为2'),
+  ]) {
+    test('DOCX Review uses the target of the current question ($stem $footer)',
+        () async {
+      final task = await _reviewSyntheticDocx(manager, [
+        '1. $stem',
+        '答案',
+        '1. 答案：2',
+        '解析',
+        '按试题要求填写。',
+        '2. 求乙数。',
+        '解析',
+        '1. $footer',
+        '2. 六',
+      ]);
+      final rows = task.parsedData!;
+      expect(rows.map((row) => row['q_num']), ['1', '2']);
+      expect(rows.map((row) => row['content']), [stem, '求乙数。']);
+      expect(rows.map((row) => row['standard_answer']), [expected, '六']);
+    });
+  }
+
+  for (final swap in [false, true]) {
+    test('DOCX Review binds local quantity evidence by source number ($swap)',
+        () async {
+      const mass = '由题意可知质量为2';
+      const speed = '由题意可知平均速度为2';
+      final task = await _reviewSyntheticDocx(manager, [
+        '1. 求甲球的质量。',
+        '答案',
+        '1. 答案：2',
+        '解析',
+        '按条件计算。',
+        '2. 求乙球的平均速度。',
+        '答案',
+        '2. 答案：2',
+        '解析',
+        '按条件计算。',
+        '3. 求丙数。',
+        '解析',
+        '1. ${swap ? speed : mass}',
+        '2. ${swap ? mass : speed}',
+        '3. 六',
+      ]);
+      final rows = task.parsedData!;
+      expect(rows.map((row) => row['q_num']), ['1', '2', '3']);
+      expect(
+          rows.map((row) => row['content']), ['求甲球的质量。', '求乙球的平均速度。', '求丙数。']);
+      expect(rows.map((row) => row['standard_answer']),
+          swap ? [speed, mass, '六'] : ['2', '2', '六']);
+    });
+  }
+  test('DOCX Review declines new quantity evidence for a duplicate number',
+      () async {
+    const footer = '由题意可知速度为2';
+    final task = await _reviewSyntheticDocx(manager, const [
+      '1. 求甲球的质量。',
+      '1. 求乙球的速度。',
+      '答案',
+      '1. 答案：2',
+      '解析',
+      '按条件计算。',
+      '2. 求丙数。',
+      '解析',
+      '1. $footer',
+      '2. 六',
+    ]);
+    final rows = task.parsedData!;
+    expect(rows.map((row) => row['q_num']), ['1', '2']);
+    expect(rows.map((row) => row['standard_answer']), [footer, '六']);
+  });
+
   for (final (tail, thirdAnswer) in [
     (['1. B', '2. 乙', '3. 六'], '六'),
     (['1. B'], ''),
