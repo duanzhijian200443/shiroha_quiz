@@ -175,9 +175,22 @@ optimization. Completed current-turn visible text remains canonical evidence
 without duplicating text already held by that same-Provider protocol state. Continuation
 is an Engine-local variable, never a transcript field; fallback clears it and
 current outputs and, under the default policy, cannot reuse tool groups. RAG retains pre-query and release
-checks in R2, plus Runtime's live check immediately before sending current
-retrieval outputs. Release denial replaces the entire canonical result while
-preserving the receipt's known cache effect. Transcript metadata never grants
+checks in R2. Immediately before each same-Provider send, Runtime revalidates
+the turn's grant for current retrieval outputs and previously sent file content
+that may remain in private continuation, even after canonical pruning. Denial
+replaces the affected retained results while preserving known cache effects.
+If the private continuation may already hold file content, Runtime withholds
+the whole request on denial. For such a continuation, Runtime checks the
+original Conversation scope, latest User, effective files and resolved recipient
+(including the original model, endpoint and in-memory credential) against a
+single database revision. Both connection-local and other-connection writes
+invalidate a pending observation. A short exclusive SQLite transaction compares
+the revision and starts the frozen HTTP request synchronously. Credential
+resolution precedes this transaction and the network response settles outside
+it. One revision conflict permits a fresh check within the original deadline.
+An unavailable witness or adapter admission fails closed. A fixed error, a result containing no passages, or a result
+redacted before its first send introduces no historical file content.
+Transcript metadata never grants
 release, commit, approval or adoption authority.
 `AgentTurnTranscriptSnapshot.finalAssistant` holds the complete settled final
 visible answer as a typed terminal message, separate from bounded `entries`.

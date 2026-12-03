@@ -82,6 +82,7 @@ final class AgentRetrievalToolProjection {
     AgentToolDispatchResult reject(CapabilityFailure code, String wireCode) =>
         AgentToolDispatchResult(
             json: _failure(wireCode),
+            fileContentAbsent: true,
             receipt:
                 _executor.reject(retrieveFileContent, context, code).receipt);
     // Preserve legacy precedence: grant denial precedes JSON shape errors.
@@ -118,6 +119,7 @@ final class AgentRetrievalToolProjection {
     final result = await _executor.execute(retrieveFileContent, input, context);
     if (result.failure case final failure?) {
       return AgentToolDispatchResult(
+          fileContentAbsent: true,
           json: _failure(switch (failure) {
             CapabilityFailure.accessDenied => 'access_denied',
             CapabilityFailure.retrievalAccessDenied => 'accessDenied',
@@ -133,17 +135,22 @@ final class AgentRetrievalToolProjection {
           receipt: result.receipt);
     }
     try {
+      final wire = _boundedSuccess(result.output!);
       return AgentToolDispatchResult(
-          json: _boundedSuccess(result.output!), receipt: result.receipt);
+          json: wire.json,
+          fileContentAbsent: wire.fileContentAbsent,
+          receipt: result.receipt);
     } catch (_) {
       return AgentToolDispatchResult(
           json: _failure('internal_error'),
+          fileContentAbsent: true,
           receipt:
               result.receipt.withFailure(CapabilityFailure.encodingFailed));
     }
   }
 
-  String _boundedSuccess(RetrievalResult result) {
+  ({String json, bool fileContentAbsent}) _boundedSuccess(
+      RetrievalResult result) {
     final hits = <Map<String, Object?>>[
       for (final hit in result.rankedHits)
         <String, Object?>{
@@ -183,7 +190,7 @@ final class AgentRetrievalToolProjection {
       issues.removeLast();
       encoded = encode();
     }
-    return encoded;
+    return (json: encoded, fileContentAbsent: hits.isEmpty);
   }
 
   String _failure(String code) => jsonEncode(<String, Object?>{

@@ -77,7 +77,10 @@ final class AgentRoundEngine {
 
     AgentProviderContinuationState? continuationState;
     var toolOutputs = const <AgentFunctionToolOutput>[];
-    var retrievalOutputCallIds = const <String>{};
+    var pendingRetrieval = const <String, bool>{}; // call ID -> carries content
+    // The adapter can retain prior outputs after their transcript groups are
+    // pruned. Keep only their IDs across rounds, all under this turn's grant.
+    final releasedContentCallIds = <String>{};
     var readGroups = const <AgentToolGroup>[];
     Object? primaryFailure;
     while (true) {
@@ -86,41 +89,58 @@ final class AgentRoundEngine {
               turn, readGroups, trusted, currentResolved)) {
         throw primaryFailure!;
       }
-      if (retrievalOutputCallIds.isNotEmpty) {
+      Future<bool> Function(void Function())? admitFileHistory;
+      if (releasedContentCallIds.isNotEmpty) {
+        final authority = _configResolver.admitFileHistory;
+        if (authority == null || provider is! AgentFileHistoryProvider) {
+          _denyFileHistory(
+              turn, [...releasedContentCallIds, ...pendingRetrieval.keys]);
+        }
+        final recipient = currentResolved.profile;
+        admitFileHistory = (send) =>
+            _tools._admitFileHistory(turn, trusted, recipient, authority, send);
+      } else if (pendingRetrieval.isNotEmpty) {
         final remaining = turn.remainingBudget();
         if (remaining <= Duration.zero) {
           throw const _TurnTimeoutException();
         }
         final bool serializationAllowed;
         try {
-          serializationAllowed = await _tools
-              ._retrievalSerializationAllowed(
-                turn,
-                conversationId: conversationId,
-                userMessageId: userMessageId,
-                providerProfileId: resolved.profile.profileId,
-                grant: retrievalGrant,
-              )
-              .timeout(remaining);
+          serializationAllowed = await Future.any([
+            _tools._retrievalSerializationAllowed(
+              turn,
+              conversationId: conversationId,
+              userMessageId: userMessageId,
+              providerProfileId: currentResolved.profile.profileId,
+              grant: retrievalGrant,
+            ),
+            turn.cancellation.token.whenCancelled.then((_) => false),
+          ]).timeout(remaining);
         } on TimeoutException {
           throw const _TurnTimeoutException();
         }
+        _throwIfExpired(turn);
+        _throwIfCancelled(turn);
         if (!serializationAllowed) {
-          for (final callId in retrievalOutputCallIds) {
-            turn.transcript!
-                .denyRelease(callId, _tools.retrievalAccessDeniedOutput());
+          final denied = _tools.retrievalAccessDeniedOutput();
+          for (final callId in pendingRetrieval.keys) {
+            turn.transcript!.denyRelease(callId, denied);
           }
           toolOutputs = <AgentFunctionToolOutput>[
             for (final output in toolOutputs)
               AgentFunctionToolOutput(
                 callId: output.callId,
-                output: retrievalOutputCallIds.contains(output.callId)
-                    ? _tools.retrievalAccessDeniedOutput()
+                output: pendingRetrieval.containsKey(output.callId)
+                    ? denied
                     : output.output,
               ),
           ];
+          pendingRetrieval = const {};
         }
       }
+      releasedContentCallIds.addAll(pendingRetrieval.entries
+          .where((entry) => entry.value)
+          .map((entry) => entry.key));
       _throwIfExpired(turn);
       _throwIfCancelled(turn);
       final currentTools =
@@ -133,6 +153,7 @@ final class AgentRoundEngine {
         tools: currentTools,
         toolOutputs: toolOutputs,
         continuationState: continuationState,
+        admitFileHistory: admitFileHistory,
         canonicalToolHistory: [
           for (final group in readGroups)
             AgentProviderToolExchange(call: group.call, result: group.result)
@@ -148,6 +169,11 @@ final class AgentRoundEngine {
       try {
         round = await _runProviderRound(turn, provider, request);
       } catch (error) {
+        if (error is AgentFileHistoryDenied) {
+          _throwIfExpired(turn);
+          _throwIfCancelled(turn);
+          _denyFileHistory(turn, releasedContentCallIds);
+        }
         if (turn.policy._canFallback(
           turn: turn,
           resolved: resolved,
@@ -217,7 +243,8 @@ final class AgentRoundEngine {
           }
           continuationState = null;
           toolOutputs = const <AgentFunctionToolOutput>[];
-          retrievalOutputCallIds = const <String>{};
+          pendingRetrieval = const {};
+          releasedContentCallIds.clear();
           continue;
         }
         rethrow;
@@ -273,7 +300,7 @@ final class AgentRoundEngine {
         turn.transcript!.recordToolRound(rejected);
         toolOutputs =
             rejected.map((group) => group.result).toList(growable: false);
-        retrievalOutputCallIds = const <String>{};
+        pendingRetrieval = const {};
         continue;
       }
 
@@ -282,7 +309,7 @@ final class AgentRoundEngine {
       turn.transcript!.recordCompletedAssistant(round.visibleText);
       final groups = <AgentToolGroup>[];
       final outputs = <AgentFunctionToolOutput>[];
-      final nextRetrievalOutputCallIds = <String>{};
+      final nextRetrieval = <String, bool>{};
       try {
         for (final call in round.functionCalls) {
           _throwIfCancelled(turn);
@@ -333,7 +360,7 @@ final class AgentRoundEngine {
             AgentFunctionToolOutput(callId: call.callId, output: output),
           );
           if (execution.egress != null) {
-            nextRetrievalOutputCallIds.add(call.callId);
+            nextRetrieval[call.callId] = !dispatch.fileContentAbsent;
           }
         }
       } catch (_) {
@@ -343,7 +370,7 @@ final class AgentRoundEngine {
       turn.transcript!.recordToolRound(groups);
       continuationState = continuation;
       toolOutputs = outputs;
-      retrievalOutputCallIds = nextRetrievalOutputCallIds;
+      pendingRetrieval = nextRetrieval;
 
       if (turn.policy.toolPhaseShouldClose) {
         toolPhaseClosed = true;
@@ -363,6 +390,14 @@ final class AgentRoundEngine {
         );
       }
     }
+  }
+
+  Never _denyFileHistory(_ActiveTurn turn, Iterable<String> callIds) {
+    final denied = _tools.retrievalAccessDeniedOutput();
+    for (final callId in callIds) {
+      turn.transcript!.denyRelease(callId, denied);
+    }
+    throw const _TurnFailure(AgentTurnFailure.scopeUnavailable);
   }
 
   /// The Kernel uses the same trusted deadline. Its timer may settle before

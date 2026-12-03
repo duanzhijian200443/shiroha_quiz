@@ -389,6 +389,7 @@ final class AgentToolExecutor {
             m.sequence > source.sequence)) {
       return AgentToolDispatchResult(
           json: retrievalAccessDeniedOutput(),
+          fileContentAbsent: true,
           receipt: _rejections
               .reject(retrieveFileContent, _readContext(turn, trusted),
                   CapabilityFailure.accessDenied)
@@ -580,12 +581,52 @@ final class AgentToolExecutor {
     );
   }
 
+  Future<bool> _admitFileHistory(
+      _ActiveTurn turn,
+      _AgentToolContext trusted,
+      AgentProviderProfile recipient,
+      AgentFileHistoryAdmission authority,
+      void Function() send) async {
+    var open = true;
+    bool active() =>
+        open &&
+        !turn.cancellation.token.isCancelled &&
+        turn.remainingBudget() > Duration.zero;
+    try {
+      final release = authority(
+          () async =>
+              active() &&
+              await _retrievalSerializationAllowed(turn,
+                  conversationId: trusted.conversationId,
+                  userMessageId: trusted.userMessageId,
+                  providerProfileId: recipient.profileId,
+                  expectedRecipient: recipient,
+                  expectedScope: trusted.scope,
+                  grant: trusted.grant), () {
+        if (!active()) return false;
+        open = false;
+        send();
+        return true;
+      });
+      return await Future.any([
+        release,
+        turn.cancellation.token.whenCancelled.then((_) => false)
+      ]).timeout(turn.remainingBudget());
+    } catch (_) {
+      return false;
+    } finally {
+      open = false;
+    }
+  }
+
   Future<bool> _retrievalSerializationAllowed(
     _ActiveTurn turn, {
     required String conversationId,
     required String userMessageId,
     required String providerProfileId,
     required RetrievalEgressGrant? grant,
+    AgentProviderProfile? expectedRecipient,
+    ConversationScope? expectedScope,
   }) async {
     if (turn.cancellation.token.isCancelled ||
         turn.remainingBudget() <= Duration.zero ||
@@ -596,6 +637,9 @@ final class AgentToolExecutor {
     if (fileIds == null) return false;
     try {
       final latest = await _loadSlice(turn, conversationId);
+      if (expectedScope != null && latest.conversation.scope != expectedScope) {
+        return false;
+      }
       final sourceMessage = latest.messages
           .where((message) => message.messageId == userMessageId)
           .firstOrNull;
@@ -605,14 +649,22 @@ final class AgentToolExecutor {
             sourceMessage != null &&
             message.sequence > sourceMessage.sequence,
       );
-      if (sourceMessage == null || hasLaterUserMessage) return false;
+      if (sourceMessage == null ||
+          sourceMessage.role != ConversationMessageRole.user ||
+          hasLaterUserMessage) {
+        return false;
+      }
       final latestFileIds = await fileIds(
         scope: latest.conversation.scope,
         conversationFileIds:
             latest.files.map((file) => file.fileId).toList(growable: false),
       );
       final latestConfig = await _resolveConfig();
-      if (latestConfig.profile.profileId != providerProfileId) return false;
+      if (latestConfig.profile.profileId != providerProfileId ||
+          (expectedRecipient != null &&
+              !_sameProfile(latestConfig.profile, expectedRecipient))) {
+        return false;
+      }
       return grant.permits(
         turnRequestId: turn.requestId,
         conversationId: conversationId,

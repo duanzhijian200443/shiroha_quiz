@@ -24,6 +24,71 @@
       "before": "          result: AgentFunctionToolOutput(\n              callId: call.callId, output: dispatch.json),\n          receipt: dispatch.receipt,\n          egress: egress);\n\n  Future<_ProviderRound> _runProviderRound(\n",
       "after": "          result: AgentFunctionToolOutput(\n              callId: call.callId, output: dispatch.json),\n          receipt: dispatch.receipt,\n          readReuse: dispatch.readReuse,\n          egress: egress);\n\n  Future<_ProviderRound> _runProviderRound(\n",
       "count": 1
+    },
+    {
+      "before": "\n    AgentProviderContinuationState? continuationState;\n    var toolOutputs = const <AgentFunctionToolOutput>[];\n    var retrievalOutputCallIds = const <String>{};\n    var readGroups = const <AgentToolGroup>[];\n    Object? primaryFailure;\n    while (true) {\n",
+      "after": "\n    AgentProviderContinuationState? continuationState;\n    var toolOutputs = const <AgentFunctionToolOutput>[];\n    var pendingRetrieval = const <String, bool>{}; // call ID -> carries content\n    // The adapter can retain prior outputs after their transcript groups are\n    // pruned. Keep only their IDs across rounds, all under this turn's grant.\n    final releasedContentCallIds = <String>{};\n    var readGroups = const <AgentToolGroup>[];\n    Object? primaryFailure;\n    while (true) {\n",
+      "count": 1
+    },
+    {
+      "before": "              turn, readGroups, trusted, currentResolved)) {\n        throw primaryFailure!;\n      }\n      if (retrievalOutputCallIds.isNotEmpty) {\n        final remaining = turn.remainingBudget();\n        if (remaining <= Duration.zero) {\n          throw const _TurnTimeoutException();\n        }\n        final bool serializationAllowed;\n        try {\n          serializationAllowed = await _tools\n              ._retrievalSerializationAllowed(\n                turn,\n                conversationId: conversationId,\n                userMessageId: userMessageId,\n                providerProfileId: resolved.profile.profileId,\n                grant: retrievalGrant,\n              )\n              .timeout(remaining);\n        } on TimeoutException {\n          throw const _TurnTimeoutException();\n        }\n        if (!serializationAllowed) {\n          for (final callId in retrievalOutputCallIds) {\n            turn.transcript!\n                .denyRelease(callId, _tools.retrievalAccessDeniedOutput());\n          }\n          toolOutputs = <AgentFunctionToolOutput>[\n            for (final output in toolOutputs)\n              AgentFunctionToolOutput(\n                callId: output.callId,\n                output: retrievalOutputCallIds.contains(output.callId)\n                    ? _tools.retrievalAccessDeniedOutput()\n                    : output.output,\n              ),\n          ];\n",
+      "after": "              turn, readGroups, trusted, currentResolved)) {\n        throw primaryFailure!;\n      }\n      if (pendingRetrieval.isNotEmpty || releasedContentCallIds.isNotEmpty) {\n        final remaining = turn.remainingBudget();\n        if (remaining <= Duration.zero) {\n          throw const _TurnTimeoutException();\n        }\n        final bool serializationAllowed;\n        try {\n          serializationAllowed = await Future.any([\n            _tools._retrievalSerializationAllowed(\n              turn,\n              conversationId: conversationId,\n              userMessageId: userMessageId,\n              providerProfileId: currentResolved.profile.profileId,\n              grant: retrievalGrant,\n            ),\n            turn.cancellation.token.whenCancelled.then((_) => false),\n          ]).timeout(remaining);\n        } on TimeoutException {\n          throw const _TurnTimeoutException();\n        }\n        _throwIfExpired(turn);\n        _throwIfCancelled(turn);\n        if (serializationAllowed) {\n          releasedContentCallIds.addAll(pendingRetrieval.entries\n              .where((entry) => entry.value)\n              .map((entry) => entry.key));\n        } else {\n          final denied = _tools.retrievalAccessDeniedOutput();\n          for (final callId in [\n            ...releasedContentCallIds,\n            ...pendingRetrieval.keys\n          ]) {\n            turn.transcript!.denyRelease(callId, denied);\n          }\n          // Earlier authorized content may also appear in adapter-private\n          // reasoning or calls. Withhold the entire continuation on denial.\n          if (releasedContentCallIds.isNotEmpty) {\n            throw const _TurnFailure(AgentTurnFailure.scopeUnavailable);\n          }\n          toolOutputs = <AgentFunctionToolOutput>[\n            for (final output in toolOutputs)\n              AgentFunctionToolOutput(\n                callId: output.callId,\n                output: pendingRetrieval.containsKey(output.callId)\n                    ? denied\n                    : output.output,\n              ),\n          ];\n",
+      "count": 1
+    },
+    {
+      "before": "          }\n          continuationState = null;\n          toolOutputs = const <AgentFunctionToolOutput>[];\n          retrievalOutputCallIds = const <String>{};\n          continue;\n        }\n        rethrow;\n",
+      "after": "          }\n          continuationState = null;\n          toolOutputs = const <AgentFunctionToolOutput>[];\n          pendingRetrieval = const {};\n          releasedContentCallIds.clear();\n          continue;\n        }\n        rethrow;\n",
+      "count": 1
+    },
+    {
+      "before": "        turn.transcript!.recordToolRound(rejected);\n        toolOutputs =\n            rejected.map((group) => group.result).toList(growable: false);\n        retrievalOutputCallIds = const <String>{};\n        continue;\n      }\n\n",
+      "after": "        turn.transcript!.recordToolRound(rejected);\n        toolOutputs =\n            rejected.map((group) => group.result).toList(growable: false);\n        pendingRetrieval = const {};\n        continue;\n      }\n\n",
+      "count": 1
+    },
+    {
+      "before": "      turn.transcript!.recordCompletedAssistant(round.visibleText);\n      final groups = <AgentToolGroup>[];\n      final outputs = <AgentFunctionToolOutput>[];\n      final nextRetrievalOutputCallIds = <String>{};\n      try {\n        for (final call in round.functionCalls) {\n          _throwIfCancelled(turn);\n",
+      "after": "      turn.transcript!.recordCompletedAssistant(round.visibleText);\n      final groups = <AgentToolGroup>[];\n      final outputs = <AgentFunctionToolOutput>[];\n      final nextRetrieval = <String, bool>{};\n      try {\n        for (final call in round.functionCalls) {\n          _throwIfCancelled(turn);\n",
+      "count": 1
+    },
+    {
+      "before": "            AgentFunctionToolOutput(callId: call.callId, output: output),\n          );\n          if (execution.egress != null) {\n            nextRetrievalOutputCallIds.add(call.callId);\n          }\n        }\n      } catch (_) {\n",
+      "after": "            AgentFunctionToolOutput(callId: call.callId, output: output),\n          );\n          if (execution.egress != null) {\n            nextRetrieval[call.callId] = !dispatch.fileContentAbsent;\n          }\n        }\n      } catch (_) {\n",
+      "count": 1
+    },
+    {
+      "before": "      turn.transcript!.recordToolRound(groups);\n      continuationState = continuation;\n      toolOutputs = outputs;\n      retrievalOutputCallIds = nextRetrievalOutputCallIds;\n\n      if (turn.policy.toolPhaseShouldClose) {\n        toolPhaseClosed = true;\n",
+      "after": "      turn.transcript!.recordToolRound(groups);\n      continuationState = continuation;\n      toolOutputs = outputs;\n      pendingRetrieval = nextRetrieval;\n\n      if (turn.policy.toolPhaseShouldClose) {\n        toolPhaseClosed = true;\n",
+      "count": 1
+    },
+    {
+      "before": "              turn, readGroups, trusted, currentResolved)) {\n        throw primaryFailure!;\n      }\n      if (pendingRetrieval.isNotEmpty || releasedContentCallIds.isNotEmpty) {\n        final remaining = turn.remainingBudget();\n        if (remaining <= Duration.zero) {\n          throw const _TurnTimeoutException();\n",
+      "after": "              turn, readGroups, trusted, currentResolved)) {\n        throw primaryFailure!;\n      }\n      Future<bool> Function(void Function())? admitFileHistory;\n      if (releasedContentCallIds.isNotEmpty) {\n        final authority = _configResolver.admitFileHistory;\n        if (authority == null || provider is! AgentFileHistoryProvider) {\n          _denyFileHistory(\n              turn, [...releasedContentCallIds, ...pendingRetrieval.keys]);\n        }\n        final recipient = currentResolved.profile;\n        admitFileHistory = (send) =>\n            _tools._admitFileHistory(turn, trusted, recipient, authority, send);\n      } else if (pendingRetrieval.isNotEmpty) {\n        final remaining = turn.remainingBudget();\n        if (remaining <= Duration.zero) {\n          throw const _TurnTimeoutException();\n",
+      "count": 1
+    },
+    {
+      "before": "        }\n        _throwIfExpired(turn);\n        _throwIfCancelled(turn);\n        if (serializationAllowed) {\n          releasedContentCallIds.addAll(pendingRetrieval.entries\n              .where((entry) => entry.value)\n              .map((entry) => entry.key));\n        } else {\n          final denied = _tools.retrievalAccessDeniedOutput();\n          for (final callId in [\n            ...releasedContentCallIds,\n            ...pendingRetrieval.keys\n          ]) {\n            turn.transcript!.denyRelease(callId, denied);\n          }\n          // Earlier authorized content may also appear in adapter-private\n          // reasoning or calls. Withhold the entire continuation on denial.\n          if (releasedContentCallIds.isNotEmpty) {\n            throw const _TurnFailure(AgentTurnFailure.scopeUnavailable);\n          }\n          toolOutputs = <AgentFunctionToolOutput>[\n            for (final output in toolOutputs)\n",
+      "after": "        }\n        _throwIfExpired(turn);\n        _throwIfCancelled(turn);\n        if (!serializationAllowed) {\n          final denied = _tools.retrievalAccessDeniedOutput();\n          for (final callId in pendingRetrieval.keys) {\n            turn.transcript!.denyRelease(callId, denied);\n          }\n          toolOutputs = <AgentFunctionToolOutput>[\n            for (final output in toolOutputs)\n",
+      "count": 1
+    },
+    {
+      "before": "                    : output.output,\n              ),\n          ];\n        }\n      }\n      _throwIfExpired(turn);\n      _throwIfCancelled(turn);\n      final currentTools =\n",
+      "after": "                    : output.output,\n              ),\n          ];\n          pendingRetrieval = const {};\n        }\n      }\n      releasedContentCallIds.addAll(pendingRetrieval.entries\n          .where((entry) => entry.value)\n          .map((entry) => entry.key));\n      _throwIfExpired(turn);\n      _throwIfCancelled(turn);\n      final currentTools =\n",
+      "count": 1
+    },
+    {
+      "before": "        tools: currentTools,\n        toolOutputs: toolOutputs,\n        continuationState: continuationState,\n        canonicalToolHistory: [\n          for (final group in readGroups)\n            AgentProviderToolExchange(call: group.call, result: group.result)\n",
+      "after": "        tools: currentTools,\n        toolOutputs: toolOutputs,\n        continuationState: continuationState,\n        admitFileHistory: admitFileHistory,\n        canonicalToolHistory: [\n          for (final group in readGroups)\n            AgentProviderToolExchange(call: group.call, result: group.result)\n",
+      "count": 1
+    },
+    {
+      "before": "      try {\n        round = await _runProviderRound(turn, provider, request);\n      } catch (error) {\n        if (turn.policy._canFallback(\n          turn: turn,\n          resolved: resolved,\n",
+      "after": "      try {\n        round = await _runProviderRound(turn, provider, request);\n      } catch (error) {\n        if (error is AgentFileHistoryDenied) {\n          _throwIfExpired(turn);\n          _throwIfCancelled(turn);\n          _denyFileHistory(turn, releasedContentCallIds);\n        }\n        if (turn.policy._canFallback(\n          turn: turn,\n          resolved: resolved,\n",
+      "count": 1
+    },
+    {
+      "before": "    }\n  }\n\n  /// The Kernel uses the same trusted deadline. Its timer may settle before\n  /// Coordinator's timer callback; this evidence still means turn timeout and\n  /// never changes the handler's already recorded status/effect.\n",
+      "after": "    }\n  }\n\n  Never _denyFileHistory(_ActiveTurn turn, Iterable<String> callIds) {\n    final denied = _tools.retrievalAccessDeniedOutput();\n    for (final callId in callIds) {\n      turn.transcript!.denyRelease(callId, denied);\n    }\n    throw const _TurnFailure(AgentTurnFailure.scopeUnavailable);\n  }\n\n  /// The Kernel uses the same trusted deadline. Its timer may settle before\n  /// Coordinator's timer callback; this evidence still means turn timeout and\n  /// never changes the handler's already recorded status/effect.\n",
+      "count": 1
     }
   ],
   "lib/application/agent/agent_turn_coordinator.dart": [
@@ -106,6 +171,16 @@
     {
       "before": "      _ => AgentProviderFailure.internalError,\n    };\n  }\n}\n\nfinal class _DeepSeekResponsesContinuationState\n",
       "after": "      _ => AgentProviderFailure.internalError,\n    };\n  }\n\n  List<Map<String, Object?>> _canonicalItems(AgentProviderRequest request) => [\n        for (final exchange in request.canonicalToolHistory) ...[\n          {\n            'type': 'function_call',\n            'call_id': exchange.call.callId,\n            'name': exchange.call.name,\n            'arguments': exchange.call.argumentsJson\n          },\n          {\n            'type': 'function_call_output',\n            'call_id': exchange.result.callId,\n            'output': exchange.result.output\n          },\n        ],\n      ];\n}\n\nfinal class _DeepSeekResponsesContinuationState\n",
+      "count": 1
+    },
+    {
+      "before": "\ntypedef AgentHttpClientFactory = http.Client Function();\n\nfinal class DeepSeekResponsesProvider implements AgentProviderPort {\n  DeepSeekResponsesProvider({\n    required AgentProviderProfile profile,\n    required AgentHttpClientFactory clientFactory,\n",
+      "after": "\ntypedef AgentHttpClientFactory = http.Client Function();\n\nfinal class DeepSeekResponsesProvider implements AgentFileHistoryProvider {\n  DeepSeekResponsesProvider({\n    required AgentProviderProfile profile,\n    required AgentHttpClientFactory clientFactory,\n",
+      "count": 1
+    },
+    {
+      "before": "          'Content-Type': 'application/json',\n        })\n        ..body = jsonEncode(requestBody);\n      final response = await client.send(httpRequest).timeout(_requestTimeout);\n      responseEstablished = true;\n      cancellationToken.throwIfCancelled();\n      if (response.statusCode != 200) {\n",
+      "after": "          'Content-Type': 'application/json',\n        })\n        ..body = jsonEncode(requestBody);\n      final response = await request.startTransport(() {\n        cancellationToken.throwIfCancelled();\n        return client!.send(httpRequest).timeout(_requestTimeout);\n      });\n      responseEstablished = true;\n      cancellationToken.throwIfCancelled();\n      if (response.statusCode != 200) {\n",
       "count": 1
     }
   ],

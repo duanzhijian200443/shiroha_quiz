@@ -686,6 +686,7 @@ void runShirohaQuiz({
           conversationService: conversationService,
           configResolver: AgentRuntimeConfigResolver(
             configStore: agentConfigStore,
+            admitFileHistory: agentConfigStore.admitFileHistory,
             profileResolver: agentProfileRepository,
             transportCompatibility:
                 const DeepSeekAgentModelCompatibilityAdapter(),

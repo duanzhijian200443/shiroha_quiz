@@ -359,10 +359,16 @@ final class ResolvedAgentConfig {
   String toString() => 'ResolvedAgentConfig(REDACTED)';
 }
 
+/// Validates outside the write lock, then synchronously admits transport only
+/// if the authoritative storage snapshot remained current throughout the read.
+typedef AgentFileHistoryAdmission = Future<bool> Function(
+    Future<bool> Function() validate, bool Function() admit);
+
 final class AgentRuntimeConfigResolver {
   const AgentRuntimeConfigResolver({
     required AgentConfigStorePort configStore,
     required AgentProviderProfileResolverPort profileResolver,
+    this.admitFileHistory,
     AgentTransportCompatibilityPort? transportCompatibility,
     AgentConfigCodec codec = const AgentConfigCodec(),
   })  : _configStore = configStore,
@@ -372,6 +378,7 @@ final class AgentRuntimeConfigResolver {
 
   final AgentConfigStorePort _configStore;
   final AgentProviderProfileResolverPort _profileResolver;
+  final AgentFileHistoryAdmission? admitFileHistory;
   final AgentTransportCompatibilityPort? _transportCompatibility;
   final AgentConfigCodec _codec;
 
