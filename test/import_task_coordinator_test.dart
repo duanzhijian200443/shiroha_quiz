@@ -633,6 +633,42 @@ void main() {
     expect(rows.first['explanation'], contains('两个单位相加'));
   });
 
+  for (final (local, footer, expected) in [
+    ('二', '十二。', '十二。'),
+    ('二', '十二', '十二'),
+    ('二', '答案：十二。', '十二。'),
+    ('三米', '十三米。', '十三米。'),
+    ('计算机', '台式计算机。', '台式计算机。'),
+    ('蓝色', '深蓝色。', '深蓝色。'),
+    ('2', 'x=2', 'X=2'),
+    ('2', 'x＝2。', 'X＝2。'),
+    ('二', 'x等于二', 'X等于二'),
+    ('二', '两个单位相加得二。', '二'),
+    ('二', '一和一相加为二。', '二'),
+    ('二', '两个单位相加是二。', '二'),
+    ('二', '计算后得到二', '二'),
+  ]) {
+    test('DOCX Review distinguishes a correction from a restatement ($footer)',
+        () async {
+      final task = await _reviewSyntheticDocx(manager, [
+        '1. 写出甲的值。',
+        '答案',
+        '1. 答案：$local',
+        '解析',
+        '按已知条件确定。',
+        '2. 求乙数。',
+        '解析',
+        '1. $footer',
+        '2. 六',
+      ]);
+      final rows = task.parsedData!;
+      expect(rows.map((row) => row['q_num']), ['1', '2']);
+      expect(rows.map((row) => row['content']), ['写出甲的值。', '求乙数。']);
+      expect(rows.map((row) => row['standard_answer']), [expected, '六']);
+      expect(rows.first['explanation'], contains('按已知条件确定'));
+    });
+  }
+
   test('DOCX Review does not promote a noun after a repeated owner key',
       () async {
     final task = await _reviewSyntheticDocx(manager, const [
@@ -1122,6 +1158,37 @@ void main() {
     expect(rows.map((row) => row['standard_answer']), ['B', '见图', 'A']);
   });
 
+  for (final (first, intro, choice, expected) in [
+    ('见下文', '选择题答案如下：', 'B', 'B'),
+    ('见下文', '', 'B', 'B'),
+    ('见下文', '选择题答案如下：', '正确答案：B', 'B'),
+    ('见图', '以下是选择题的参考答案：', 'B', 'B'),
+    ('见下文', '下面引用第1题的选项作为解析：', 'B', '见下文'),
+    ('见下文', '对第2题的答案作如下说明：', 'B', '见下文'),
+    ('A', '选择题答案如下：', 'B', 'A'),
+  ]) {
+    test(
+        'DOCX Review separates answer groups from notes ($first $intro $choice)',
+        () async {
+      final task = await _reviewSyntheticDocx(manager, [
+        '1. 请选择符合条件的选项。',
+        'A. 甲',
+        'B. 乙',
+        '2. 求颜色。',
+        '参考答案',
+        '1. $first',
+        '2. 蓝色',
+        if (intro.isNotEmpty) intro,
+        '1. $choice',
+      ]);
+      final rows = task.parsedData!;
+      expect(rows.map((row) => row['q_num']), ['1', '2']);
+      expect(rows.map((row) => row['content']), ['请选择符合条件的选项。', '求颜色。']);
+      expect(rows.first['options'], ['A. 甲', 'B. 乙']);
+      expect(rows.map((row) => row['standard_answer']), [expected, '蓝色']);
+    });
+  }
+
   const twoChoiceQuestions = [
     '1. 第一题。',
     'A. 甲',
@@ -1130,6 +1197,42 @@ void main() {
     'A. 丙',
     'B. 丁',
   ];
+  for (final resume in [false, true]) {
+    test(
+        'DOCX Review keeps an answer heading inside the quoted example ($resume)',
+        () async {
+      final task = await _reviewSyntheticDocx(manager, [
+        ...twoChoiceQuestions,
+        '参考答案',
+        '1. 见下文',
+        '2. A',
+        '下面两行引用学生的错误作答，仅作解析：',
+        '选择题答案如下：',
+        '1. B',
+        if (resume) ...['以下是选择题的参考答案：', '1. A'],
+      ]);
+      final rows = task.parsedData!;
+      expect(rows.map((row) => row['q_num']), ['1', '2']);
+      expect(rows.map((row) => row['content']), ['第一题。', '第二题。']);
+      expect(rows.map((row) => row['standard_answer']),
+          [resume ? 'A' : '见下文', 'A']);
+    });
+  }
+  test('DOCX Review resumes the answer list after a retrospective note',
+      () async {
+    final task = await _reviewSyntheticDocx(manager, [
+      ...twoChoiceQuestions,
+      '参考答案',
+      '1. 见下文',
+      '2. A',
+      '上文引用的错误做法已作说明。',
+      '选择题答案如下：',
+      '1. B',
+    ]);
+    final rows = task.parsedData!;
+    expect(rows.map((row) => row['q_num']), ['1', '2']);
+    expect(rows.map((row) => row['standard_answer']), ['B', 'A']);
+  });
   for (final (name, key, expected) in [
     (
       'two explicit answers before option commentary',

@@ -44,6 +44,20 @@ class AnswerBlockMatcher {
   static final RegExp _explanationLine = RegExp(
     r'^\s*(?:解析|分析|详解)\s*(?:[:：]|$)',
   );
+  // An answer heading introduces another group in the same key. An explanation
+  // may mention an answer too, so require the whole paragraph to be a heading.
+  static final RegExp _answerGroupHeading = RegExp(
+    r'^(?:(?:以下|下面|下列)\s*(?:是|为|给出|列出)?\s*)?'
+    r'(?:(?:单项选择|多项选择|单选|多选|选择|判断|客观|填空|简答)(?:题)?(?:部分)?(?:的)?\s*)?'
+    r'(?:标准|正确|参考)?答案\s*(?:如下|见下表)?\s*[:：。]?$',
+  );
+  static final RegExp _statedResult = RegExp(
+    r'(?:(?:算|推|求|可)得|(?:得|算|推|求)(?:到|出)|'
+    r'(?:答案|结果|结论)(?:是|为|等于))\s*$',
+  );
+  static final RegExp _derivationStep = RegExp(r'计算|化简|代入|合并|相[加减乘除]|求[和差积商]');
+  static final RegExp _resultLink = RegExp(r'(?:得|为|是|有|等于|[=＝])\s*$');
+  static final RegExp _endPunctuation = RegExp(r'[。．.!！]$');
   static final RegExp _decimalAnswer = RegExp(r'^[0-9０-９]+[.．][0-9０-９]');
   static final RegExp _startsWithDigit = RegExp(r'^[0-9０-９]');
   static final RegExp _equality = RegExp(r'[=＝]');
@@ -52,9 +66,15 @@ class AnswerBlockMatcher {
     r'^(?:请|试问|试求|求|计算|证明|简述|写出|选出|选择|填写|判断|回答|比较|列举|说明)',
   );
   static final RegExp _explanatoryProse = RegExp(r'(本题|因为|所以|解析|分析|考查)');
-  static final RegExp _pointCount = RegExp(
-    r'([0-9]{1,2}|[一二两三四五六七八九十]+)\s*(?:点|项|步|条|个方面)',
+  static const _count = r'([0-9]{1,2}|[一二两三四五六七八九十]+)\s*';
+  static final RegExp _pointCount = RegExp('$_count(?:点|项|步|条|个方面)');
+  static final RegExp _lineCount = RegExp('$_count行');
+  static const _quoteVerb = r'(?:引用|引述|摘录|转引)';
+  static final RegExp _quotationIntro = RegExp(
+    '(?:以下|下面|下列|下述|接下来).*$_quoteVerb|'
+    '$_quoteVerb.*(?:如下|以下|下列)|^(?:现|再)?$_quoteVerb.*[:：]\$',
   );
+  static final RegExp _commentPurpose = RegExp(r'解析|说明|分析|点评|示例|错误|误答');
   static final RegExp _operandStructure = RegExp(
     r'[\s\p{N}\p{S}一二两三四五六七八九十零百千的与（(]',
     unicode: true,
@@ -138,9 +158,25 @@ class AnswerBlockMatcher {
       key.inExplanation = nestedNote;
       final markers = lines.map(_sourceNumber.firstMatch).toList();
       final points = _ExplanationPoints(markers);
+      var quotedHeadingThrough = -1;
       for (var j = 0; j < lines.length; j++) {
         final afterResponse = j > 0 || nestedNote;
         final line = lines[j];
+        if (afterResponse &&
+            key.hasAnswers &&
+            j > quotedHeadingThrough &&
+            _answerGroupHeading.hasMatch(line)) {
+          // New entries may resolve previous text answers, but a choice already
+          // confirmed in the preceding group keeps its authority.
+          parentAnswers
+            ..clear()
+            ..addAll(key.protectAnswers(choicesOnly: true));
+          points.reset();
+          key.context = _SectionContext.appendix;
+          key.inExplanation = false;
+          key.lastSpaceNumber = null;
+          continue;
+        }
         final source = markers[j];
         final sourceNumber = source == null ? null : int.parse(source[1]!);
         final owner = key.sourceNumbers.lastOrNull;
@@ -203,7 +239,14 @@ class AnswerBlockMatcher {
           // The prose belongs to the preceding response. A following
           // numbered explanation can restart at 1 independently of the body.
           points.afterProse = true;
-          points.count = _declaredPointCount(line) ?? points.count;
+          points.count = _declaredCount(_pointCount, line) ?? points.count;
+          if (_quotationIntro.hasMatch(line) &&
+              _commentPurpose.hasMatch(line)) {
+            // An explicitly quoted span can itself contain an answer heading.
+            // Only suppress opening a group there. Content still goes through
+            // the usual numbered commentary and source-stem rules.
+            quotedHeadingThrough = j + (_declaredCount(_lineCount, line) ?? 1);
+          }
           parentAnswers.addAll(key.protectAnswers());
         }
         final readingNote = nestedNote || key.inExplanation;
@@ -282,16 +325,9 @@ class AnswerBlockMatcher {
         for (final entry in localAnswers.entries) {
           final note = lastValid.allSubjective[entry.key];
           if (note != null &&
-              note.endsWith('。') &&
-              note.length > entry.value.length + 1 &&
-              note
-                  .substring(0, note.length - 1)
-                  .trimRight()
-                  .endsWith(entry.value) &&
               !lastValid.choices.containsKey(entry.key) &&
-              !lastValid.labelledAnswers.contains(entry.key)) {
-            // A numbered explanation can describe an already answered item.
-            // Explicit corrections and new answers retain their usual precedence.
+              !lastValid.labelledAnswers.contains(entry.key) &&
+              _restatesAnswer(note, entry.value)) {
             answers[entry.key] = entry.value;
           }
         }
@@ -317,8 +353,19 @@ class AnswerBlockMatcher {
             int.parse(match[1]!),
       };
 
-  int? _declaredPointCount(String line) {
-    final count = _pointCount.firstMatch(line)?[1];
+  bool _restatesAnswer(String note, String localAnswer) {
+    final statement = note.replaceFirst(_endPunctuation, '').trimRight();
+    if (!statement.endsWith(localAnswer)) return false;
+    // A result clause can explain a known answer. In a longer number or noun
+    // the same suffix is part of the new answer, including its punctuation.
+    final prefix =
+        statement.substring(0, statement.length - localAnswer.length);
+    return _statedResult.hasMatch(prefix) ||
+        (_derivationStep.hasMatch(prefix) && _resultLink.hasMatch(prefix));
+  }
+
+  int? _declaredCount(RegExp pattern, String line) {
+    final count = pattern.firstMatch(line)?[1];
     if (count == null) return null;
     final arabic = int.tryParse(count);
     if (arabic != null) return arabic;
@@ -612,6 +659,12 @@ class _ExplanationPoints {
   int? last;
   int? count;
 
+  void reset() {
+    afterProse = false;
+    last = null;
+    count = null;
+  }
+
   bool permitsStem(int position, int? number,
       {required bool explicitMarker, required bool corroborated}) {
     final previous = last;
@@ -647,11 +700,11 @@ class _AnswerKey {
       (choices.isEmpty ? allSubjective : subjective).containsKey(number);
   Map<int, String> get answers =>
       choices.isEmpty ? allSubjective : {...subjective, ...choices};
-  Set<int> protectAnswers() {
+  Set<int> protectAnswers({bool choicesOnly = false}) {
     // A following note can add evidence for a missing item but cannot change
     // which answers were admitted in the completed parent section.
     if (choices.isEmpty) subjective.addAll(allSubjective);
-    return answers.keys.toSet();
+    return (choicesOnly ? choices : answers).keys.toSet();
   }
 
   Map<int, String> get confirmedSourceAnswers => Map.of(answers)
