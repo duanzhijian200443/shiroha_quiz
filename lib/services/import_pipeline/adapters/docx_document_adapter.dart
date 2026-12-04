@@ -12,20 +12,53 @@ import '../import_format.dart';
 import '../parsed_document.dart';
 import '../document_text_signal_detector.dart';
 
+/// Extracted image paths remain readable until the consumer releases them.
+final class ParsedDocxDocument extends ParsedDocument {
+  ParsedDocxDocument._({
+    required super.sourceName,
+    required super.parts,
+    required super.signals,
+    required super.contentStatus,
+    super.imageAssets,
+    super.fallbackUsed,
+    Directory? imageDirectory,
+  })  : _imageDirectory = imageDirectory,
+        super(format: ImportFormat.docx);
+
+  final Directory? _imageDirectory;
+  late final Future<void> _release = _removeImageDirectory(_imageDirectory);
+
+  Future<void> releaseImages() => _release;
+}
+
+Future<void> _removeImageDirectory(Directory? directory) async {
+  if (directory == null) return;
+  try {
+    await directory.delete(recursive: true);
+  } on PathNotFoundException {
+    // Already gone.
+  } on FileSystemException {
+    debugPrint('DocxDocumentAdapter: unable to remove temporary images.');
+  }
+}
+
 class DocxDocumentAdapter {
-  static Future<ParsedDocument> parse({
+  /// Set [extractImages] to false for consumers that only need text and metadata.
+  static Future<ParsedDocxDocument> parse({
     required String filePath,
     required String sourceName,
+    bool extractImages = true,
   }) {
     return _parse(
       sourceName: sourceName,
       readBytes: () => File(filePath).readAsBytes(),
       fallbackToText: (bytes) => docxToText(bytes),
+      extractImages: extractImages,
     );
   }
 
   @visibleForTesting
-  static Future<ParsedDocument> parseForTesting({
+  static Future<ParsedDocxDocument> parseForTesting({
     required String sourceName,
     required Future<Uint8List> Function() readBytes,
     required String Function(Uint8List) fallbackToText,
@@ -34,101 +67,89 @@ class DocxDocumentAdapter {
       sourceName: sourceName,
       readBytes: readBytes,
       fallbackToText: fallbackToText,
+      extractImages: true,
     );
   }
 
-  static Future<ParsedDocument> _parse({
+  static Future<ParsedDocxDocument> _parse({
     required String sourceName,
     required Future<Uint8List> Function() readBytes,
     required String Function(Uint8List) fallbackToText,
+    required bool extractImages,
   }) async {
+    Directory? imageDirectory;
+    var fallbackReason = '无法读取 Word 文档结构';
     try {
       final bytes = await readBytes();
       final archive = ZipDecoder().decodeBytes(bytes);
-
-      // --- Phase 4-A: Extract word/media/* to temp dir ---
-      final tempBase = Directory.systemTemp;
-      final safeBase = sourceName.replaceAll(RegExp(r'[^\w.-]'), '_');
-      final imgTempDir = Directory(p.join(tempBase.path,
-          'shiroha_docx_${safeBase}_${DateTime.now().millisecondsSinceEpoch}'));
-      await imgTempDir.create(recursive: true);
-
-      final imageAssets = <DocumentImageAsset>[];
-      final imageParts = <DocumentPart>[];
-      int assetIdx = 0;
-
-      for (final file in archive) {
-        if (file.isFile && file.name.startsWith('word/media/')) {
-          final basename = p.basename(file.name);
-          final extractedFile = File(p.join(imgTempDir.path, basename));
-          final imgBytes = file.content as List<int>;
-          await extractedFile.writeAsBytes(imgBytes);
-
-          final assetId = '${sourceName}_img_$assetIdx';
-          final asset = DocumentImageAsset(
-            id: assetId,
-            order: assetIdx,
-            sourceName: sourceName,
-            originalPath: file.name,
-            extractedPath: extractedFile.path,
-            byteLength: imgBytes.length,
-            isResolvable: true,
-          );
-          imageAssets.add(asset);
-          imageParts.add(ImagePart(
-            order: 0, // order will be re-assigned below; appended after text
-            path: file.name,
-            assetId: assetId,
-            resolvedPath: extractedFile.path,
-          ));
-          assetIdx++;
-        }
-      }
-
       final documentXmlFile = archive.findFile('word/document.xml');
       if (documentXmlFile == null) {
-        throw Exception('word/document.xml not found');
+        fallbackReason = '缺少 word/document.xml';
+        throw const FormatException('Missing document.xml');
       }
-
+      fallbackReason = '无法解析 Word 正文';
       final documentXml = utf8.decode(documentXmlFile.content as List<int>,
           allowMalformed: true);
-
       final textParts = _parseDocumentXml(documentXml);
-      int orderCounter = textParts.length;
       final allParts = <DocumentPart>[...textParts];
-      for (final imgPart in imageParts) {
-        final ip = imgPart as ImagePart;
+
+      final imageAssets = <DocumentImageAsset>[];
+      fallbackReason = '无法读取 Word 媒体';
+      for (final file in archive) {
+        if (!file.isFile || !file.name.startsWith('word/media/')) continue;
+        final assetIdx = imageAssets.length;
+        final assetId = '${sourceName}_img_$assetIdx';
+        String? extractedPath;
+        var byteLength = file.size;
+        if (extractImages) {
+          if (imageDirectory == null) {
+            final safeBase = sourceName.replaceAll(RegExp(r'[^\w.-]'), '_');
+            imageDirectory = await Directory.systemTemp
+                .createTemp('shiroha_docx_${safeBase}_');
+          }
+          final name = '${assetIdx}_${p.basename(file.name)}';
+          final extractedFile = File(p.join(imageDirectory.path, name));
+          final imgBytes = file.content as List<int>;
+          await extractedFile.writeAsBytes(imgBytes);
+          extractedPath = extractedFile.path;
+          byteLength = imgBytes.length;
+        }
+        imageAssets.add(DocumentImageAsset(
+          id: assetId,
+          order: assetIdx,
+          sourceName: sourceName,
+          originalPath: file.name,
+          extractedPath: extractedPath,
+          byteLength: byteLength,
+          isResolvable: extractedPath != null,
+        ));
         allParts.add(ImagePart(
-          order: orderCounter++,
-          path: ip.path,
-          assetId: ip.assetId,
-          resolvedPath: ip.resolvedPath,
+          order: allParts.length,
+          path: file.name,
+          assetId: assetId,
+          resolvedPath: extractedPath,
         ));
       }
 
       final signals =
           _computeSignals(textParts, imageCount: imageAssets.length);
 
-      final parsed = ParsedDocument(
+      final parsed = ParsedDocxDocument._(
         sourceName: sourceName,
-        format: ImportFormat.docx,
         parts: allParts,
         signals: signals,
         contentStatus: ParsedDocumentContentStatus.usable,
         fallbackUsed: false,
         imageAssets: imageAssets,
+        imageDirectory: imageDirectory,
       );
       if (imageAssets.isNotEmpty) {
         parsed.diagnostics['docxImagePlacement'] =
             'appended — Phase 4-A 未解析 relationship anchor，图片附于段落末尾';
-        debugPrint(
-            'DocxDocumentAdapter: Phase 4-A 提取 ${imageAssets.length} 张图片资产到 ${imgTempDir.path}');
       }
       return parsed;
-    } catch (e) {
-      // Fallback to docxToText if we crash
-      debugPrint(
-          'DocxDocumentAdapter: Parsing failed, falling back to docxToText. Phase 4-A image extraction failed: $e');
+    } catch (_) {
+      await _removeImageDirectory(imageDirectory);
       String rawText = '';
       var contentStatus = ParsedDocumentContentStatus.infrastructureFailure;
       try {
@@ -141,20 +162,19 @@ class DocxDocumentAdapter {
             .replaceAll(RegExp(r'[ \t]{2,}'), ' ')
             .replaceAll(RegExp(r'\n{3,}'), '\n\n');
         contentStatus = ParsedDocumentContentStatus.usable;
-      } catch (fallbackErr) {
-        rawText = 'Docx Parsing and Fallback Failed: $e, $fallbackErr';
+      } catch (_) {
+        rawText = 'Docx Parsing and Fallback Failed';
       }
 
-      return ParsedDocument(
+      return ParsedDocxDocument._(
         sourceName: sourceName,
-        format: ImportFormat.docx,
         parts: [TextPart(order: 0, text: rawText, role: TextRole.paragraph)],
         signals: const DocumentSignals(),
         contentStatus: contentStatus,
         fallbackUsed: true,
       )
-        ..diagnostics['warning'] = 'Word文档 $sourceName 解析发生降级: $e'
-        ..diagnostics['fallbackReason'] = e.toString();
+        ..diagnostics['warning'] = 'Word 文档解析发生降级'
+        ..diagnostics['fallbackReason'] = fallbackReason;
     }
   }
 
