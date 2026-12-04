@@ -1,3 +1,4 @@
+import 'docx_field_boundaries.dart';
 import 'text_question_region.dart';
 
 class _Candidate {
@@ -41,8 +42,34 @@ class TextQuestionRegionizer {
     multiLine: true,
   );
 
-  RegionizerResult split(String rawText, Map<int, String> matchedAnswers) {
+  static final RegExp _localAnswerHeading = RegExp(
+    r'^(?:参考答案|答案与解析|答案及解析|答案|解析)[ \t:：]*$',
+    multiLine: true,
+  );
+  static final RegExp _standaloneDecimal = RegExp(r'^\d+[.．]\d+$');
+  static final RegExp _explicitAnswerLabel = RegExp(r'^(?:正确答案|答案)\s*[:：]');
+
+  RegionizerResult split(String rawText, Map<int, String> matchedAnswers,
+      {List<DocxLocalSection> localSections = const []}) {
     final normalized = _normalize(rawText);
+    final paragraphs = RegExp(r'^[^\n]+', multiLine: true)
+        .allMatches(normalized)
+        .where((m) => m[0]!.trim().isNotEmpty)
+        .toList();
+    final localLineStarts = quotedDocxParagraphStarts(paragraphs);
+    final attachments = <({int start, int end, DocxLocalSection section})>[];
+    if (localSections.isNotEmpty) {
+      for (final section in localSections) {
+        attachments.add((
+          start: paragraphs[section.start].start,
+          end: paragraphs[section.end - 1].end,
+          section: section
+        ));
+        for (var p = section.start; p < section.end; p++) {
+          localLineStarts.add(paragraphs[p].start);
+        }
+      }
+    }
     final matches = <RegExpMatch>[];
     matches.addAll(_explicitQuestionRegex.allMatches(normalized));
     matches.addAll(_parenQuestionRegex.allMatches(normalized));
@@ -69,6 +96,7 @@ class TextQuestionRegionizer {
 
     final candidates = <_Candidate>[];
     final rejectedCandidates = <int>[];
+    final stemEnds = <int, int>{};
     var explicitCandidateMax = 0;
 
     for (final match in uniqueMatches) {
@@ -76,10 +104,6 @@ class TextQuestionRegionizer {
       if (numStr == null) continue;
       final number = int.tryParse(numStr);
       if (number == null) continue;
-
-      if (number > explicitCandidateMax) {
-        explicitCandidateMax = number;
-      }
 
       // Filter A/B/C/D option prefix
       int matchStart = match.start;
@@ -89,6 +113,8 @@ class TextQuestionRegionizer {
       final lineStart =
           matchStart > 0 ? normalized.lastIndexOf('\n', matchStart - 1) : -1;
       final startOffset = lineStart == -1 ? 0 : lineStart + 1;
+      if (localLineStarts.contains(startOffset)) continue;
+      if (number > explicitCandidateMax) explicitCandidateMax = number;
       final prefix = normalized.substring(startOffset, matchStart);
       if (RegExp(r'^\s*[A-DＡ-Ｄ][\.、．\)]').hasMatch(prefix)) {
         rejectedCandidates.add(number);
@@ -106,6 +132,30 @@ class TextQuestionRegionizer {
         continue;
       }
 
+      // A retained local key is part of the raw body. Its numbered answer
+      // must not compete with the original stem in the longest-sequence pass.
+      final endOffset = lineEnd == -1 ? normalized.length : lineEnd;
+      final value = match.end <= endOffset
+          ? normalized.substring(match.end, endOffset).trim()
+          : '';
+      int? ownerEnd;
+      if (candidates.isNotEmpty &&
+          (_standaloneDecimal.hasMatch(candidateLine.trim()) ||
+              candidateLine.trim() == matchedAnswers[candidates.last.number])) {
+        ownerEnd = candidates.last.end;
+      } else if (value.isNotEmpty &&
+          (value == matchedAnswers[number] ||
+              _explicitAnswerLabel.hasMatch(value))) {
+        ownerEnd = stemEnds[number];
+      }
+      if (ownerEnd != null &&
+          ownerEnd <= startOffset &&
+          _localAnswerHeading
+              .hasMatch(normalized.substring(ownerEnd, startOffset))) {
+        rejectedCandidates.add(number);
+        continue;
+      }
+      stemEnds[number] = match.end;
       candidates.add(_Candidate(
         number: number,
         start: match.start,
@@ -186,6 +236,7 @@ class TextQuestionRegionizer {
     final acceptedNumbers = <int>{};
     int maxNumber = 0;
 
+    var nextAttachment = 0;
     for (int i = 0; i < chronologicalIndices.length; i++) {
       final idx = chronologicalIndices[i];
       final candidate = candidates[idx];
@@ -194,14 +245,37 @@ class TextQuestionRegionizer {
           ? candidates[chronologicalIndices[i + 1]].start
           : normalized.length;
       final text = normalized.substring(startOffset, endOffset).trim();
+      final parts = <String>[];
+      final notes = <String>[];
+      String? localAnswer;
+      var cursor = startOffset;
+      while (nextAttachment < attachments.length &&
+          attachments[nextAttachment].start < endOffset) {
+        final local = attachments[nextAttachment++];
+        if (local.start >= startOffset &&
+            local.section.owner == candidate.number) {
+          parts.add(normalized.substring(cursor, local.start).trim());
+          cursor = local.end;
+          localAnswer = local.section.answer ?? localAnswer;
+          if (local.section.explanation.isNotEmpty) {
+            notes.add(local.section.explanation);
+          }
+        }
+      }
+      final attached = parts.isNotEmpty;
+      final body = attached
+          ? ([...parts, normalized.substring(cursor, endOffset).trim()]
+              .where((part) => part.isNotEmpty)
+              .join('\n'))
+          : text;
 
       acceptedNumbers.add(candidate.number);
       if (candidate.number > maxNumber) {
         maxNumber = candidate.number;
       }
 
-      final kind = _detectKind(text);
-      final regionDiagnostics = _diagnose(text, kind);
+      final kind = _detectKind(body);
+      final regionDiagnostics = _diagnose(body, kind);
 
       // 允许跳号，但跳号要进入 warning
       if (i > 0) {
@@ -212,15 +286,17 @@ class TextQuestionRegionizer {
         }
       }
 
-      final health = _determineHealth(text, kind, regionDiagnostics);
+      final health = _determineHealth(body, kind, regionDiagnostics);
 
       regions.add(
         TextQuestionRegion(
           number: candidate.number,
           rawText: text,
+          assemblyText: attached ? body : null,
+          localExplanation: notes.isEmpty ? null : notes.join('\n'),
           startOffset: startOffset,
           endOffset: endOffset,
-          answerText: matchedAnswers[candidate.number],
+          answerText: matchedAnswers[candidate.number] ?? localAnswer,
           kind: kind,
           health: health,
           diagnostics: regionDiagnostics,

@@ -16,7 +16,8 @@ class MockRegionizer implements TextQuestionRegionizer {
       {this.overrideMaxQuestionNumberDetected = 0});
 
   @override
-  RegionizerResult split(String rawText, Map<int, String> matchedAnswers) {
+  RegionizerResult split(String rawText, Map<int, String> matchedAnswers,
+      {List<DocxLocalSection> localSections = const []}) {
     return RegionizerResult(mockedRegions, {
       'maxQuestionNumberDetected': overrideMaxQuestionNumberDetected > 0
           ? overrideMaxQuestionNumberDetected
@@ -33,7 +34,9 @@ class MockAnswerMatcher implements AnswerBlockMatcher {
 
   @override
   ({String answerBlockText, Map<int, String> answers, String questionBodyText})
-      splitAnswerBlock(String text) {
+      splitAnswerBlock(String text,
+          {List<DocxLocalSection>? localSections,
+          Map<int, String>? explanations}) {
     return (
       answerBlockText: '',
       answers: answers,
@@ -77,8 +80,81 @@ class RecordingDocxRepairService extends SingleQuestionRepairService {
   }
 }
 
+class _OutOfSourceRepair extends SingleQuestionRepairService {
+  final repairedNumbers = <int>[];
+
+  @override
+  Future<LocalAssemblyResult> repair({
+    required TextQuestionRegion region,
+    required LocalAssemblyResult localResult,
+    required bool requireAnswer,
+    required ExplanationRetentionMode explanationRetentionMode,
+  }) async {
+    repairedNumbers.add(region.number);
+    return LocalAssemblyResult(
+      question: {
+        ...localResult.question,
+        'standard_answer': 'D',
+        'explanation': '源外解析',
+        'raw_explanation': '源外解析原文',
+      },
+      diagnostics: localResult.diagnostics,
+      repairRecommended: false,
+      rejected: false,
+    );
+  }
+}
+
 void main() {
   group('DocxTextFirstParseService Strict Quality Gates', () {
+    test('有权修复题目结构时仍保留来源答案、空答和按原策略展示的解析', () async {
+      const stems = ['甲题？', '乙题？', '丙题？'];
+      const options = ['A. 合成甲项', 'B. 合成乙项', 'C. 合成丙项', 'D. 合成丁项'];
+      final source = [
+        for (final (index, stem) in stems.indexed) ...[
+          '${index + 1}. $stem',
+          ...options,
+        ],
+        '参考答案',
+        '1. A',
+        '解析',
+        '2. 示例原文写作“答案：B”；验算值为2.5。',
+        '1. 逐项核对。',
+      ].join('\n');
+
+      for (final mode in ExplanationRetentionMode.values) {
+        final repair = _OutOfSourceRepair();
+        final service = DocxTextFirstParseService(
+          repairService: repair,
+          importPreferencesLoader: () async => const ImportAdvancedPreferences(
+            aiRepairEnabled: true,
+            autoRepairQuestionStructureEnabled: true,
+          ),
+        );
+        final result = await service.parseDocxText(
+          rawText: source,
+          sourceName: 'synthetic.docx',
+          explanationRetentionMode: mode,
+        );
+
+        expect(result.blocked, isFalse);
+        expect(repair.repairedNumbers, [1, 2, 3]);
+        expect(result.questions.map((q) => q['q_num']), ['1', '2', '3']);
+        expect(result.questions.map((q) => q['content']), stems);
+        expect(result.questions.map((q) => q['options']),
+            [options, options, options]);
+        expect(
+            result.questions.map((q) => q['standard_answer']), ['A', '', '']);
+        const raw = ['逐项核对。', '示例原文写作“答案：B”；验算值为2.5。', null];
+        expect(result.questions.map((q) => q['raw_explanation']), raw);
+        expect(
+            result.questions.map((q) => q['explanation']),
+            mode == ExplanationRetentionMode.subjectiveOnly
+                ? ['', '', '']
+                : [raw[0], raw[1], '']);
+      }
+    });
+
     test('structural repair obeys the shared preference gate', () async {
       final region = TextQuestionRegion(
         number: 1,

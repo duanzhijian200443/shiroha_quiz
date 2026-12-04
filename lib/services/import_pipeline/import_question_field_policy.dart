@@ -12,6 +12,9 @@ enum ExplanationRetentionMode {
   allQuestionTypes,
 }
 
+/// New DOCX rows whose answer and explanation are owned by source sections.
+const docxSectionFieldsV1Key = '_docxSectionFieldsV1';
+
 ExplanationRetentionMode parseExplanationRetentionMode(Object? value) {
   final name = value?.toString();
   for (final mode in ExplanationRetentionMode.values) {

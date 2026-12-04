@@ -2,11 +2,15 @@ import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:shiroha_quiz/core/database/database_helper.dart';
 import 'package:shiroha_quiz/data/models/question_draft.dart';
+import 'package:shiroha_quiz/data/repositories/import_task_repository.dart';
+import 'package:shiroha_quiz/services/import_pipeline/import_question_field_policy.dart';
 import 'package:shiroha_quiz/services/import_pipeline/subjective_answer_distillation_service.dart';
 import 'package:shiroha_quiz/services/import_review/import_review_filter.dart';
 import 'package:shiroha_quiz/services/task_manager.dart';
 import 'package:shiroha_quiz/ui/import_review/import_review_controller.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 /// Controller-level regressions for the presentation split (ARCH-DEBT-02).
 ///
@@ -111,6 +115,95 @@ void main() {
 
   setUp(() {
     SharedPreferences.setMockInitialValues({});
+  });
+
+  test(
+      'sectioned DOCX keeps explanation-only rows unanswered across Review drafts',
+      () async {
+    sqfliteFfiInit();
+    databaseFactory = databaseFactoryFfiNoIsolate;
+    await DatabaseHelper.instance.openPathForTesting(inMemoryDatabasePath);
+    addTearDown(DatabaseHelper.resetRuntimeProfileForTesting);
+    const taskId = 'mixed-review';
+    const explanation = 'Calculation. 答案为：42';
+    const edited = 'Revised calculation.\n因此 x=9';
+    final repository = ImportTaskRepository();
+    final questions = [
+      for (var number = 1; number <= 4; number++)
+        {
+          ..._subjectiveQuestion(number),
+          'explanation': explanation,
+          'raw_explanation': explanation,
+          if (number == 2 || number == 4) docxSectionFieldsV1Key: true,
+        },
+    ];
+    await repository.saveImportTask(ImportTask(
+      id: taskId,
+      title: 'Synthetic mixed review',
+      status: TaskStatus.pendingReview,
+      parsedData: questions,
+      diagnostics: const {
+        TaskManager.keyImportStorageRoute: 'legacyV1',
+        documentImportEntryMarkerKey: documentImportEntryMarkerValue,
+      },
+    ).toMap());
+
+    Future<TaskManager> loadManager() async {
+      final manager = TaskManager.forTesting(
+        loadTasks: repository.getAllImportTasks,
+        saveReviewDraftCas: repository.saveReviewDraftCas,
+      );
+      await manager.ready;
+      return manager;
+    }
+
+    ImportReviewController openReview(TaskManager manager) {
+      final task = manager.tasks.single;
+      final controller = ImportReviewController(
+        parsedQuestions: task.parsedData!,
+        taskId: task.id,
+        diagnostics: task.diagnostics,
+        taskManager: manager,
+        effects: _RecordingEffects().build(),
+      );
+      addTearDown(controller.dispose);
+      controller.initialize();
+      return controller;
+    }
+
+    final manager = await loadManager();
+    final first = openReview(manager);
+    expect(first.state.allItems.map((item) => item.draft.standardAnswer),
+        ['42', '', '42', '']);
+    expect(first.filterCounts[ImportReviewFilter.missingAnswer], 2);
+    first.removeReviewItem(first.state.allItems.first);
+    first.saveManualExplanationEdit(first.state.allItems.first, edited);
+    final save = await first.persistReviewDraft();
+    expect(save?.saved, isTrue);
+
+    // Apply an accepted correction through the same per-item draft CAS as
+    // Review. A subsequent open must keep the user's chosen answer.
+    final last = manager.tasks.single.parsedData!.last;
+    final correction = await manager.mergeReviewDraftRepair(
+      taskId,
+      reviewItemId: last[TaskManager.keyReviewItemId] as String,
+      expectedRevision: save!.durableRevision!,
+      content: last['content'] as String,
+      options: const [],
+      standardAnswer: 'Reviewer answer',
+      explanation: explanation,
+    );
+    expect(correction.saved, isTrue);
+
+    final restored = await loadManager();
+    final rows = restored.tasks.single.parsedData!;
+    expect(rows.map((row) => row['q_num']), [2, 3, 4]);
+    expect(rows.map((row) => row[docxSectionFieldsV1Key]), [true, null, true]);
+    final reopened = openReview(restored);
+    expect(reopened.state.allItems.map((item) => item.draft.standardAnswer),
+        ['', '42', 'Reviewer answer']);
+    expect(reopened.state.allItems.first.draft.explanation, edited);
+    expect(reopened.filterCounts[ImportReviewFilter.missingAnswer], 1);
   });
 
   test('filter and sort transitions republish the visible projection', () {
