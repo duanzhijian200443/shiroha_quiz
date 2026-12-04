@@ -5,10 +5,15 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:shiroha_quiz/application/backup/backup_contracts.dart';
 import 'package:shiroha_quiz/application/backup/backup_restore_coordinator.dart';
 import 'package:shiroha_quiz/application/backup/backup_restore_gate.dart';
+import 'package:shiroha_quiz/application/import/snapshot_import.dart';
 import 'package:shiroha_quiz/domain/backup/backup_failure.dart';
 import 'package:shiroha_quiz/domain/backup/backup_manifest.dart';
 import 'package:shiroha_quiz/domain/backup/backup_values.dart';
+import 'package:shiroha_quiz/ui/dependencies/snapshot_import_scope.dart';
+import 'package:shiroha_quiz/ui/import_review/snapshot_import_screen.dart';
 import 'package:shiroha_quiz/ui/pages/backup/backup_restore_screen.dart';
+
+final class _SnapshotImport extends Fake implements SnapshotImport {}
 
 final class _ScreenOperations implements BackupRestoreOperations {
   PreparedRestoreState? prepared;
@@ -177,6 +182,7 @@ void main() {
         operations: ops, createDirectoryExport: () => target);
     await tester.pumpWidget(_screen(coordinator));
     final fresh = find.byKey(const ValueKey('backup-export-button'));
+    expect(find.text('在本机生成新的完整备份'), findsOneWidget);
     await tester.tap(fresh);
     await tester.tap(fresh);
     expect(coordinator.isBusy, isTrue);
@@ -184,6 +190,9 @@ void main() {
     await tester.pumpAndSettle();
     expect(ops.exportCalls, 1);
     expect(target.picks, 0);
+    expect(find.textContaining('完整副本已保存在本机'), findsOneWidget);
+    expect(find.text('选择目录导出此备份'), findsOneWidget);
+    expect(find.textContaining('外部导出已确认'), findsNothing);
 
     target = _DirectorySelection(disk);
     final old = find.byKey(const ValueKey('deliver-copy1'));
@@ -204,6 +213,7 @@ void main() {
     target.selection.complete(true);
     await tester.pumpAndSettle();
     expect(find.text('另选目录重试导出'), findsOneWidget);
+    expect(find.textContaining('完整副本已保留，请先检查上次所选目录'), findsOneWidget);
     expect(find.textContaining('外部导出已确认'), findsNothing);
     await tester
         .pumpWidget(_screen(coordinator, key: const ValueKey('reopened')));
@@ -294,7 +304,9 @@ void main() {
       onRollbackFailed: BackupMaintenanceScreen.show,
     );
     await tester.pumpWidget(_screen(coordinator));
-    await tester.tap(find.text('开始恢复'));
+    await tester.ensureVisible(find.text('开始恢复完整备份'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('开始恢复完整备份'));
     await tester.pumpAndSettle();
     expect(find.byType(BackupMaintenanceScreen), findsOneWidget);
     expect(find.text('诊断编号：OBS-2222-2222'), findsOneWidget);
@@ -310,10 +322,10 @@ void main() {
 
     await tester.pumpWidget(_screen(coordinator));
     expect(find.text('备份与数据管理'), findsOneWidget);
-    expect(find.text('Shiroha 全量备份'), findsOneWidget);
-    expect(find.text('备份全部本地学习数据与设置'), findsOneWidget);
-    expect(find.text('导出全量备份 (.shiroha)'), findsOneWidget);
-    expect(find.text('开始恢复'), findsOneWidget);
+    expect(find.text('Shiroha 完整备份'), findsOneWidget);
+    expect(find.textContaining('已保存的练习进度'), findsOneWidget);
+    expect(find.text('导出完整备份 (.shiroha)'), findsOneWidget);
+    expect(find.text('开始恢复完整备份'), findsOneWidget);
     expect(find.text('验证并准备恢复'), findsNothing);
     expect(find.text('数据版本：'), findsOneWidget);
     expect(operations.prepareCalls, 0);
@@ -324,7 +336,7 @@ void main() {
     expect(operations.inspectCalls, 0);
 
     await tester.pumpWidget(_screen(coordinator, key: const ValueKey('new')));
-    expect(find.text('开始恢复'), findsOneWidget);
+    expect(find.text('开始恢复完整备份'), findsOneWidget);
     expect(find.text('验证并准备恢复'), findsNothing);
     expect(operations.prepareCalls, 0);
     final recreatedPicker = tester.widget<TextButton>(
@@ -333,7 +345,9 @@ void main() {
     expect(recreatedPicker.onPressed, isNull);
     expect(operations.inspectCalls, 0);
 
-    await tester.tap(find.text('开始恢复'));
+    await tester.ensureVisible(find.text('开始恢复完整备份'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('开始恢复完整备份'));
     await tester.pumpAndSettle();
     expect(operations.commitCalls, 1);
   });
@@ -344,12 +358,14 @@ void main() {
     final coordinator = BackupRestoreCoordinator(operations: operations);
 
     await tester.pumpWidget(_screen(coordinator));
+    await tester.ensureVisible(find.text('取消'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('取消'));
     await tester.pumpAndSettle();
 
     expect(operations.cancelCalls, 1);
     expect(operations.preparedRestore, isNull);
-    expect(find.text('开始恢复'), findsNothing);
+    expect(find.text('开始恢复完整备份'), findsNothing);
     expect(find.text('验证并准备恢复'), findsNothing);
 
     final picker = tester.widget<TextButton>(
@@ -358,13 +374,17 @@ void main() {
     expect(picker.onPressed, isNotNull);
 
     await tester.pumpWidget(_screen(coordinator, key: const ValueKey('idle')));
-    expect(find.text('开始恢复'), findsNothing);
+    expect(find.text('开始恢复完整备份'), findsNothing);
     expect(find.text('验证并准备恢复'), findsNothing);
   });
 
   testWidgets('keeps one backup structure across light and dark themes', (
     WidgetTester tester,
   ) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(320, 640);
+    addTearDown(tester.view.reset);
+    final snapshot = _SnapshotImport();
     for (final brightness in <Brightness>[
       Brightness.light,
       Brightness.dark,
@@ -380,18 +400,21 @@ void main() {
       );
 
       await tester.pumpWidget(
-        _screen(
-          coordinator,
-          key: ValueKey<Brightness>(brightness),
-          theme: theme,
+        SnapshotImportScope(
+          service: snapshot,
+          child: _screen(coordinator, key: ValueKey(brightness), theme: theme),
         ),
       );
 
-      expect(find.text('全量备份与迁移'), findsOneWidget);
-      expect(find.text('从备份恢复'), findsOneWidget);
-      expect(find.text('导出全量备份 (.shiroha)'), findsOneWidget);
+      expect(find.text('完整备份与恢复'), findsOneWidget);
+      expect(find.textContaining('资料库中的 PDF、图片等原文件'), findsOneWidget);
+      expect(find.textContaining('API 密钥、外部访问授权'), findsOneWidget);
+      expect(find.textContaining('不支持单独恢复一个或多个题库'), findsOneWidget);
+      expect(find.text('恢复完整备份'), findsOneWidget);
+      expect(find.text('导出完整备份 (.shiroha)'), findsOneWidget);
       expect(find.text('导入结构化题目包'), findsOneWidget);
-      expect(find.text('.shiroha-content'), findsOneWidget);
+      expect(find.text('题目内容导入'), findsOneWidget);
+      expect(find.textContaining('.shiroha-content 题目包，校对确认后'), findsOneWidget);
       expect(
         find.byKey(
           const ValueKey<String>('structured-question-snapshot-import'),
@@ -407,6 +430,18 @@ void main() {
         find.byKey(const ValueKey<String>('clear-all-data-unavailable')),
         findsOneWidget,
       );
+      final entry =
+          find.byKey(const ValueKey('structured-question-snapshot-import'));
+      await tester.ensureVisible(entry);
+      await tester.tap(entry);
+      await tester.pumpAndSettle();
+      expect(
+          tester
+              .widget<SnapshotImportScreen>(find.byType(SnapshotImportScreen))
+              .service,
+          same(snapshot));
+      await tester.pageBack();
+      await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
     }
   });
