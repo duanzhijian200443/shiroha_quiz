@@ -112,9 +112,13 @@ visual placeholder require manual judgement. The same rule applies to either
 the stem or reference for text AI. Revealing a legacy subjective answer uses
 the existing renderer for its images and formulas. A stored placeholder remains
 visible when it is the only reference available. An absent or incomparable key,
-partial verdict or AI failure requires an explicit user decision. The user may
-correct either local or AI judgements before confirming. Blank or skipped items
-produce no attempt, review log or scheduling update.
+partial verdict or AI failure requires an explicit user decision. After reveal,
+Smart offers text AI for an eligible text answer with no final decision only
+when its stored verdict is `none` or `failed`. For a partial text verdict or
+an uncertain photo, the user decides correctness before confirming and
+continuing. The user may correct either local or AI judgements before
+confirming. Blank or skipped items produce no attempt, review log or
+scheduling update.
 
 Next confirms final correctness and applies Good (3) for correct or Again (1)
 for incorrect by default. Optional manual rating exposes all four existing
