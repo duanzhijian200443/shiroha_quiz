@@ -1,3 +1,4 @@
+import '../../application/parsed_artifacts/current_artifact_read_admission.dart';
 import '../../application/parsed_artifacts/parsed_artifact_ports.dart';
 import '../../core/database/database_helper.dart';
 import '../../core/database/sqflite_runtime.dart';
@@ -25,7 +26,15 @@ class ParsedArtifactRepository implements ParsedArtifactRepositoryPort {
   Future<ParsedArtifactMetadata?> findCurrentByFileId(String fileId) async {
     try {
       _validateFileId(fileId);
-      final db = await _databaseHelper.database;
+      final db = CurrentArtifactReadAdmission.isScoped
+          ? _databaseHelper.alreadyOpenDatabase
+          : await _databaseHelper.database;
+      if (db == null) {
+        throw const ParsedArtifactRepositoryException(
+          ParsedArtifactRepositoryFailure.unavailable,
+        );
+      }
+      CurrentArtifactReadAdmission.check();
       final rows = await db.query(
         _artifactsTable,
         where: 'file_id = ?',

@@ -88,7 +88,7 @@ Today refresh — unified dashboard + independent ordinary pools + singleton-pla
 Today deferred — new statistics, multiple plans and full plan management
 RAG1-P0 through RAG1-CL — COMPLETE
 RAG-1 Lexical Retrieval — COMPLETE
-RAG-2 Semantic Embedding — DEFERRED
+RAG-2 offline semantic ranking — implemented with an injected encoder; production activation deferred
 RAG-3 Hybrid Retrieval / Rerank — DEFERRED
 SPL-1-P0 StudyPlan Agent Tool v0 contract freeze — COMPLETE
 SPL-1-D0 Domain + transient draft + planning/candidate read seams — COMPLETE
@@ -973,7 +973,8 @@ context, but they do not change implementation status by themselves.
 | **ANSWER-COMP-CL** | COMPLETE | Answer Completion v0 — CLOSED / FROZEN. Current runtime is v28; the focused contract and repository architecture agree on durable grouping, import ownership, query consistency and existing P6/P7 activation. No typed-admission R1, stable bank ID, batch AI or RAG-2 activation. |
 | **TYPED-ADMISSION-R1** | PLANNED / HARDENING | `OcrTypedCandidateGate` remains batch-wide all-or-nothing. A future bounded refactor may reduce one question's structural-admission failure blast radius without weakening fail-closed semantics. |
 | **HOME-TRAINING-V3** | PARTIAL | Frozen contract `SHIROHA-HOME-TRAINING-IPF-V3` lives at `docs/product/home-training-v3.md`. P0–P4b and B1–B4 are merged; accepted AR-R5A advances the global runtime to v32 without changing the v31 ImportTask event contract. PR #230 (B2), #232 (B3/I1) and #234 (B4/I2) are historical merged deliveries. B5 implements P10a/P10b/I3: facade-backed TaskCenter UI, shared production query/command/retry injection, safe Home badge and exact-target review/file-selection bridges. CP3 composition is implemented; acceptance requires final-head/current-target CI and independent Reviewer evidence. B6 removes PlanConfigScreen and its default route from the bank-scoped compatibility card. CP4, including real-device visual acceptance, remains pending. No persistent task-package completion markers are required. Normal delegated handoffs stay in active context; explicit Automation may keep non-authoritative PR-body resume state. Exact execution history is Git/PR/CI/Reviewer. StudyPlan remains the single global ActiveStudyPlan, independent of TrainingContent. |
-| **RAG-2 / RAG-3** | DEFERRED | RAG-1 local lexical retrieval is COMPLETE. Semantic embeddings and hybrid/rerank retrieval remain separately deferred. |
+| **RAG-2** | OFFLINE CORE | Explicit semantic search over current F1 chunks with an injected encoder. Product retrieval defaults to RAG-1. A real encoder and persistent semantic index are deferred. |
+| **RAG-3** | DEFERRED | Hybrid retrieval and reranking. |
 
 Status rules:
 
@@ -1029,7 +1030,8 @@ The goal is expansion around the typed core, not another repository-wide refacto
 | **P6** | Supplemental-answer matching | Produce supplemental `AnswerCandidate` values from files; do not invent a new write path | preferably unchanged |
 | **P7** | AI answer candidates | Produce AI `AnswerCandidate` values; confirmation uses the same answer command boundary | unchanged |
 | **RAG-1** | Local lexical retrieval | verified F1 chunks, v21 FTS5 cache, Application seam, transient Agent egress grant | additive v21 |
-| **RAG-2/3** | Semantic and hybrid retrieval | embeddings, hybrid retrieval, rerank | deferred |
+| **RAG-2** | Offline semantic retrieval | Invocation-local exact ranking and verified lexical fallback | unchanged |
+| **RAG-3** | Hybrid retrieval | hybrid ranking and reranking | deferred |
 | **Future** | Platform/ecosystem expansion | Windows workbench, HarmonyOS, LAN/sync, MCP v1+ | later |
 
 F1 is intentionally not a hard prerequisite for J0. F0 can establish original-file identity/storage first; deeper artifact persistence is introduced when a concrete use case (reparse, P6, Agent file analysis or RAG) requires it.

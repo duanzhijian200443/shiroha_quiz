@@ -4,14 +4,23 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:shiroha_quiz/application/agent/agent_retrieval_tool.dart';
+import 'package:shiroha_quiz/application/conversations/conversation_service.dart';
+import 'package:shiroha_quiz/application/parsed_artifacts/parsed_artifact_lifecycle.dart';
 import 'package:shiroha_quiz/application/retrieval/retrieval.dart';
-import 'package:shiroha_quiz/application/retrieval/retrieval_ports.dart';
+import 'package:shiroha_quiz/application/retrieval/retrieval_scope_resolver.dart';
 import 'package:shiroha_quiz/application/retrieval/retrieval_service.dart';
+import 'package:shiroha_quiz/application/retrieval/semantic_retrieval_service.dart';
 import 'package:shiroha_quiz/core/database/database_helper.dart';
+import 'package:shiroha_quiz/data/repositories/conversation_repository.dart';
 import 'package:shiroha_quiz/data/repositories/library_file_repository.dart';
 import 'package:shiroha_quiz/data/repositories/parsed_artifact_repository.dart';
+import 'package:shiroha_quiz/data/repositories/project_repository.dart';
 import 'package:shiroha_quiz/data/repositories/retrieval_index_repository.dart';
+import 'package:shiroha_quiz/data/repositories/semantic_scope_resolver.dart';
 import 'package:shiroha_quiz/domain/assets/library_file.dart';
+import 'package:shiroha_quiz/domain/conversations/conversation.dart';
+import 'package:shiroha_quiz/domain/projects/project.dart';
+import 'package:shiroha_quiz/domain/retrieval/retrieval_chunk.dart';
 import 'package:shiroha_quiz/services/file_library/managed_artifact_storage_adapter.dart';
 import 'package:shiroha_quiz/services/file_library/managed_file_storage_adapter.dart';
 import 'package:shiroha_quiz/services/parsed_artifacts/deterministic_parsed_artifact_generation_adapter.dart';
@@ -21,6 +30,8 @@ import 'package:shiroha_quiz/services/retrieval/parsed_artifact_retrieval_source
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import 'lexical_quality_baseline.dart';
+import 'lexical_quality_fixture.dart';
+import 'semantic_quality_baseline.dart';
 
 const _hiddenFact = '今天的隐藏数字是 59271';
 
@@ -32,6 +43,12 @@ void main() {
   late ParsedArtifactRepository artifactRepository;
   late ManagedFileStorageAdapter originalStorage;
   late RetrievalService retrievalService;
+  late ParsedArtifactLifecycleService lifecycle;
+  late _CurrentReadsOnly readOnly;
+  late SqliteProjectRepository projects;
+  late ConversationService conversations;
+  late ApplicationRetrievalScopeResolver resolver;
+  late SqliteRetrievalIndexRepository index;
 
   setUpAll(() {
     sqfliteFfiInit();
@@ -44,7 +61,7 @@ void main() {
     libraryRepository = LibraryFileRepository();
     artifactRepository = ParsedArtifactRepository();
     originalStorage = ManagedFileStorageAdapter(managedRoot: tempDir);
-    final lifecycle = ParsedArtifactLifecycleService(
+    lifecycle = ParsedArtifactLifecycleService(
       libraryFileRepository: libraryRepository,
       artifactRepository: artifactRepository,
       artifactStorage: ManagedArtifactStorageAdapter(managedRoot: tempDir),
@@ -52,13 +69,22 @@ void main() {
         managedFileStorage: originalStorage,
       ),
     );
+    readOnly = _CurrentReadsOnly(lifecycle);
+    projects = SqliteProjectRepository();
+    conversations = ConversationService(
+        repository: SqliteConversationRepository(),
+        conversationIdFactory: () => 'fixture-conversation',
+        messageIdFactory: () => 'fixture-message');
+    resolver = ApplicationRetrievalScopeResolver(
+        projectRepository: projects, conversationService: conversations);
+    index = SqliteRetrievalIndexRepository();
     retrievalService = RetrievalService(
-      scopeResolver: _FilesScope(),
+      scopeResolver: resolver,
       artifactSource: ParsedArtifactRetrievalSource(
         lifecycle: lifecycle,
         metadata: artifactRepository,
       ),
-      index: SqliteRetrievalIndexRepository(),
+      index: index,
       chunker: const DeterministicSourceChunker(),
     );
   });
@@ -68,22 +94,217 @@ void main() {
     if (await tempDir.exists()) await tempDir.delete(recursive: true);
   });
 
+  Future<void> ingestMarkdown(String fileId, String markdown) => _ingestBytes(
+      tempDir: tempDir,
+      storage: originalStorage,
+      libraryRepository: libraryRepository,
+      fileId: fileId,
+      displayName: '$fileId.md',
+      mimeType: 'text/markdown',
+      storageKey: originalStorage.allocateStorageKey(fileId),
+      bytes: utf8.encode(markdown));
+
+  Future<ParsedArtifactSnapshot> seed(String id) async {
+    final result = await lifecycle.ensureParsedArtifact(
+        fileId: id,
+        options: const ParsedArtifactParseOptions(
+            routeSelection: ParsedArtifactRouteSelection.markdown));
+    expect(result.outcome, ParsedArtifactLifecycleOutcome.published);
+    return result.snapshot;
+  }
+
+  SemanticRetrievalService semanticService(
+      {CorpusFixtureEncoder? encoder,
+      SemanticLimits limits = const SemanticLimits()}) {
+    return SemanticRetrievalService(
+        scopeResolver: SqliteSemanticScopeResolver(),
+        source: F1SemanticArtifactSource(
+            lifecycle: readOnly,
+            metadata: artifactRepository,
+            // This fixture exclusively owns all files. Injected writes settle
+            // inside the encoder, before the next F1 verification starts.
+            guardSources: (_) => () {}),
+        chunker: const DeterministicSourceChunker(),
+        authority: _FixtureAuthority(allowRemote: encoder?.remote ?? false),
+        encoder: encoder,
+        fallbackIndex: index,
+        limits: limits);
+  }
+
   test('offline Chinese and mixed-language lexical quality baseline', () async {
     expect(await _indexBuildCount(), 0);
     await checkLexicalQualityBaseline(
       retrieval: retrievalService,
-      ingest: (fileId, markdown) => _ingestBytes(
-        tempDir: tempDir,
-        storage: originalStorage,
-        libraryRepository: libraryRepository,
-        fileId: fileId,
-        displayName: '$fileId.md',
-        mimeType: 'text/markdown',
-        storageKey: originalStorage.allocateStorageKey(fileId),
-        bytes: utf8.encode(markdown),
-      ),
+      ingest: ingestMarkdown,
     );
   });
+
+  test(
+      'offline semantic fixture and lexical retrieval share the labeled F1 corpus',
+      () async {
+    final chunks = <RetrievalChunk>[];
+    final ids = lexicalCorpus.keys.toList()..sort();
+    for (final id in ids) {
+      await ingestMarkdown(id, lexicalCorpus[id]!);
+      final document = await seed(id);
+      chunks.addAll(const DeterministicSourceChunker()
+          .project(
+              fileId: id,
+              artifactId: document.artifact.artifactId,
+              revision: document.artifact.revision,
+              document: document.sourceDocument)
+          .chunks);
+    }
+    expect(chunks, hasLength(22));
+    final encoder = CorpusFixtureEncoder();
+    final semantic = semanticService(encoder: encoder);
+    await checkSemanticQualityBaseline(
+        lexical: retrievalService,
+        semantic: semantic,
+        encoder: encoder,
+        chunks: chunks);
+
+    await projects.createProject(Project(
+        projectId: 'fixture-project',
+        displayName: 'Fixture',
+        createdAt: DateTime.utc(2026, 8, 14)));
+    for (final id in ['catalog', 'cache']) {
+      await projects.attachFile(projectId: 'fixture-project', fileId: id);
+    }
+    await conversations.startWithUserMessage(
+        scope: ConversationScope.global(),
+        content: 'fixture',
+        fileIds: ['weather', 'motion']);
+    for (final (scope, members) in <(RetrievalScopeRequest, List<String>)>[
+      (const RetrievalProjectScope('fixture-project'), ['cache', 'catalog']),
+      (
+        const RetrievalConversationAttachmentsScope('fixture-conversation'),
+        ['motion', 'weather']
+      ),
+    ]) {
+      encoder.documents.clear();
+      final result = await semantic.search(
+          scope: scope,
+          query: 'LRU 淘汰',
+          limit: 20,
+          space: corpusFixtureSpace,
+          request: SemanticRequest());
+      final admitted = chunks.where((c) => members.contains(c.fileId)).toList();
+      expect(result.frozenScope.files.map((f) => f.fileId), members);
+      expect(result.hits.map((h) => h.chunk.chunkId),
+          unorderedEquals(admitted.map((c) => c.chunkId)));
+      expect(encoder.documents.length, admitted.length);
+      for (final (i, chunk) in admitted.indexed) {
+        expect(encoder.documents[i] == chunk.content, isTrue);
+      }
+    }
+    expect(readOnly.otherCalls, 0);
+  });
+
+  test('lexical fallback uses verified generations and never starts the parser',
+      () async {
+    const id = 'cache';
+    await ingestMarkdown(id, lexicalCorpus[id]!);
+    final scope = RetrievalFilesScope([id]);
+    Future<SemanticSearchResult> search(SemanticRetrievalService service) =>
+        service.search(
+            scope: scope,
+            query: 'LRU 淘汰',
+            limit: 3,
+            space: corpusFixtureSpace,
+            request: SemanticRequest(),
+            allowLexicalFallback: true);
+    final missing = throwsA(isA<SemanticException>()
+        .having((e) => e.failure, 'failure', SemanticFailure.artifactMissing));
+    await expectLater(search(semanticService()), missing);
+    expect(await artifactRepository.readRevisionHead(id), 0);
+    expect(await _indexBuildCount(), 0);
+
+    final document = await seed(id);
+    await expectLater(
+        search(semanticService()),
+        throwsA(isA<SemanticException>().having(
+            (e) => e.failure, 'failure', SemanticFailure.fallbackUnverified)));
+    expect(await _indexBuildCount(), 0);
+    final local = await retrievalService.retrieve(
+        scope: scope, query: 'LRU 淘汰', limit: 3);
+    final fallback = await search(semanticService());
+    expect(fallback.strategy, SemanticEffectiveStrategy.lexicalV1);
+    expect(fallback.fallbackReason, SemanticFailure.embeddingUnavailable);
+    expect(fallback.hits, isNotEmpty);
+    expect(
+        fallback.hits
+            .map((h) => (h.chunk.chunkId, h.lexicalScore, h.embeddingScore)),
+        local.rankedHits
+            .map((h) => (h.chunkId, h.lexicalScore, h.embeddingScore)));
+
+    // The encoder settles its temporary error after the source disappears,
+    // while the managed original remains parseable.
+    final encoder = CorpusFixtureEncoder(afterDocumentBatch: () async {
+      await lifecycle.removeCurrentArtifact(
+          fileId: id, expectedRevision: document.artifact.revision);
+      throw const SemanticException(
+          SemanticFailure.embeddingTemporarilyUnavailable);
+    });
+    await expectLater(search(semanticService(encoder: encoder)), missing);
+    expect(encoder.documentBatches, 1);
+    expect(encoder.queries, isEmpty);
+    expect(await artifactRepository.findCurrentByFileId(id), isNull);
+    expect(await artifactRepository.readRevisionHead(id),
+        document.artifact.revision);
+    expect(readOnly.otherCalls, 0);
+  });
+
+  for (final batchSize in [1, 16]) {
+    final nextSend = batchSize == 1 ? 'the second document batch' : 'the query';
+    test('same-tuple F1 sidecar corruption blocks $nextSend', () async {
+      for (final id in ['cache', 'weather']) {
+        await ingestMarkdown(id, lexicalCorpus[id]!);
+      }
+      final scope = RetrievalFilesScope(['weather', 'cache']);
+      final warmLexical =
+          await retrievalService.retrieve(scope: scope, query: 'LRU');
+      expect(warmLexical.rankedHits, isNotEmpty);
+      final before = (await artifactRepository.findCurrentByFileId('weather'))!;
+      final sidecar = File(p.join(tempDir.path, before.storageKey));
+      final db = await DatabaseHelper.instance.database;
+      final heads = await db.query('retrieval_index_heads', orderBy: 'file_id');
+      expect(heads, hasLength(2));
+
+      var corrupted = false, released = 0;
+      final encoder = CorpusFixtureEncoder(
+          remote: true,
+          afterDocumentBatch: () async {
+            if (corrupted) return;
+            corrupted = true;
+            final bytes = await sidecar.readAsBytes();
+            bytes[bytes.length ~/ 2] ^= 1;
+            await sidecar.writeAsBytes(bytes, flush: true);
+          });
+      final service = semanticService(
+          encoder: encoder, limits: SemanticLimits(batchSize: batchSize));
+      await expectLater(
+          service.search(
+              scope: scope,
+              query: 'LRU',
+              space: corpusFixtureSpace,
+              request: SemanticRequest(),
+              allowLexicalFallback: true,
+              recipient: SemanticHitRecipient(
+                  id: 'fixture-receiver', receive: (_) => released++)),
+          throwsA(isA<SemanticException>().having(
+              (e) => e.failure, 'failure', SemanticFailure.artifactCorrupt)));
+      expect(corrupted, isTrue);
+      expect(await sidecar.length(), before.sizeBytes);
+      expect(await artifactRepository.findCurrentByFileId('weather'), before);
+      expect(
+          await db.query('retrieval_index_heads', orderBy: 'file_id'), heads);
+      expect(encoder.documentBatches, 1);
+      expect(encoder.queries, isEmpty);
+      expect(released, 0);
+      expect(readOnly.otherCalls, 0);
+    });
+  }
 
   test(
       'first retrieve provisions revision 1 from managed TXT bytes and the '
@@ -282,12 +503,48 @@ Future<int> _indexBuildCount() async {
   return rows.single['count']! as int;
 }
 
-final class _FilesScope implements RetrievalScopeResolverPort {
+final class _CurrentReadsOnly extends Fake
+    implements ParsedArtifactLifecyclePort {
+  _CurrentReadsOnly(this.lifecycle);
+  final ParsedArtifactLifecyclePort lifecycle;
+  int otherCalls = 0;
+
   @override
-  Future<List<String>> resolveFileIds(RetrievalScopeRequest scope) async {
-    return switch (scope) {
-      RetrievalFilesScope(:final fileIds) => fileIds,
-      _ => const <String>[],
-    };
+  Future<ParsedArtifactSnapshot> getCurrentArtifact(String fileId) =>
+      lifecycle.getCurrentArtifact(fileId);
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) {
+    otherCalls++;
+    return super.noSuchMethod(invocation);
+  }
+}
+
+final class _FixtureAuthority implements SemanticAuthority {
+  const _FixtureAuthority({required this.allowRemote});
+  final bool allowRemote;
+
+  @override
+  void checkSelection(SemanticRequest request, RetrievalScopeRequest scope,
+      EmbeddingSpace space) {
+    expect(space, corpusFixtureSpace);
+  }
+
+  @override
+  void checkScope(RetrievalScopeRequest scope, List<String> fileIds,
+      EmbeddingSpace space) {}
+
+  @override
+  void checkConsent(SemanticRequest request, EmbeddingRole role,
+      EmbeddingSpace space, RetrievalScopeSnapshot scope) {
+    expect(allowRemote, isTrue,
+        reason: 'Local encoding must not request transfer consent');
+    expect(space, corpusFixtureSpace);
+  }
+
+  @override
+  void checkRelease(
+      SemanticRequest request, String recipient, RetrievalScopeSnapshot scope) {
+    expect(recipient, 'fixture-receiver');
   }
 }

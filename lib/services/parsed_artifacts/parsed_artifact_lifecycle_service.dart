@@ -10,6 +10,7 @@ import 'package:uuid/uuid.dart';
 import '../../application/backup/backup_restore_gate.dart';
 import '../../application/content/content_asset_reclamation_reset.dart';
 import '../../application/file_library/file_library_ports.dart';
+import '../../application/parsed_artifacts/current_artifact_read_admission.dart';
 import '../../application/parsed_artifacts/parsed_artifact_lifecycle.dart';
 import '../../application/parsed_artifacts/parsed_artifact_ports.dart';
 import '../../application/retrieval/retrieval.dart';
@@ -121,8 +122,10 @@ final class ParsedArtifactLifecycleService
   Future<ParsedArtifactSnapshot> getCurrentArtifact(String fileId) async {
     try {
       _validateFileId(fileId);
+      CurrentArtifactReadAdmission.check();
       await _requireLibraryFile(fileId);
       final (metadata, sourceDocument) = await _loadVerifiedCurrent(fileId);
+      CurrentArtifactReadAdmission.check();
       return _snapshotFrom(metadata, sourceDocument);
     } on ParsedArtifactLifecycleException {
       rethrow;
@@ -312,6 +315,7 @@ final class ParsedArtifactLifecycleService
   Future<(ParsedArtifactMetadata, SourceDocument)> _loadVerifiedCurrent(
     String fileId,
   ) async {
+    CurrentArtifactReadAdmission.check();
     final fetched = await _artifactRepository.findCurrentByFileId(fileId);
     if (fetched == null) {
       throw const ParsedArtifactLifecycleException(
@@ -342,6 +346,7 @@ final class ParsedArtifactLifecycleService
       // The sidecar for the currently observed generation is missing.
       // Re-read the current metadata to distinguish the legal replacement
       // race from stable corruption.
+      CurrentArtifactReadAdmission.check();
       final latest = await _artifactRepository.findCurrentByFileId(fileId);
       if (latest == null) {
         // The current was removed while reading; a missing artifact is legal.
@@ -385,12 +390,14 @@ final class ParsedArtifactLifecycleService
       );
     }
     try {
+      CurrentArtifactReadAdmission.check();
       final read = await _artifactStorage.readArtifact(
         storageKey: metadata.storageKey,
         expectedSha256: metadata.payloadSha256,
         expectedSizeBytes: metadata.sizeBytes,
       );
       if (read == null) return null;
+      CurrentArtifactReadAdmission.check();
       final text = utf8.decode(read.bytes, allowMalformed: false);
       final json = jsonDecode(text);
       final payload = _payloadCodec.decode(json);

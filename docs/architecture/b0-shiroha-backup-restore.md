@@ -979,6 +979,12 @@ reached a maintenance/quiescent state where:
 - no Conversation move/delete/write exists;
 - no concurrent second backup/restore exists.
 
+Restore and startup recovery withdraw the current in-memory LIVE generation
+before waiting for admitted offline semantic requests. The request owner holds
+a lease until admitted work settles. Reopening creates a fresh generation even
+after byte-identical raw rollback. Terminal recovery failure keeps admission
+closed. [RAG-2 request lifetime](rag2-semantic-retrieval.md#request-close-and-b0-maintenance)
+
 If quiescent state cannot be reached, restore does not enter commit.
 
 Commit must use staging + rollback copy/swap:

@@ -627,6 +627,9 @@ CREATE TABLE IF NOT EXISTS parsed_artifacts (
 
   static DatabaseHelper get instance => _instance ??= DatabaseHelper._();
 
+  /// Borrow the App's current handle without starting an open or migration.
+  Database? get alreadyOpenDatabase => _database;
+
   Future<String> getProductionDatabasePath() async {
     if (_runtimeProfile == DatabaseRuntimeProfile.explicitFile &&
         _explicitFileDatabasePath != null) {

@@ -150,8 +150,6 @@ void main() {
     await expectLater(h.search(empty), fileFailure(ExternalReadFailure.denied));
     final page = await h.search(approved);
     expect(h.index.searched, ['file-a']);
-    expect(page.items, hasLength(1));
-    expect(page.items.single['content'], 'needle file-a');
     final artifact = (await h.metadata.findCurrentByFileId('file-a'))!;
     final build = (await h.s.h.db.query('retrieval_index_builds')).single;
     expect(build['file_id'], 'file-a');
@@ -163,6 +161,28 @@ void main() {
     final repeat = await h.search(approved);
     expect(repeat.executionEvidence!.effectKnown, isTrue);
     expect(repeat.executionEvidence!.derivedCacheWritten, isFalse);
+    expect(h.index.searched, ['file-a', 'file-a']);
+    for (final result in [page, repeat]) {
+      expect(result.toJson(), {
+        'items': [
+          {
+            'passageRef':
+                isA<String>().having((s) => s.isNotEmpty, 'set', true),
+            'content': 'needle file-a',
+            'contentKind': 'paragraph',
+            'locator': 'part:0/window:0',
+            'chunkOrdinal': 0,
+            'partOrdinal': 0,
+            'windowOrdinal': 0,
+            'pageNumber': 1,
+          }
+        ],
+        'nextCursor': null,
+        'hasMore': false,
+        'unsupportedExcluded': true,
+        'startsAtDocumentBeginning': false,
+      });
+    }
     await h.grant(scopes: [h.bank, h.file('file-a')]);
     final current = await h.context();
     expect(
@@ -233,16 +253,6 @@ void main() {
       () async {
     final context = await h.approved();
     final hit = (await h.search(context)).items.single;
-    expect(hit.keys.toSet(), {
-      'passageRef',
-      'content',
-      'contentKind',
-      'locator',
-      'chunkOrdinal',
-      'partOrdinal',
-      'windowOrdinal',
-      'pageNumber'
-    });
     var page = await h.passage(context, hit['passageRef'] as String);
     expect(page.startsAtDocumentBeginning, isTrue);
     expect(page.items, hasLength(8));

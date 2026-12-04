@@ -21,6 +21,7 @@ final class _FakeOperations implements BackupRestoreOperations {
   int commitCalls = 0;
   int exportCalls = 0;
   void Function()? duringExport;
+  Future<BackupStartupRecovery> Function()? duringStartup;
 
   @override
   PreparedRestoreState? get preparedRestore => null;
@@ -75,6 +76,7 @@ final class _FakeOperations implements BackupRestoreOperations {
 
   @override
   Future<BackupStartupRecovery> recoverStartupIfNeeded() async {
+    if (duringStartup case final recover?) return recover();
     return const BackupStartupRecovery(
       blocked: false,
       diagnosticId: 'OBS-2222-2222',
@@ -420,6 +422,42 @@ void main() {
     expect(BackupRestoreMutationGate.instance.isMaintenance, isFalse);
     expect(BackupRestoreMutationGate.instance.isExclusive, isFalse);
   });
+
+  for (final outcome in ['reopened', 'blocked', 'interrupted']) {
+    test('startup drains old LIVE and holds maintenance until $outcome',
+        () async {
+      final gate = BackupRestoreMutationGate.instance;
+      final original = gate.liveDataGeneration;
+      final lease = gate.acquireMutationLease();
+      final entered = Completer<void>();
+      final finish = Completer<void>();
+      final operations = _FakeOperations()
+        ..duringStartup = () async {
+          entered.complete();
+          await finish.future;
+          if (outcome == 'interrupted') throw StateError('fixture');
+          return BackupStartupRecovery(
+            blocked: outcome == 'blocked',
+            diagnosticId: 'OBS-2222-2222',
+          );
+        };
+      final recovery = BackupRestoreCoordinator(operations: operations)
+          .recoverStartupIfNeeded();
+      expect(gate.liveDataGeneration, isNull);
+      expect(entered.isCompleted, isFalse);
+      lease.release();
+      await entered.future;
+      expect(gate.liveDataGeneration, isNull);
+      final checked = outcome == 'interrupted'
+          ? expectLater(recovery, throwsStateError)
+          : expectLater(recovery, completion(isA<BackupStartupRecovery>()));
+      finish.complete();
+      await checked;
+      expect(gate.isExclusive, isFalse);
+      expect(gate.isMaintenance, outcome != 'reopened');
+      expect(gate.liveDataGeneration, isNot(same(original)));
+    });
+  }
 
   test('coordinator restore commit still waits for an active mutation',
       () async {

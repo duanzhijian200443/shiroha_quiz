@@ -4,6 +4,8 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
+import 'package:shiroha_quiz/application/file_library/file_library_ports.dart';
+import 'package:shiroha_quiz/application/parsed_artifacts/current_artifact_read_admission.dart';
 import 'package:shiroha_quiz/application/parsed_artifacts/parsed_artifact_lifecycle.dart';
 import 'package:shiroha_quiz/application/parsed_artifacts/parsed_artifact_ports.dart';
 import 'package:shiroha_quiz/application/content/content_asset_reclamation_reset.dart';
@@ -400,16 +402,31 @@ List<int> scriptedPayloadBytes(ParsedArtifactMetadata metadata) {
   );
 }
 
+final class _ScriptedLibraryRead extends Fake
+    implements LibraryFileRepositoryPort {
+  _ScriptedLibraryRead(this.beforeRead);
+  final Future<void> Function() beforeRead;
+
+  @override
+  Future<LibraryFile?> findById(String fileId) async {
+    await beforeRead();
+    return seededFile(fileId: fileId);
+  }
+}
+
 /// Scripts the sequence of current-metadata observations so the bounded
 /// replacement-race retry can be driven deterministically.
 class _ScriptedCurrentRepository implements ParsedArtifactRepositoryPort {
-  _ScriptedCurrentRepository(this.currentSequence);
+  _ScriptedCurrentRepository(this.currentSequence, {this.beforeRead});
 
   final List<ParsedArtifactMetadata?> currentSequence;
+  final Future<void> Function()? beforeRead;
   int reads = 0;
 
   @override
   Future<ParsedArtifactMetadata?> findCurrentByFileId(String fileId) async {
+    final pause = beforeRead;
+    if (pause != null) await pause();
     final index =
         reads < currentSequence.length ? reads : currentSequence.length - 1;
     reads++;
@@ -440,9 +457,10 @@ class _ScriptedCurrentRepository implements ParsedArtifactRepositoryPort {
 /// Scripted sidecar store: only keys present in [availableByKey] resolve;
 /// every other read reports a missing sidecar.
 class _ScriptedSidecarStorage implements ManagedArtifactStorage {
-  _ScriptedSidecarStorage(this.availableByKey);
+  _ScriptedSidecarStorage(this.availableByKey, {this.beforeRead});
 
   final Map<String, List<int>> availableByKey;
+  final Future<void> Function()? beforeRead;
 
   @override
   String allocateArtifactStorageKey(String artifactId) =>
@@ -462,6 +480,8 @@ class _ScriptedSidecarStorage implements ManagedArtifactStorage {
     String? expectedSha256,
     int? expectedSizeBytes,
   }) async {
+    final pause = beforeRead;
+    if (pause != null) await pause();
     final bytes = availableByKey[storageKey];
     if (bytes == null) return null;
     return ArtifactReadResult(
@@ -665,6 +685,34 @@ void main() {
   }
 
   group('getCurrentArtifact', () {
+    test('scoped reads borrow only the already-open App database', () async {
+      final database = DatabaseHelper.instance;
+      expect(database.alreadyOpenDatabase, isNull);
+      await expectLater(
+        CurrentArtifactReadAdmission.run(
+            () {}, () => currentArtifact('file-1')),
+        throwsA(isA<ParsedArtifactLifecycleException>()),
+      );
+      await expectLater(
+        CurrentArtifactReadAdmission.run(
+          () {},
+          () => artifactRepository.findCurrentByFileId('file-1'),
+        ),
+        throwsA(isA<ParsedArtifactRepositoryException>()),
+      );
+      expect(database.alreadyOpenDatabase, isNull);
+
+      await seedLibraryFile();
+      final published = await ensure();
+      final snapshot = await CurrentArtifactReadAdmission.run(
+        () {},
+        () => currentArtifact('file-1'),
+      );
+      expect(snapshot.artifact, published.snapshot.artifact);
+      expect(snapshot.sourceDocument.parts,
+          published.snapshot.sourceDocument.parts);
+    });
+
     test('missing LibraryFile is fileNotFound', () async {
       try {
         await currentArtifact('file-missing');
@@ -1838,6 +1886,58 @@ void main() {
         artifactStorage: storage,
         generationPort: generation,
       );
+    }
+
+    for (final entry in {
+      'library': ['library'],
+      'metadata': ['library', 'metadata'],
+      'sidecar miss': ['library', 'metadata', 'sidecar miss'],
+    }.entries) {
+      test('withdrawal drains ${entry.key} and starts no later F1 read',
+          () async {
+        final calls = <String>[];
+        final entered = Completer<void>();
+        final resume = Completer<void>();
+        Future<void> observe(String operation) async {
+          calls.add(operation);
+          if (operation == entry.key && !entered.isCompleted) {
+            entered.complete();
+            await resume.future;
+          }
+        }
+
+        final service = ParsedArtifactLifecycleService(
+          libraryFileRepository: _ScriptedLibraryRead(() => observe('library')),
+          artifactRepository: _ScriptedCurrentRepository(
+            [scriptedMetadata()],
+            beforeRead: () => observe('metadata'),
+          ),
+          artifactStorage: _ScriptedSidecarStorage(
+            {},
+            beforeRead: () => observe('sidecar miss'),
+          ),
+          generationPort: generation,
+        );
+        var live = true;
+        var settled = false;
+        final read = CurrentArtifactReadAdmission.run(
+          () {
+            if (!live) throw StateError('withdrawn');
+          },
+          () => service.getCurrentArtifact('file-1'),
+        ).whenComplete(() => settled = true);
+        final denied =
+            expectLater(read, throwsA(isA<ParsedArtifactLifecycleException>()));
+
+        await entered.future;
+        live = false;
+        await Future<void>.delayed(Duration.zero);
+        expect(settled, isFalse);
+        resume.complete();
+        await denied;
+        expect(settled, isTrue);
+        expect(calls, entry.value);
+      });
     }
 
     test('stable generation with missing sidecar is artifactCorrupt', () async {

@@ -321,6 +321,12 @@ observed revision while withholding the unreadable body. Healthy snapshots
 also support explicit reparse. A conflict requires a fresh observation and a
 new user action before another replacement attempt.
 
+RAG-2 may scope `getCurrentArtifact` to an active offline request. Its Data
+adapters use the already-open LIVE database. F1 checks admission before each
+subsequent lookup, retry, file open and read. A withdrawn read still joins
+admitted I/O and closes an acquired handle. Ordinary F1 callers retain their
+existing read and provisioning behavior.
+
 Safe outcomes:
 
 - `cacheHit`

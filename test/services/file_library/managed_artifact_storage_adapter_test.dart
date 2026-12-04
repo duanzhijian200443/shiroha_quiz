@@ -1,12 +1,73 @@
+import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
+import 'package:shiroha_quiz/application/parsed_artifacts/current_artifact_read_admission.dart';
 import 'package:shiroha_quiz/services/file_library/managed_artifact_storage.dart';
 import 'package:shiroha_quiz/services/file_library/managed_artifact_storage_adapter.dart';
 
 const String _payloadSha256 =
     'd0546103008cfd9b7d041387f5cc501d7824dc609a8029105836156abc234171';
+
+final class _PausedFile extends Fake implements File {
+  _PausedFile(this.pauseAt);
+
+  final String pauseAt;
+  final events = <String>[];
+  final paused = Completer<void>();
+  final resume = Completer<void>();
+  final closing = Completer<void>();
+  final finishClose = Completer<void>();
+
+  Future<void> record(String operation) async {
+    events.add(operation);
+    if (operation == pauseAt && !paused.isCompleted) {
+      paused.complete();
+      await resume.future;
+    }
+  }
+
+  @override
+  Future<bool> exists() async {
+    await record('exists');
+    return true;
+  }
+
+  @override
+  Future<RandomAccessFile> open({FileMode mode = FileMode.read}) async {
+    await record('open');
+    return _PausedHandle(this);
+  }
+
+  @override
+  Future<Uint8List> readAsBytes() async {
+    await record('readAsBytes');
+    return Uint8List(0);
+  }
+}
+
+final class _PausedHandle extends Fake implements RandomAccessFile {
+  _PausedHandle(this.file);
+  final _PausedFile file;
+  bool readOnce = false;
+
+  @override
+  Future<Uint8List> read(int count) async {
+    await file.record('read');
+    if (readOnce) return Uint8List(0);
+    readOnce = true;
+    return Uint8List.fromList([42]);
+  }
+
+  @override
+  Future<void> close() {
+    file.events.add('close');
+    file.closing.complete();
+    return file.finishClose.future;
+  }
+}
 
 void main() {
   late Directory tempDir;
@@ -24,6 +85,44 @@ void main() {
   List<int> payload() => '{"schemaVersion":1,"synthetic":true}'.codeUnits;
 
   group('ManagedArtifactStorageAdapter finalize and read', () {
+    for (final entry in {
+      'exists': ['exists'],
+      'open': ['exists', 'open', 'close'],
+      'read': ['exists', 'open', 'read', 'close'],
+    }.entries) {
+      test('withdrawal during ${entry.key} admits only owned close', () async {
+        final file = _PausedFile(entry.key);
+        var live = true;
+        var settled = false;
+        final read = CurrentArtifactReadAdmission.run(
+          () {
+            if (!live) throw StateError('withdrawn');
+          },
+          () => IOOverrides.runZoned(
+            () => adapter.readArtifact(storageKey: 'artifacts/fixture.json'),
+            createFile: (_) => file,
+          ),
+        ).whenComplete(() => settled = true);
+        final denied =
+            expectLater(read, throwsA(isA<ManagedArtifactStorageException>()));
+
+        await file.paused.future;
+        live = false;
+        await Future<void>.delayed(Duration.zero);
+        expect(settled, isFalse);
+        file.resume.complete();
+        if (entry.key != 'exists') {
+          await file.closing.future;
+          await Future<void>.delayed(Duration.zero);
+          expect(settled, isFalse);
+          file.finishClose.complete();
+        }
+        await denied;
+        expect(file.events, entry.value);
+        expect(settled, isTrue);
+      });
+    }
+
     test('allocates the canonical namespace key', () {
       expect(
         adapter.allocateArtifactStorageKey('artifact_0001'),

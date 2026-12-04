@@ -3,10 +3,12 @@
 // pubspec is frozen for this stage; no new direct dependency is introduced.
 import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 
+import '../../application/parsed_artifacts/current_artifact_read_admission.dart';
 import '../../domain/assets/library_file.dart';
 import 'managed_artifact_storage.dart';
 
@@ -100,8 +102,12 @@ final class ManagedArtifactStorageAdapter implements ManagedArtifactStorage {
   }) async {
     final file = _resolveRooted(storageKey);
     try {
+      CurrentArtifactReadAdmission.check();
       if (!await file.exists()) return null;
-      final bytes = await file.readAsBytes();
+      final bytes = CurrentArtifactReadAdmission.isScoped
+          ? await _readWithAdmission(file)
+          : await file.readAsBytes();
+      CurrentArtifactReadAdmission.check();
       final actualSha256 = sha256.convert(bytes).toString();
       if (expectedSizeBytes != null && bytes.length != expectedSizeBytes) {
         throw const ManagedArtifactStorageException(
@@ -124,6 +130,23 @@ final class ManagedArtifactStorageAdapter implements ManagedArtifactStorage {
       throw const ManagedArtifactStorageException(
         ManagedArtifactStorageFailure.ioFailed,
       );
+    }
+  }
+
+  Future<Uint8List> _readWithAdmission(File file) async {
+    CurrentArtifactReadAdmission.check();
+    final handle = await file.open();
+    try {
+      final bytes = BytesBuilder(copy: false);
+      while (true) {
+        CurrentArtifactReadAdmission.check();
+        final chunk = await handle.read(64 * 1024);
+        if (chunk.isEmpty) return bytes.takeBytes();
+        bytes.add(chunk);
+      }
+    } finally {
+      // The open handle belongs to this read even if its request was retired.
+      await handle.close();
     }
   }
 

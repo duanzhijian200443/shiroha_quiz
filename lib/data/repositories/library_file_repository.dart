@@ -2,6 +2,7 @@ import 'package:sqflite/sqflite.dart';
 
 import '../../application/file_library/file_library_ports.dart';
 import '../../application/file_library/library_file_deletion.dart';
+import '../../application/parsed_artifacts/current_artifact_read_admission.dart';
 import '../../core/database/database_helper.dart';
 import '../../domain/assets/library_file.dart';
 
@@ -29,7 +30,13 @@ class LibraryFileRepository
 
   @override
   Future<LibraryFile?> findById(String fileId) async {
-    final db = await _databaseHelper.database;
+    final db = CurrentArtifactReadAdmission.isScoped
+        ? _databaseHelper.alreadyOpenDatabase
+        : await _databaseHelper.database;
+    if (db == null) {
+      throw const DatabaseRuntimeException(DatabaseRuntimeFailure.unavailable);
+    }
+    CurrentArtifactReadAdmission.check();
     final rows = await db.query(
       _table,
       where: 'file_id = ?',

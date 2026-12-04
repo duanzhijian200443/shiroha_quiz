@@ -1,11 +1,13 @@
 # RAG-2 optional semantic retrieval
 
-**Design contract.** File retrieval defaults to local RAG-1 lexical search. A
+**Offline core.** File retrieval defaults to local RAG-1 lexical search. A
 user can search locally and send approved hits to the answer model already
 selected for the turn, including a compatible DeepSeek profile. This path
-requires one answer-model choice and zero embedding calls. RAG-2 defines an
-opt-in alternative for ranking the same safe chunks. Its first implementation
-target is an injected deterministic fake with an in-memory index. Product
+requires one answer-model choice and zero embedding calls. The opt-in
+Application entry point `SemanticRetrievalService.search` ranks the same safe
+chunks with an injected encoder. Its exact index lives for one
+invocation. Offline tests supply a deterministic encoder and verify both the
+tea fixture below and the labeled Chinese RAG-1 corpus. Product
 activation, a real encoder, an embedding endpoint and durable storage remain
 deferred. Hybrid ranking and reranking belong to RAG-3. [RAG-1](rag1-project-retrieval.md)
 and [roadmap](shiroha-project-roadmap.md)
@@ -34,7 +36,9 @@ embedQuery(selectedSpace, indexedQuery, control) -> one indexed vector
   payloadDigest)`. Require `SourceDocument.sourceId == artifactId`. Semantic
   retrieval reads current artifacts through F1. Missing, unsupported or
   corrupt payloads fail the call. A search never starts OCR or reparses a
-  missing source. RAG-1 retains its existing Built-in provisioning behavior.
+  missing source. The offline SQLite scope resolver reads only membership IDs
+  for Projects and Conversations on an already-open database. RAG-1 retains
+  its existing Built-in provisioning behavior.
   [F1 lifecycle](f1-parsed-artifact-lifecycle.md#8-application-seam)
 - Project each verified document with the existing `RetrievalChunkerPort`
   (`rag1.chunk.v1`). The document input is exactly each admitted chunk's
@@ -240,6 +244,10 @@ include `accessDenied` (including missing or revoked consent), `scopeChanged`,
 | Before entry, fallback is disabled, the error is ineligible or a live check fails | 0 | 0 | None |
 | After entry, the read fails, evidence is missing, a byte limit is exceeded or final release is denied | 1 | 0 | None |
 | After entry, complete top-k is proven and final checks pass | 1 | 0 | Complete result under the existing recipient grant, or local display |
+
+The SQLite adapter can attest an existing, exact RAG-1 build. If a frozen file
+has no such build, the offline fallback returns `fallbackUnverified`. Its read
+creates no index. An ordinary lexical search can provision RAG-1 independently.
 
 ## 5. Durable cache requirements for a later offline implementation
 
