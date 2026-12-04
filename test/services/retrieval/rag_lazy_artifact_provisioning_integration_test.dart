@@ -12,6 +12,7 @@ import 'package:shiroha_quiz/application/retrieval/retrieval_scope_resolver.dart
 import 'package:shiroha_quiz/application/retrieval/retrieval_service.dart';
 import 'package:shiroha_quiz/application/retrieval/semantic_retrieval_service.dart';
 import 'package:shiroha_quiz/core/database/database_helper.dart';
+import 'package:shiroha_quiz/core/database/retrieval_v21_schema.dart';
 import 'package:shiroha_quiz/data/repositories/conversation_repository.dart';
 import 'package:shiroha_quiz/data/repositories/library_file_repository.dart';
 import 'package:shiroha_quiz/data/repositories/parsed_artifact_repository.dart';
@@ -370,15 +371,19 @@ void main() {
     expect(await artifactRepository.findCurrentByFileId('file-1'), metadata);
   });
 
+  const orphanWithMissingInsert =
+      'orphan indexed row with insert trigger absent';
   for (final fault in [
     'missing indexed row',
     'delete trigger absent',
     'insert trigger absent',
+    orphanWithMissingInsert,
   ]) {
     test('ordinary retrieval excludes only the failed file for $fault',
         () async {
       const failedFile = 'book';
-      const healthyFile = 'notes';
+      final healthyFile =
+          fault == orphanWithMissingInsert ? 'appendix' : 'notes';
       for (final id in [failedFile, healthyFile]) {
         await ingestMarkdown(id, 'quadratic lesson');
       }
@@ -405,6 +410,14 @@ void main() {
         expect(await db.query('retrieval_chunks_fts', columns: ['rowid']),
             hasLength(2));
         expect(await db.query('retrieval_chunks_fts_docsize'), hasLength(1));
+      } else if (fault == orphanWithMissingInsert) {
+        // The healthy file sorts first. The target's missing content leaves
+        // its FTS row at the next rowid SQLite would assign to a chunk.
+        await db.execute('DROP TRIGGER retrieval_chunks_ad');
+        await db.delete('retrieval_chunks',
+            where: 'chunk_id = ?', whereArgs: [chunkId]);
+        await db.execute(retrievalDeleteTriggerDdl);
+        await db.execute('DROP TRIGGER retrieval_chunks_ai');
       } else {
         await db.update('retrieval_chunks', {'body': 'spurious'},
             where: 'chunk_id = ?', whereArgs: [chunkId]);

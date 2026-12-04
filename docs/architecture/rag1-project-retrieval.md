@@ -68,8 +68,10 @@ index membership.
 A missing chunk or a changed projection triggers a rebuild in the existing
 transaction. Before cascading deletes for that file, every surviving content
 row in its builds must have an indexed row. Replaying the delete trigger for
-an already absent FTS entry can damage shared ranking statistics. The old
-indexed rowids must disappear before new inserts can reuse them. The rebuilt
+an already absent FTS entry can damage shared ranking statistics. Cleanup
+must retire the indexed rowids of all deleted content rows. New chunk rowids
+must be free in both the content table and the FTS columnsize index, so an
+orphaned index entry cannot attach its old terms to a new chunk. The rebuilt
 chunk and indexed-row counts must agree with the projection before the head
 is published. Failure rolls back the transaction, reports `indexBuildFailed`
 for the file and excludes it from search.

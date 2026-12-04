@@ -98,12 +98,24 @@ final class SqliteRetrievalIndexRepository
             'chunk_digest': chunkDigest,
           },
           conflictAlgorithm: ConflictAlgorithm.abort);
+      // A missing content row can leave its rowid and old terms in FTS.
+      // Allocate above both trees while this transaction owns the writer.
+      final row = (await txn.rawQuery('''
+        SELECT max(coalesce((SELECT max(rowid) FROM retrieval_chunks), 0),
+                   coalesce((SELECT max(id) FROM retrieval_chunks_fts_docsize), 0)) AS last_rowid
+      ''')).single;
+      final lastRowid = row['last_rowid']! as int;
+      if (lastRowid > 0x7fffffffffffffff - chunks.length) {
+        throw const RetrievalException(RetrievalFailure.internalError);
+      }
       // Bound queued SQL/arguments while retaining the outer transaction and
       // mutation lease. Batch commit on txn does not publish a partial build;
       // any failed insert still rolls back all batches and the head replacement.
       var batch = txn.batch();
       for (final chunk in chunks) {
-        batch.insert('retrieval_chunks', _chunkValues(buildId, chunk),
+        final values = _chunkValues(buildId, chunk);
+        values['rowid'] = lastRowid + chunk.ordinal + 1;
+        batch.insert('retrieval_chunks', values,
             conflictAlgorithm: ConflictAlgorithm.abort);
         if (batch.length == _chunkBatchSize) {
           await batch.commit(noResult: true);

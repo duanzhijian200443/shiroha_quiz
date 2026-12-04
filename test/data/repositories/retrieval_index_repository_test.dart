@@ -3,6 +3,7 @@ import 'package:shiroha_quiz/application/backup/backup_restore_gate.dart';
 import 'package:shiroha_quiz/application/retrieval/retrieval.dart';
 import 'package:shiroha_quiz/application/retrieval/retrieval_ports.dart';
 import 'package:shiroha_quiz/core/database/database_helper.dart';
+import 'package:shiroha_quiz/core/database/retrieval_v21_schema.dart';
 import 'package:shiroha_quiz/data/repositories/retrieval_index_repository.dart';
 import 'package:shiroha_quiz/domain/backup/backup_failure.dart';
 import 'package:shiroha_quiz/domain/backup/backup_manifest.dart';
@@ -507,6 +508,70 @@ void main() {
     await db.close();
   });
 
+  test('old-only terms cannot match a new generation through an orphan FTS row',
+      () async {
+    final db = await openSyntheticRetrievalDatabase();
+    addTearDown(db.close);
+    final repo = SqliteRetrievalIndexRepository();
+    final old = syntheticRetrievalSnapshot();
+    final next = syntheticRetrievalSnapshot(revision: 2);
+    final healthy = RetrievalArtifactSnapshot(
+        fileId: 'healthy',
+        artifactId: 'healthy-artifact',
+        revision: 1,
+        payloadDigest: 'a' * 64);
+    await seedSyntheticRetrievalFile(db, healthy);
+    RetrievalChunk chunk(RetrievalArtifactSnapshot file, String term,
+            {int ordinal = 0}) =>
+        _chunk(
+            id: term,
+            fileId: file.fileId,
+            artifact: file.artifactId,
+            revision: file.revision,
+            ordinal: ordinal,
+            heading: '',
+            content: term);
+    await _ensure(repo, healthy, [chunk(healthy, 'healthyword')]);
+    await _ensure(repo, old,
+        [chunk(old, 'retiredword'), chunk(old, 'survivingword', ordinal: 1)]);
+    expect((await _search(repo, old, '"retiredword"')).hits.single.chunkId,
+        'retiredword');
+    await db.execute('DROP TRIGGER retrieval_chunks_ad');
+    await db.delete('retrieval_chunks',
+        where: 'chunk_id = ?', whereArgs: ['retiredword']);
+    await db.execute(retrievalDeleteTriggerDdl);
+    expect(await db.rawQuery('''
+      SELECT d.id FROM retrieval_chunks_fts_docsize d
+      LEFT JOIN retrieval_chunks c ON c.rowid = d.id WHERE c.rowid IS NULL
+    '''), [
+      {'id': 2}
+    ]);
+    await db.update(
+        'parsed_artifacts',
+        {
+          'artifact_id': next.artifactId,
+          'revision': next.revision,
+          'payload_sha256': next.payloadDigest
+        },
+        where: 'file_id = ?',
+        whereArgs: [next.fileId]);
+    await db.update('parsed_artifact_heads', {'last_revision': next.revision},
+        where: 'file_id = ?', whereArgs: [next.fileId]);
+    final healthyHit =
+        (await _search(repo, healthy, '"healthyword"')).hits.single;
+    expect(await _ensure(repo, next, [chunk(next, 'currentword')]),
+        RetrievalBuildEffect.derivedCache);
+    expect((await _search(repo, next, '"retiredword"')).hits, isEmpty);
+    final current = (await _search(repo, next, '"currentword"')).hits.single;
+    expect((current.artifactId, current.revision, current.content),
+        (next.artifactId, next.revision, 'currentword'));
+    expect(current.lexicalScore, greaterThan(0));
+    expect(
+        retrievalHitValues(
+            (await _search(repo, healthy, '"healthyword"')).hits.single),
+        retrievalHitValues(healthyHit));
+  });
+
   test('stale cache cannot be reused or unsafely cleaned for a new generation',
       () async {
     final db = await openSyntheticRetrievalDatabase();
@@ -562,11 +627,12 @@ Future<RetrievalBuildEffect> _ensure(SqliteRetrievalIndexRepository repo,
         lexicalProjectionVersion: 'rag1.lexical.v1',
         chunks: chunks);
 
-Future<RetrievalIndexSearchResult> _search(SqliteRetrievalIndexRepository repo,
-        RetrievalArtifactSnapshot snapshot) =>
+Future<RetrievalIndexSearchResult> _search(
+        SqliteRetrievalIndexRepository repo, RetrievalArtifactSnapshot snapshot,
+        [String expression = '"quadratic"']) =>
     repo.search(
         snapshots: [snapshot],
-        matchExpression: '"quadratic"',
+        matchExpression: expression,
         limit: 1000,
         maxHitBytes: 10000,
         maxResultBytes: 2000000);
@@ -579,6 +645,7 @@ Future<List<Object?>> _cacheRows(Database db) async => [
 
 RetrievalChunk _chunk(
         {required String id,
+        String fileId = 'file-1',
         required String artifact,
         required int revision,
         required int ordinal,
@@ -587,7 +654,7 @@ RetrievalChunk _chunk(
         SourceRef? sourceRef}) =>
     RetrievalChunk(
         chunkId: id,
-        fileId: 'file-1',
+        fileId: fileId,
         artifactId: artifact,
         revision: revision,
         sourceId: artifact,
