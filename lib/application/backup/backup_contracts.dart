@@ -22,6 +22,31 @@ final class BackupExportSummary {
   final int managedBytes;
 }
 
+enum DirectoryBackupStage { generated, unconfirmed, confirmed }
+
+final class DirectoryBackupState {
+  const DirectoryBackupState(this.id, this.stage,
+      {this.fileName, this.createdAtMillis = 0});
+  final String id;
+  final DirectoryBackupStage stage;
+  final String? fileName;
+  final int createdAtMillis;
+}
+
+/// Private generation identity survives route and process recreation. Only
+/// the adapter sees the archive path or current tree grant.
+abstract interface class BackupDirectoryExport {
+  Future<List<DirectoryBackupState>> status();
+  Future<DirectoryBackupState> prepare(
+    String? retainedId,
+    Future<BackupExportSummary> Function(String path) writeVerifiedPackage, {
+    String? replaceId,
+  });
+  Future<bool> select();
+  Future<DirectoryBackupState> deliver();
+  Future<void> close();
+}
+
 final class BackupRestorePreview {
   const BackupRestorePreview({
     required this.packageVersion,

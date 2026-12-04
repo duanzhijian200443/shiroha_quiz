@@ -53,6 +53,12 @@ second content-asset storage layout.
   to `DatabaseHelper`; it does not implement a second path calculation.
 - The composition root passes `managedFilesRoot` to managed file, parsed
   artifact, and content asset adapters, and passes `restoreRoot` to B0.
+- For Android directory export the native adapter retains the portable
+  delivery copy and its small receipt under the installation's
+  `noBackupFilesDir/shiroha-b0-export-v1/<environment>/`. The normal
+  composition supplies the same environment name. Injected isolated data
+  roots cannot open this installation-local store. B0 §5 owns delivery
+  identity, confirmation and retention.
 - Parent directories for the canonical database are created by the database
   infrastructure immediately before opening the file.
 

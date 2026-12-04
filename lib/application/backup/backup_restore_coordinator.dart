@@ -7,21 +7,35 @@ import '../../domain/backup/backup_manifest.dart';
 import 'backup_contracts.dart';
 import 'backup_restore_gate.dart';
 
+/// Presentation can select, publish or withdraw its own export. The private
+/// package path and exclusive B0 gate stay behind these actions.
+typedef BackupDirectoryExportRequest = ({
+  Future<DirectoryBackupState> Function(String? retainedId,
+      {String? replaceId}) prepare,
+  Future<bool> Function() select,
+  Future<DirectoryBackupState> Function() deliver,
+  Future<void> Function() close,
+});
+
 final class BackupRestoreCoordinator {
   BackupRestoreCoordinator({
     required BackupRestoreOperations operations,
+    BackupDirectoryExport Function()? createDirectoryExport,
     Future<void> Function()? compositionReload,
     void Function(String diagnosticId)? onRollbackFailed,
   })  : _operations = operations,
+        _createDirectoryExport = createDirectoryExport,
         _compositionReload = compositionReload,
         _onRollbackFailed = onRollbackFailed;
 
   final BackupRestoreOperations _operations;
+  final BackupDirectoryExport Function()? _createDirectoryExport;
   final Future<void> Function()? _compositionReload;
   final void Function(String diagnosticId)? _onRollbackFailed;
   bool _busy = false;
 
   bool get isBusy => _busy;
+  bool get hasDirectoryExport => _createDirectoryExport != null;
 
   PreparedRestoreState? get preparedRestore => _operations.preparedRestore;
 
@@ -71,11 +85,97 @@ final class BackupRestoreCoordinator {
   }
 
   Future<BackupExportSummary> exportTo(String destinationPath) {
+    return _export(() => _operations.exportTo(destinationPath));
+  }
+
+  Future<List<DirectoryBackupState>> retainedDirectoryBackups() async =>
+      await _createDirectoryExport?.call().status() ?? const [];
+
+  BackupDirectoryExportRequest? beginDirectoryExport() {
+    final target = _createDirectoryExport?.call();
+    if (target == null) return null;
+    final commands = <Future<void>>{};
+    Future<DirectoryBackupState> track(Future<DirectoryBackupState> command) {
+      final joined =
+          command.then<void>((_) {}, onError: (Object _, StackTrace __) {});
+      commands.add(joined);
+      unawaited(joined.then<void>((_) {
+        commands.remove(joined);
+      }));
+      return command;
+    }
+
+    return (
+      prepare: (id, {replaceId}) => track(_runExclusive(
+            operationKind: TraceOperationKind.backupExport,
+            failFastQuiescence: true,
+            action: () async {
+              BackupExportSummary? generated;
+              try {
+                final state = await target.prepare(id, (path) async {
+                  return generated = await _operations.exportTo(path);
+                }, replaceId: replaceId);
+                LogWriter.info('B0 private backup ready',
+                    module: 'Backup',
+                    data: {
+                      'stage':
+                          id == null ? 'private_generated' : 'private_reused',
+                      'status': 'success',
+                      if (generated case final summary?) ...{
+                        'fileCount': summary.fileCount,
+                        'byteCount':
+                            summary.databaseSizeBytes + summary.managedBytes,
+                      },
+                    });
+                return state;
+              } catch (error) {
+                _logDirectoryFailure('private_prepare', error);
+                rethrow;
+              }
+            },
+          )),
+      select: target.select,
+      deliver: () => track(_runExclusive(
+            operationKind: TraceOperationKind.backupExport,
+            action: () async {
+              try {
+                final state = await target.deliver();
+                LogWriter.info('B0 external export confirmed',
+                    module: 'Backup',
+                    data: {'stage': 'external_confirmed', 'status': 'success'});
+                return state;
+              } catch (error) {
+                _logDirectoryFailure('external_delivery', error);
+                rethrow;
+              }
+            },
+          )),
+      close: () async {
+        await target.close();
+        await Future.wait(commands.toList());
+      },
+    );
+  }
+
+  static void _logDirectoryFailure(String stage, Object error) {
+    final failure =
+        error is BackupException ? error.failure : BackupFailure.internalError;
+    final uncertain = failure == BackupFailure.exportUnconfirmed;
+    LogWriter.warning('B0 export outcome', module: 'Backup', data: {
+      'stage': uncertain ? 'external_unconfirmed' : stage,
+      'status': uncertain ? 'unconfirmed' : 'failed',
+      'failureCode': failure.name,
+    });
+  }
+
+  Future<BackupExportSummary> _export(
+    Future<BackupExportSummary> Function() publish,
+  ) {
     return _runExclusive(
       operationKind: TraceOperationKind.backupExport,
       failFastQuiescence: true,
       action: () async {
-        final result = await _operations.exportTo(destinationPath);
+        final result = await publish();
         LogWriter.info(
           'B0 export completed',
           module: 'Backup',

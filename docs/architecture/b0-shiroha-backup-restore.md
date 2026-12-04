@@ -677,12 +677,124 @@ consistent DB snapshot
 | atomic publish/rename to final .shiroha
 ```
 
+On Android the final package in this sequence is the private backup.
+External directory delivery follows the observation and retry rules below.
+
 - Export has **ZERO MUTATION** against live user data. Sanitization happens
   only on the snapshot copy.
 - Data committed after T0 may legitimately be absent from this snapshot.
 - If, after T0, an original referenced by the snapshot is concurrently
   deleted or changed, this export must fail and delete the temporary package.
   It must never publish an incomplete backup.
+
+### Android directory export
+
+Android first generates a complete B0 package in private, persistent storage.
+The existing exclusive snapshot, scrub, originals, storage reserve, archive
+validation and atomic rename in §5 apply to this private generation. The
+native adapter owns the installation's `noBackupFilesDir/shiroha-b0-export-v1`
+delivery directory. Its production and development profiles follow the
+composition's environment. System backup and device transfer exclude this
+directory. The portable archive contains business data from the original B0
+inventory. Delivery receipts, grants and retained copies stay outside it.
+
+Each generation has an immutable random ID and archive. Its sealed SHA-256
+binds every later external attempt to the same bytes. Recovery after the
+private atomic rename and before sealing validates the complete B0 archive
+before adopting its digest. The backup page lists the retained generations
+with their generation time, short identifier and delivery state. Generating a
+current backup always snapshots current LIVE data. It requires no directory
+selection and can succeed while a prior generation is still generated or
+unconfirmed. A separate per-generation export action selects a target and
+delivers exactly the chosen immutable generation without reading current LIVE.
+
+Each profile retains up to two committed generations. At capacity, creating
+another requires the user to select the exact private generation to replace.
+The replacement is built and verified in a private candidate. The new seal
+and atomic publication of its canonical filename precede retirement of the
+chosen generation. An interrupted pair record settles only this original
+pair. Before admission to the private commit, a failed or withdrawn generation
+leaves both prior archives available. An admitted publication can finish while
+close joins it. The refreshed list identifies the committed generations.
+After interruption, retirement rechecks the new canonical archive against its
+seal. A failed check preserves the available old generation for retry.
+Replacing a private copy performs no external deletion or replacement.
+The first access in the next app process can remove this profile's abandoned
+B0 temporary archive and receipt files. A completed archive survives even if
+the process stopped before its seal was recorded.
+
+The system directory picker supplies a temporary read/write grant. Android
+11 and later accept selectable locations in the primary local Documents
+directory, including its root, and subdirectories of Download. Android 10
+accepts Download subdirectories. Other providers, versions, rewritten path
+components and unprovable tree identities produce a safe refusal. The user
+can select again. Cancelling the picker retains the private package.
+
+Each external attempt uses an independent random pending item and final name.
+The publisher validates the selected system external-storage tree, maps its
+directory to a MediaStore row, and checks the pending item's actual owner,
+primary volume, relative directory and parent row. It checks available space
+including the §12 reserve, streams, syncs, closes and reads back the item.
+After receiving the final-name/publication update receipt, it opens the actual
+final child through the original SAF tree. The child's document ID and actual
+basename, original MediaStore object, volume and exact parent must agree.
+The final bytes must match the private package's length and sealed SHA-256.
+A second identity check closes the observation. Another authorized writer
+can change external content after or during an attempt. Confirmation concerns
+only the bytes and identity actually observed at delivery.
+
+The durable delivery states are:
+
+- **Backup generated** — the private, atomically published B0 package exists.
+- **External export unconfirmed** — persisted before the first external
+  mutation. A lost provider receipt, interruption, cancellation during
+  external work, partial write, metadata ambiguity or incomplete/failing
+  final check leaves this state. The original package is available for manual
+  retry after checking the selected directory. The file may already exist.
+- **External export confirmed** — the actual external basename and the
+  original generation are recorded only after the original live caller has
+  received the completed final verification. A superseded or cancelled
+  attempt cannot acknowledge a different delivery.
+
+A retry creates a new object. It never opens an old external destination for
+replacement or deletes a possible previous delivery. Pending MediaStore rows
+can expire under the system's policy. Android 10 receives an explicit one-day
+pending expiry, cleared in the final-name update. The update's filesystem
+rename and MediaStore database write can fail independently. An old pending
+row does not establish that the final file is absent. Windows uses its
+existing selected-save-path sibling replacement and recovery procedure.
+
+Each directory export submits its initial reservation once. If Flutter has
+no handler for that first call, generation fails immediately. Android can
+also return the original failure with a token- and profile-bound receipt
+when it rejected the request before registering an owner, or after draining
+and releasing that request's provisional slot. Either outcome settles a
+concurrent close and releases the B0 command before any Dart archive write.
+An unanswered reservation, an unqualified platform error, or a missing
+method after admission still requires the original drain.
+
+Activity or engine teardown retires the channel before unregistering its
+handler. A fresh reservation delivered to the retired handler from Flutter's
+queue receives a refusal for its token and profile before private storage
+access. Previously admitted work drains on the original owner. The retired
+handler can join that owner's drain, as can a replacement presenting the
+matching token and profile.
+
+Closing a directory export withdraws its original token from new native
+actions. A process-wide serial worker joins native work already admitted,
+including after Activity or Flutter engine replacement. The matching token
+and profile in the completed drain receipt can settle the Dart caller while
+an original publication reply remains missing. Dart separately joins its
+actual private archive writer and the original exclusive B0 command.
+Missing or mismatched drain evidence keeps the waiter pending. Reopening can
+request the same fence again. An old reply cannot confirm a newer operation.
+
+Platform references include the [system directory picker](https://developer.android.com/training/data-storage/shared/documents-files#grant-access-directory),
+[document to MediaStore identity](https://developer.android.com/reference/android/provider/MediaStore#getMediaUri(android.content.Context,%20android.net.Uri))
+and [pending item ownership](https://developer.android.com/reference/android/provider/MediaStore.MediaColumns#IS_PENDING).
+See the [Android 10](https://android.googlesource.com/platform/packages/providers/MediaProvider/+/refs/tags/android-10.0.0_r47/src/com/android/providers/media/MediaProvider.java)
+and [Android 11](https://android.googlesource.com/platform/packages/providers/MediaProvider/+/refs/tags/android-11.0.0_r1/src/com/android/providers/media/MediaProvider.java)
+MediaProvider publication implementations.
 
 ## 6. Manifest v1
 
@@ -1231,6 +1343,14 @@ OBS must never log:
 Failures must be able to return the existing OBS `diagnosticId` and safe
 diagnostic summary. OBS-1 remains governed by its own schema contract; B0-P0
 adds no telemetry or log schema.
+
+Android logs private generation and reuse separately as `private_generated`
+and `private_reused`. Only verified external delivery logs
+`external_confirmed`. An uncertain outcome logs `external_unconfirmed`
+with its fixed failure code after the original operation settles. These
+`backupExport` events use the existing OBS stage, status, count and byte-count
+fields. The private generation ID, operation token, tree URI, path and
+display name stay out of diagnostic records.
 
 ## 17. Non-goals
 

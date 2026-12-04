@@ -139,6 +139,7 @@ import 'services/ai_service.dart';
 import 'services/answers/ai_answer_provider_adapter.dart';
 import 'services/agent/deepseek_responses_provider.dart';
 import 'services/agent/deepseek_agent_model_compatibility_adapter.dart';
+import 'services/backup/android_backup_directory_export.dart';
 import 'services/backup/backup_restore_runtime.dart';
 import 'services/bank_update_notifier.dart' as bank_updates;
 import 'services/import_review/import_perfect_auto_commit_service.dart';
@@ -292,6 +293,13 @@ void runShirohaQuiz({
       McpVnextWindowsAppRegistration? externalIntegration;
       AndroidAccessLifecycle? androidIntegration;
       final backupRestore = BackupRestoreCoordinator(
+        createDirectoryExport: Platform.isAndroid
+            ? () => AndroidBackupDirectoryExport(
+                  profile: dataPaths == null
+                      ? appDataPaths.environment.directoryName
+                      : null,
+                )
+            : null,
         compositionReload: () => relaunchApp(),
         onRollbackFailed: BackupMaintenanceScreen.show,
         operations: BackupRestoreRuntime(

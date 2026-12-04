@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shiroha_quiz/application/backup/backup_contracts.dart';
@@ -14,6 +16,7 @@ final class _ScreenOperations implements BackupRestoreOperations {
   int cancelCalls = 0;
   int commitCalls = 0;
   int inspectCalls = 0;
+  int exportCalls = 0;
   BackupException? commitFailure;
 
   @override
@@ -21,6 +24,7 @@ final class _ScreenOperations implements BackupRestoreOperations {
 
   @override
   Future<BackupExportSummary> exportTo(String destinationPath) async {
+    exportCalls++;
     return const BackupExportSummary(
       fileName: 'backup.shiroha',
       schemaVersion: BackupValues.currentSchemaVersion,
@@ -72,6 +76,66 @@ final class _ScreenOperations implements BackupRestoreOperations {
   }
 }
 
+final class _PrivateCopy {
+  final rows = <String, DirectoryBackupState>{};
+  int serial = 0;
+}
+
+final class _DirectorySelection implements BackupDirectoryExport {
+  _DirectorySelection(this.copy);
+  final _PrivateCopy copy;
+  final selection = Completer<bool>();
+  Completer<void>? generation;
+  Completer<void>? publication;
+  bool failDelivery = false;
+  int picks = 0;
+  bool closed = false;
+  String? selected;
+
+  @override
+  Future<List<DirectoryBackupState>> status() async =>
+      copy.rows.values.toList();
+
+  @override
+  Future<DirectoryBackupState> prepare(String? retainedId,
+      Future<BackupExportSummary> Function(String path) writeVerifiedPackage,
+      {String? replaceId}) async {
+    if (retainedId != null) {
+      selected = retainedId;
+      return copy.rows[retainedId]!;
+    }
+    await writeVerifiedPackage('synthetic-private-package');
+    await generation?.future;
+    final id = 'copy${++copy.serial}';
+    if (replaceId != null) copy.rows.remove(replaceId);
+    selected = id;
+    return copy.rows[id] =
+        DirectoryBackupState(id, DirectoryBackupStage.generated);
+  }
+
+  @override
+  Future<bool> select() {
+    picks++;
+    return selection.future;
+  }
+
+  @override
+  Future<DirectoryBackupState> deliver() async {
+    final id = selected!;
+    copy.rows[id] = DirectoryBackupState(id, DirectoryBackupStage.unconfirmed);
+    await publication?.future;
+    if (closed || failDelivery) {
+      throw const BackupException(BackupFailure.exportUnconfirmed);
+    }
+    return copy.rows[id] = DirectoryBackupState(
+        id, DirectoryBackupStage.confirmed,
+        fileName: 'actual (1).shiroha');
+  }
+
+  @override
+  Future<void> close() async => closed = true;
+}
+
 final _preview = BackupRestorePreview(
   packageVersion: 1,
   schemaVersion: BackupValues.currentSchemaVersion,
@@ -104,6 +168,120 @@ Widget _screen(
 }
 
 void main() {
+  testWidgets('fresh snapshots and exact private copies have separate actions',
+      (tester) async {
+    final disk = _PrivateCopy();
+    var target = _DirectorySelection(disk)..generation = Completer<void>();
+    final ops = _ScreenOperations();
+    final coordinator = BackupRestoreCoordinator(
+        operations: ops, createDirectoryExport: () => target);
+    await tester.pumpWidget(_screen(coordinator));
+    final fresh = find.byKey(const ValueKey('backup-export-button'));
+    await tester.tap(fresh);
+    await tester.tap(fresh);
+    expect(coordinator.isBusy, isTrue);
+    target.generation!.complete();
+    await tester.pumpAndSettle();
+    expect(ops.exportCalls, 1);
+    expect(target.picks, 0);
+
+    target = _DirectorySelection(disk);
+    final old = find.byKey(const ValueKey('deliver-copy1'));
+    await tester.tap(old);
+    await tester.pump();
+    expect(target.picks, 1);
+    target.selection.complete(false);
+    await tester.pumpAndSettle();
+    expect(disk.rows['copy1']!.stage, DirectoryBackupStage.generated);
+    target = _DirectorySelection(disk);
+    await tester.tap(fresh);
+    await tester.pumpAndSettle();
+    expect(ops.exportCalls, 2);
+    expect(disk.rows.keys, ['copy1', 'copy2']);
+    target = _DirectorySelection(disk)..failDelivery = true;
+    await tester.ensureVisible(old);
+    await tester.tap(old);
+    target.selection.complete(true);
+    await tester.pumpAndSettle();
+    expect(find.text('另选目录重试导出'), findsOneWidget);
+    expect(find.textContaining('外部导出已确认'), findsNothing);
+    await tester
+        .pumpWidget(_screen(coordinator, key: const ValueKey('reopened')));
+    await tester.pumpAndSettle();
+    target = _DirectorySelection(disk);
+    await tester.ensureVisible(old);
+    await tester.tap(old);
+    target.selection.complete(true);
+    await tester.pumpAndSettle();
+    expect(ops.exportCalls, 2);
+    expect(find.text('外部导出已确认：actual (1).shiroha'), findsOneWidget);
+    expect(disk.rows['copy2']!.stage, DirectoryBackupStage.generated);
+
+    await tester.drag(find.byType(ListView).first, const Offset(0, 1000));
+    await tester.pumpAndSettle();
+    expect(fresh.hitTestable(), findsOneWidget);
+    await tester.tap(fresh);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text('选择要替换的本机备份'), findsOneWidget);
+    await tester.tap(find.descendant(
+        of: find.byType(SimpleDialog), matching: find.textContaining('copy2')));
+    await tester.pumpAndSettle();
+    expect(disk.rows.keys, ['copy1', 'copy3']);
+    expect(ops.exportCalls, 3);
+  });
+
+  testWidgets(
+      'disposing a picker ignores a late selection for its original copy',
+      (tester) async {
+    final disk = _PrivateCopy()
+      ..rows['old'] =
+          const DirectoryBackupState('old', DirectoryBackupStage.generated);
+    final target = _DirectorySelection(disk);
+    final ops = _ScreenOperations();
+    await tester.pumpWidget(_screen(BackupRestoreCoordinator(
+        operations: ops, createDirectoryExport: () => target)));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('deliver-old')));
+    await tester.pumpWidget(const SizedBox.shrink());
+    expect(target.closed, isTrue);
+    target.selection.complete(true);
+    await tester.pumpAndSettle();
+    expect(ops.exportCalls, 0);
+    expect(disk.rows['old']!.stage, DirectoryBackupStage.generated);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('popping a delivering route withdraws the original request',
+      (tester) async {
+    final navigator = GlobalKey<NavigatorState>();
+    final disk = _PrivateCopy()
+      ..rows['old'] =
+          const DirectoryBackupState('old', DirectoryBackupStage.generated);
+    final target = _DirectorySelection(disk)..publication = Completer<void>();
+    final coordinator = BackupRestoreCoordinator(
+        operations: _ScreenOperations(), createDirectoryExport: () => target);
+    await tester.pumpWidget(MaterialApp(
+        navigatorKey: navigator, home: const Scaffold(body: Text('home'))));
+    unawaited(navigator.currentState!.push<void>(MaterialPageRoute(
+        builder: (_) => BackupRestoreScreen(
+            backupRestore: coordinator, onRestoreCompleted: () {}))));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('deliver-old')));
+    target.selection.complete(true);
+    await tester.pump();
+    expect(coordinator.isBusy, isTrue);
+    navigator.currentState!.pop();
+    expect(target.closed, isTrue);
+    await tester.pumpAndSettle();
+    target.publication!.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('home'), findsOneWidget);
+    expect(disk.rows['old']!.stage, DirectoryBackupStage.unconfirmed);
+    expect(coordinator.isBusy, isFalse);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('a terminal restore replaces the normal navigation root',
       (tester) async {
     addTearDown(BackupRestoreMutationGate.resetForTesting);
