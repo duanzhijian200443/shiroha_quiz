@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shiroha_quiz/application/agent/agent_config_service.dart';
@@ -20,6 +22,7 @@ import 'package:shiroha_quiz/data/repositories/practice_confirmation_repository.
 import 'package:shiroha_quiz/ui/dependencies/practice_command_dependencies.dart';
 import 'package:shiroha_quiz/ui/pages/bank_detail_screen.dart';
 import 'package:shiroha_quiz/ui/pages/batch_practice_page.dart';
+import 'package:shiroha_quiz/ui/home/today_category_training_card.dart';
 import 'package:shiroha_quiz/ui/pages/home_page.dart';
 import 'package:shiroha_quiz/ui/pages/profile_screen.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
@@ -58,6 +61,14 @@ class _Today implements TodayContextQuery {
       newCount: 2,
       reviewCount: reviewCount,
       totalCount: 2);
+}
+
+class _ResumeAvailability extends Fake implements BatchPracticeCommand {
+  String? unfinishedOrigin;
+
+  @override
+  Future<bool> hasUnfinished(PracticeOrigin origin) async =>
+      origin.key == unfinishedOrigin;
 }
 
 class _Prepared implements StudySessionLauncher {
@@ -611,6 +622,56 @@ void main() {
       expect(bankSelections, isEmpty);
     });
   }
+
+  testWidgets(
+      'refresh updates resume for unchanged training and plan without a weekly read',
+      (tester) async {
+    final training = HomeTrainingFake(categories: 1, reviewCount: 0)
+      ..weekGate = Completer();
+    final selection = _PlanSelection(
+        ActiveStudyPlan(
+            planId: 'plan-A',
+            bankName: 'bank-Amath',
+            adoptedAt: DateTime.utc(2026)),
+        ['q1']);
+    final availability = _ResumeAvailability();
+    await tester.pumpWidget(MaterialApp(
+        theme: AppTheme.lightTheme,
+        home: HomePage(
+            homeTraining: training.ports,
+            studyActivityQuery: training,
+            studyPlanSelectionService: selection,
+            practiceCommands: PracticeCommandDependencies(
+                batch: availability,
+                questionMutation: commands.questionMutation,
+                questionWriteMutation: commands.questionWriteMutation,
+                practiceSessionMutation: commands.practiceSessionMutation,
+                recordAttempt: commands.recordAttempt))));
+    await tester.pumpAndSettle();
+    final review = find.byKey(const ValueKey('home-review-task'));
+    expect(tester.widget<TodayTrainingActionCard>(review).enabled, isFalse);
+    final trainingReads = training.reads;
+    final planReads = selection.selections;
+
+    // Only the unfinished session changes. Identity-change listeners cannot
+    // supply the resume check at the end of this refresh.
+    availability.unfinishedOrigin = PracticeOrigin.categoryReview(
+            const CategoryKeyCodec().encodeString(homeA))
+        .key;
+    var refreshed = false;
+    final refresh = tester
+        .widget<RefreshIndicator>(find.byType(RefreshIndicator))
+        .onRefresh;
+    unawaited(refresh().then((_) {
+      refreshed = true;
+    }));
+    await tester.pump();
+    expect(refreshed, isTrue);
+    expect(tester.widget<TodayTrainingActionCard>(review).enabled, isTrue);
+    expect(training.reads, trainingReads + 1);
+    expect(selection.selections, planReads + 1);
+    expect(training.weeks, isZero);
+  });
 
   testWidgets(
       'production category zero resumes old mode before preparation and other category cannot collide',

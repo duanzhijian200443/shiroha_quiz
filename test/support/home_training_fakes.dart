@@ -92,6 +92,7 @@ class HomeTrainingFake extends Fake
   TrainingSessionLaunchResult launchResult = const TrainingSessionEmpty();
   HomeTrainingFailure? selectionFailure;
   Completer<HomeTrainingResult<TodayTrainingSnapshot>>? readGate;
+  Completer<HomeTrainingResult<StudyActivityWeekSnapshot>>? weekGate;
   Completer<void>? selectionGate;
   Completer<TrainingSessionLaunchResult>? launchGate;
   HomeTrainingDependencies get ports => HomeTrainingDependencies(
@@ -194,6 +195,8 @@ class HomeTrainingFake extends Fake
   Future<HomeTrainingResult<StudyActivityWeekSnapshot>>
       readCurrentWeek() async {
     weeks++;
+    final gate = weekGate;
+    if (gate != null) return gate.future;
     if (weekFailed) {
       return const HomeTrainingFailed(HomeTrainingFailure.unavailable);
     }

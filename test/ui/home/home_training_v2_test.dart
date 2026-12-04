@@ -506,7 +506,7 @@ void main() {
       await tester.tap(find.byIcon(Icons.close_rounded));
       await tester.pumpAndSettle();
       expect(fake.reads, greaterThan(1));
-      expect(fake.weeks, greaterThan(1));
+      expect(fake.weeks, isZero);
       expect(activity.ends.single.reason, StudyActivityEndReason.exited);
     });
   }
@@ -562,12 +562,19 @@ void main() {
     expect(find.byType(FoldedPageCorner), findsNothing);
     expect(find.byType(WeeklyActivityCard), findsNothing);
     expect(find.textContaining('本周学习'), findsNothing);
-    fake.weekFailed = true;
+    expect(fake.weeks, isZero);
+    final initialReads = fake.reads;
+    await pump(tester, fake, epoch: 1);
+    expect(fake.reads, greaterThan(initialReads));
+    expect(fake.weeks, isZero);
+    final reactivationReads = fake.reads;
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     await tester.pumpAndSettle();
     expect(find.byType(WeeklyActivityCard), findsNothing);
     expect(find.text('本周学习记录暂不可用'), findsNothing);
+    expect(fake.reads, greaterThan(reactivationReads));
+    expect(fake.weeks, isZero);
   });
 
   testWidgets('retained weekly presentation still excludes future dates',
