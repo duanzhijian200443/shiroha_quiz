@@ -16,6 +16,7 @@ import '../file_library/managed_file_storage.dart';
 import 'backup_archive_io.dart';
 import 'backup_disk_space.dart';
 import 'backup_filesystem.dart';
+import 'backup_preview_staging.dart';
 import 'backup_journal_store.dart';
 import 'backup_rollback_files.dart';
 
@@ -42,6 +43,7 @@ class BackupFaultInjector {
   Future<void> beforePostSwapValidation() async {}
   Future<void> beforeReopenProduction() async {}
   Future<void> beforeCommittedCleanup() async {}
+  Future<void> beforeAbandonedPreviewEntryDelete() async {}
   Future<void> beforeRollbackDbRestore() async {}
   Future<void> beforeRollbackFilesRestore() async {}
   Future<void> failRollbackPermanently() async {}
@@ -83,6 +85,7 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
   final String Function() _operationIdFactory;
 
   StagedRestore? _staged;
+  BackupPreviewStaging? _previewOwner;
   String? _stagedPackagePath;
   BackupJournalStore? _journalStore;
 
@@ -367,10 +370,8 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
     );
 
     final operationId = _operationIdFactory();
-    final stagingRoot = Directory(
-      p.join(_restoreRoot.path, 'staging', operationId),
-    );
-    await stagingRoot.create(recursive: true);
+    final stagingRoot =
+        await BackupPreviewStaging.createDirectory(_restoreRoot, operationId);
     try {
       final extracted = await BackupArchiveIo.extractAndValidate(
         packagePath: packagePath,
@@ -389,6 +390,8 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
       );
       await _verifyStagedLibraryFiles(staged);
       await _verifyStagedContentAssets(staged);
+      _previewOwner =
+          await BackupPreviewStaging.hold(stagingRoot, staged.manifest);
       _staged = staged;
       _stagedPackagePath = packagePath;
       return BackupRestorePreview(
@@ -414,7 +417,13 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
     _staged = null;
     _stagedPackagePath = null;
     if (staged != null) {
-      await _deleteIfExists(Directory(staged.stagingPath));
+      var deleted = false;
+      try {
+        await _deleteIfExists(Directory(staged.stagingPath));
+        deleted = true;
+      } finally {
+        await _releasePreviewOwner(forget: deleted);
+      }
     }
     if (journal != null) {
       await _deleteKey(journal.stagingKey);
@@ -422,6 +431,19 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
       await _deleteKey(journal.rollbackFilesKey);
       await _journalStoreOrCreate.clear();
     }
+  }
+
+  Future<void> _releasePreviewOwner({required bool forget}) async {
+    await _previewOwner?.release(forget: forget);
+    _previewOwner = null;
+  }
+
+  /// Simulates losing only the process's volatile preview and open descriptor.
+  /// The next runtime sees the exact durable bytes left by a pre-commit exit.
+  Future<void> simulatePreviewProcessExitForTesting() async {
+    _staged = null;
+    _stagedPackagePath = null;
+    await _releasePreviewOwner(forget: false);
   }
 
   @override
@@ -482,6 +504,7 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
       await _faultInjector.beforePreparedJournalWrite();
       await journalStore.write(journal);
       phase = _RestoreCommitPhase.prepared;
+      await _releasePreviewOwner(forget: true);
       await _faultInjector.afterJournalPrepared();
 
       journal = journal.copyWithState(RestoreJournalState.swapping);
@@ -630,6 +653,7 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
   }
 
   Future<void> _ensureNoPendingJournal() async {
+    await BackupPreviewStaging.checkJournalLocation(_restoreRoot);
     final journal = await _journalStoreOrCreate.read();
     if (journal != null) {
       throw BackupException(journal.state == RestoreJournalState.rollbackFailed
@@ -796,8 +820,25 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
     final journalStore = _journalStoreOrCreate;
     final RestoreJournal journal;
     try {
+      await BackupPreviewStaging.checkJournalLocation(_restoreRoot);
       final value = await journalStore.read();
       if (value == null) {
+        try {
+          if (_staged == null) {
+            await BackupPreviewStaging.reclaim(_restoreRoot,
+                beforeDelete: _faultInjector.beforeAbandonedPreviewEntryDelete);
+          }
+        } catch (error) {
+          final uncertainJournal = error is BackupException &&
+              error.failure == BackupFailure.journalInvalid;
+          return BackupStartupRecovery(
+            blocked: uncertainJournal,
+            diagnosticId: _diagnosticId(),
+            failure: uncertainJournal
+                ? BackupFailure.journalInvalid
+                : BackupFailure.storageUnavailable,
+          );
+        }
         return BackupStartupRecovery(
           blocked: false,
           diagnosticId: _diagnosticId(),

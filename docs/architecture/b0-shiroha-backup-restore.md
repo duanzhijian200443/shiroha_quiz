@@ -1111,7 +1111,25 @@ before normal Application composition enters service. It is forbidden to open
 the live DB and enter normal operation while an unfinished restore journal
 exists.
 
-No journal -> normal startup.
+When the journal is absent, startup checks the current environment's private
+`restore/staging` before admitting work. A successful preview keeps a locked
+local ownership receipt bound to its fresh directory and validated manifest.
+Commit transfers ownership to the durable `PREPARED` journal. Cancellation
+releases the receipt after attempting to remove the preview.
+
+Startup may discard a released, unjournaled preview without opening LIVE.
+It checks for journal evidence again after acquiring the receipt lock, verifies
+the manifest digest, and removes only the listed staged files and their
+directories. Filesystem links, Windows reparse points, unexpected entries,
+unmarked legacy directories and previews with active or uncertain ownership
+are retained. The composition root resolves OS aliases at the application-support
+boundary, retaining the selected environment and staging components for
+containment checks. Exports, rollback copies, other environments and external
+packages are outside the cleanup scope. The manifest and receipt survive
+partial cleanup so a later startup can retry the remaining files. An ordinary
+cleanup I/O failure leaves LIVE available and reports a deferred check.
+Uncertain journal identity keeps startup blocked. A successful no-journal
+check records no recovered journal state or formal restore success.
 
 Valid journal:
 
@@ -1484,7 +1502,10 @@ The B0-V0 acceptance suite must cover:
 38. archive size admission distinguishes `manifest.json` (bounded only by
     `manifestEntryMaxBytes`, declared and streamed) from
     `database/shiroha.db` / `files/library/<fileId>` (ZIP declared size and
-    streamed actual size must each equal manifest `sizeBytes`).
+    streamed actual size must each equal manifest `sizeBytes`);
+39. startup after a completed preview and pre-commit exit reclaims only the
+    released preview, preserves active, unowned and journal-dependent material,
+    retries partial cleanup, and leaves LIVE DB, originals and content assets intact.
 
 ## 20. Contract authorities
 

@@ -89,7 +89,7 @@
   "lib/services/backup/backup_restore_runtime.dart": [
     {
       "before": "import 'backup_filesystem.dart';\nimport 'backup_journal_store.dart';\n\n/// Thrown by fault hooks to simulate a process crash: the runtime must NOT\n",
-      "after": "import 'backup_filesystem.dart';\nimport 'backup_journal_store.dart';\nimport 'backup_rollback_files.dart';\n\n/// Thrown by fault hooks to simulate a process crash: the runtime must NOT\n",
+      "after": "import 'backup_filesystem.dart';\nimport 'backup_preview_staging.dart';\nimport 'backup_journal_store.dart';\nimport 'backup_rollback_files.dart';\n\n/// Thrown by fault hooks to simulate a process crash: the runtime must NOT\n",
       "count": 1
     },
     {
@@ -134,7 +134,7 @@
     },
     {
       "before": "    await _faultInjector.beforeRollbackSnapshot();\n    await _snapshots.createRawConsistentSnapshot(rollbackDbFile);\n    await _database.validateRollbackDatabaseFile(rollbackDbFile);\n    await _faultInjector.beforeRollbackManagedFileCopy();\n    await BackupFilesystem.copyDirectoryContents(\n      source: liveManaged,\n      target: Directory(rollbackFilesPath),\n    );\n    await _verifyDirectoryCopy(\n      source: liveManaged,\n      copy: Directory(rollbackFilesPath),\n    );\n  }\n\n",
-      "after": "    await _faultInjector.beforeRollbackSnapshot();\n    await _snapshots.createRawConsistentSnapshot(rollbackDbFile);\n    final inventory = await _inspectRollbackDatabase(rollbackDbFile,\n        scratchDirectory: rollbackDbPath);\n    await _faultInjector.beforeRollbackManagedFileCopy();\n    final source =\n        await BackupRollbackFiles.measure(liveManaged, allowMissingRoot: true);\n    await Directory(rollbackFilesPath).create(recursive: true);\n    await BackupFilesystem.copyDirectoryContents(\n      source: liveManaged,\n      target: Directory(rollbackFilesPath),\n    );\n    final copy =\n        await BackupRollbackFiles.measure(Directory(rollbackFilesPath));\n    copy.verifyInventory(inventory);\n    final dbHash = BackupFilesystem.sha256File(rollbackDbFile);\n    final dbKey = _relativeKey(rollbackDbPath);\n    final filesKey = _relativeKey(rollbackFilesPath);\n    final digest = source.digest(operationId, dbKey, filesKey, dbHash);\n    if (copy.digest(operationId, dbKey, filesKey, dbHash) != digest) {\n      throw const BackupException(BackupFailure.integrityMismatch);\n    }\n    await File(p.join(rollbackDbPath, 'rollback.sha256'))\n        .writeAsString(digest, flush: true);\n  }\n\n  Future<RecoveryFileInventory> _inspectRollbackDatabase(String path,\n      {required String scratchDirectory}) async {\n    // The installed VACUUM INTO copy must be self-contained. A non-empty\n    // sidecar can belong to a live writer; wait for a verifiable main file.\n    for (final suffix in ['-wal', '-journal']) {\n      try {\n        if (await File('$path$suffix').length() > 0) {\n          throw const BackupException(BackupFailure.storageUnavailable);\n        }\n      } on PathNotFoundException {\n        continue;\n      } on FileSystemException {\n        throw const BackupException(BackupFailure.storageUnavailable);\n      }\n    }\n    return _database.inspectRecoveryDatabase(path,\n        scratchDirectory: scratchDirectory);\n  }\n\n  Future<void> _ensureNoPendingJournal() async {\n    final journal = await _journalStoreOrCreate.read();\n    if (journal != null) {\n      throw BackupException(journal.state == RestoreJournalState.rollbackFailed\n          ? BackupFailure.rollbackFailed\n          : BackupFailure.restoreBusy);\n    }\n  }\n\n",
+      "after": "    await _faultInjector.beforeRollbackSnapshot();\n    await _snapshots.createRawConsistentSnapshot(rollbackDbFile);\n    final inventory = await _inspectRollbackDatabase(rollbackDbFile,\n        scratchDirectory: rollbackDbPath);\n    await _faultInjector.beforeRollbackManagedFileCopy();\n    final source =\n        await BackupRollbackFiles.measure(liveManaged, allowMissingRoot: true);\n    await Directory(rollbackFilesPath).create(recursive: true);\n    await BackupFilesystem.copyDirectoryContents(\n      source: liveManaged,\n      target: Directory(rollbackFilesPath),\n    );\n    final copy =\n        await BackupRollbackFiles.measure(Directory(rollbackFilesPath));\n    copy.verifyInventory(inventory);\n    final dbHash = BackupFilesystem.sha256File(rollbackDbFile);\n    final dbKey = _relativeKey(rollbackDbPath);\n    final filesKey = _relativeKey(rollbackFilesPath);\n    final digest = source.digest(operationId, dbKey, filesKey, dbHash);\n    if (copy.digest(operationId, dbKey, filesKey, dbHash) != digest) {\n      throw const BackupException(BackupFailure.integrityMismatch);\n    }\n    await File(p.join(rollbackDbPath, 'rollback.sha256'))\n        .writeAsString(digest, flush: true);\n  }\n\n  Future<RecoveryFileInventory> _inspectRollbackDatabase(String path,\n      {required String scratchDirectory}) async {\n    // The installed VACUUM INTO copy must be self-contained. A non-empty\n    // sidecar can belong to a live writer; wait for a verifiable main file.\n    for (final suffix in ['-wal', '-journal']) {\n      try {\n        if (await File('$path$suffix').length() > 0) {\n          throw const BackupException(BackupFailure.storageUnavailable);\n        }\n      } on PathNotFoundException {\n        continue;\n      } on FileSystemException {\n        throw const BackupException(BackupFailure.storageUnavailable);\n      }\n    }\n    return _database.inspectRecoveryDatabase(path,\n        scratchDirectory: scratchDirectory);\n  }\n\n  Future<void> _ensureNoPendingJournal() async {\n    await BackupPreviewStaging.checkJournalLocation(_restoreRoot);\n    final journal = await _journalStoreOrCreate.read();\n    if (journal != null) {\n      throw BackupException(journal.state == RestoreJournalState.rollbackFailed\n          ? BackupFailure.rollbackFailed\n          : BackupFailure.restoreBusy);\n    }\n  }\n\n",
       "count": 1
     },
     {
@@ -170,6 +170,46 @@
     {
       "before": "      await _deleteIfExists(Directory(rollbackFilesPath));\n      await journalStore.clear();\n    } catch (_) {\n      // Contract: COMMITTED cleanup is best effort and never inverts success.\n    }\n  }\n",
       "after": "      await _deleteIfExists(Directory(rollbackFilesPath));\n      await journalStore.clear();\n      return true;\n    } catch (_) {\n      return false;\n    }\n  }\n",
+      "count": 1
+    },
+    {
+      "before": "  Future<void> beforeCommittedCleanup() async {}\n  Future<void> beforeRollbackDbRestore() async {}\n",
+      "after": "  Future<void> beforeCommittedCleanup() async {}\n  Future<void> beforeAbandonedPreviewEntryDelete() async {}\n  Future<void> beforeRollbackDbRestore() async {}\n",
+      "count": 1
+    },
+    {
+      "before": "  StagedRestore? _staged;\n  String? _stagedPackagePath;\n",
+      "after": "  StagedRestore? _staged;\n  BackupPreviewStaging? _previewOwner;\n  String? _stagedPackagePath;\n",
+      "count": 1
+    },
+    {
+      "before": "    final operationId = _operationIdFactory();\n    final stagingRoot = Directory(\n      p.join(_restoreRoot.path, 'staging', operationId),\n    );\n    await stagingRoot.create(recursive: true);\n    try {\n",
+      "after": "    final operationId = _operationIdFactory();\n    final stagingRoot =\n        await BackupPreviewStaging.createDirectory(_restoreRoot, operationId);\n    try {\n",
+      "count": 1
+    },
+    {
+      "before": "      await _verifyStagedContentAssets(staged);\n      _staged = staged;\n",
+      "after": "      await _verifyStagedContentAssets(staged);\n      _previewOwner =\n          await BackupPreviewStaging.hold(stagingRoot, staged.manifest);\n      _staged = staged;\n",
+      "count": 1
+    },
+    {
+      "before": "    if (staged != null) {\n      await _deleteIfExists(Directory(staged.stagingPath));\n    }\n",
+      "after": "    if (staged != null) {\n      var deleted = false;\n      try {\n        await _deleteIfExists(Directory(staged.stagingPath));\n        deleted = true;\n      } finally {\n        await _releasePreviewOwner(forget: deleted);\n      }\n    }\n",
+      "count": 1
+    },
+    {
+      "before": "      await _journalStoreOrCreate.clear();\n    }\n  }\n\n",
+      "after": "      await _journalStoreOrCreate.clear();\n    }\n  }\n\n  Future<void> _releasePreviewOwner({required bool forget}) async {\n    await _previewOwner?.release(forget: forget);\n    _previewOwner = null;\n  }\n\n  /// Simulates losing only the process's volatile preview and open descriptor.\n  /// The next runtime sees the exact durable bytes left by a pre-commit exit.\n  Future<void> simulatePreviewProcessExitForTesting() async {\n    _staged = null;\n    _stagedPackagePath = null;\n    await _releasePreviewOwner(forget: false);\n  }\n\n",
+      "count": 1
+    },
+    {
+      "before": "      phase = _RestoreCommitPhase.prepared;\n      await _faultInjector.afterJournalPrepared();\n",
+      "after": "      phase = _RestoreCommitPhase.prepared;\n      await _releasePreviewOwner(forget: true);\n      await _faultInjector.afterJournalPrepared();\n",
+      "count": 1
+    },
+    {
+      "before": "    try {\n      final value = await journalStore.read();\n      if (value == null) {\n        return BackupStartupRecovery(\n",
+      "after": "    try {\n      await BackupPreviewStaging.checkJournalLocation(_restoreRoot);\n      final value = await journalStore.read();\n      if (value == null) {\n        try {\n          if (_staged == null) {\n            await BackupPreviewStaging.reclaim(_restoreRoot,\n                beforeDelete: _faultInjector.beforeAbandonedPreviewEntryDelete);\n          }\n        } catch (error) {\n          final uncertainJournal = error is BackupException &&\n              error.failure == BackupFailure.journalInvalid;\n          return BackupStartupRecovery(\n            blocked: uncertainJournal,\n            diagnosticId: _diagnosticId(),\n            failure: uncertainJournal\n                ? BackupFailure.journalInvalid\n                : BackupFailure.storageUnavailable,\n          );\n        }\n        return BackupStartupRecovery(\n",
       "count": 1
     }
   ]

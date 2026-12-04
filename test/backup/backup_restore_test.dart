@@ -14,6 +14,7 @@ import 'package:shiroha_quiz/application/retrieval/semantic_embedding.dart';
 import 'package:shiroha_quiz/application/retrieval/semantic_request.dart';
 import 'package:shiroha_quiz/core/database/database_helper.dart';
 import 'package:shiroha_quiz/core/database/study_activity_v30_schema.dart';
+import 'package:shiroha_quiz/core/observability/log_writer.dart';
 import 'package:shiroha_quiz/core/observability/trace_context.dart';
 import 'package:shiroha_quiz/data/repositories/backup_database_authority.dart';
 import 'package:shiroha_quiz/data/repositories/backup_recovery_schema_inspection.dart';
@@ -31,6 +32,7 @@ import 'package:shiroha_quiz/domain/backup/restore_journal.dart';
 import 'package:shiroha_quiz/services/backup/backup_disk_space.dart';
 import 'package:shiroha_quiz/services/backup/backup_filesystem.dart';
 import 'package:shiroha_quiz/services/backup/backup_journal_store.dart';
+import 'package:shiroha_quiz/services/backup/backup_preview_staging.dart';
 import 'package:shiroha_quiz/services/backup/backup_restore_runtime.dart';
 import 'package:shiroha_quiz/services/file_library/managed_artifact_storage_adapter.dart';
 import 'package:shiroha_quiz/services/file_library/managed_file_storage_adapter.dart';
@@ -71,6 +73,7 @@ final class _Faults extends BackupFaultInjector {
     this.onBeforePreparedJournalWrite,
     this.onPermanentRollbackFailure,
     this.onBeforeCleanup,
+    this.onBeforePreviewDelete,
     this.onBeforePostSwapValidation,
   });
 
@@ -84,6 +87,7 @@ final class _Faults extends BackupFaultInjector {
   Future<void> Function()? onBeforePreparedJournalWrite;
   Future<void> Function()? onPermanentRollbackFailure;
   Future<void> Function()? onBeforeCleanup;
+  Future<void> Function()? onBeforePreviewDelete;
   Future<void> Function()? onBeforePostSwapValidation;
 
   @override
@@ -115,6 +119,9 @@ final class _Faults extends BackupFaultInjector {
   Future<void> beforeCommittedCleanup() =>
       onBeforeCleanup?.call() ?? Future.value();
   @override
+  Future<void> beforeAbandonedPreviewEntryDelete() =>
+      onBeforePreviewDelete?.call() ?? Future.value();
+  @override
   Future<void> beforePostSwapValidation() =>
       onBeforePostSwapValidation?.call() ?? Future.value();
 }
@@ -136,6 +143,7 @@ void main() {
   BackupRestoreRuntime runtime({
     BackupFaultInjector faults = const BackupFaultInjector(),
     BackupDiskSpaceProbe diskSpaceProbe = const _InfiniteDisk(),
+    Directory? environmentRestoreRoot,
   }) {
     return BackupRestoreRuntime(
       databaseAuthority: SqliteBackupDatabaseAuthority(
@@ -144,7 +152,7 @@ void main() {
       ),
       snapshotRepository: snapshots,
       managedFileStorage: storage,
-      restoreRoot: restoreRoot,
+      restoreRoot: environmentRestoreRoot ?? restoreRoot,
       managedFilesRoot: managedRoot,
       diskSpaceProbe: diskSpaceProbe,
       faultInjector: faults,
@@ -1522,5 +1530,353 @@ void main() {
     );
     final staging = Directory(p.join(restoreRoot.path, 'staging'));
     expect(staging.existsSync() ? staging.listSync() : const [], isEmpty);
+  });
+
+  Directory previewParent() => Directory(p.join(restoreRoot.path, 'staging'));
+  Directory previewDirectory() => previewParent()
+      .listSync(followLinks: false)
+      .whereType<Directory>()
+      .single;
+
+  test('startup reclaims a released pre-commit preview without touching LIVE',
+      () async {
+    final package = await exportPackage();
+    await mutateLive();
+    final content =
+        File(p.join(managedRoot.path, 'content_assets', 'source', 'item'));
+    await content.parent.create(recursive: true);
+    await content.writeAsString('local content');
+    await helper.close();
+    final liveDb = File(p.join(dbDir.path, DatabaseHelper.databaseFileName));
+    final sentinels = [
+      liveDb,
+      storage.resolveManagedFile('library/file-1'),
+      content,
+      File(package),
+      for (final path in [
+        p.join(temp.path, 'other-environment', 'runtime', 'restore', 'staging',
+            'keep'),
+        p.join(restoreRoot.path, 'export', 'keep'),
+        p.join(restoreRoot.path, 'rollback', 'keep'),
+      ])
+        File(path)
+          ..createSync(recursive: true)
+          ..writeAsStringSync('keep')
+    ];
+    final digests =
+        sentinels.map((f) => BackupFilesystem.sha256File(f.path)).toList();
+    final preparing = runtime();
+    await preparing.prepareRestore(package);
+    final directory = previewDirectory();
+    final stagedDb =
+        File(p.join(directory.path, BackupValues.databaseArchivePath));
+    expect(await stagedDb.exists(), isTrue);
+    expect(await BackupJournalStore(keyRoot: restoreRoot).read(), isNull);
+    expect((await preparing.recoverStartupIfNeeded()).blocked, isFalse);
+    expect((await runtime().recoverStartupIfNeeded()).blocked, isFalse);
+    expect(preparing.preparedRestore, isNotNull);
+    expect(await stagedDb.exists(), isTrue);
+    await preparing.simulatePreviewProcessExitForTesting();
+    final legacy = Directory(
+        p.join(previewParent().path, 'c8775349-9aee-48ba-82a3-986b5dbfdde6'));
+    await BackupFilesystem.copyDirectoryContents(
+        source: directory, target: legacy);
+    final kept = File(p.join(previewParent().path, 'unrelated.txt'))
+      ..writeAsStringSync('keep');
+
+    final messages = <String>[];
+    LogWriter.setRecordHandler((record) {
+      if (record.message == 'B0 startup recovery') {
+        messages.add(record.data['status'] as String);
+      }
+    });
+    addTearDown(() => LogWriter.setRecordHandler(null));
+    final restart = BackupRestoreCoordinator(operations: runtime());
+    for (var i = 0; i < 2; i++) {
+      final result = await restart.recoverStartupIfNeeded();
+      expect(result.blocked, isFalse);
+      expect(result.failure, isNull);
+      expect(result.recoveredJournalState, isNull);
+    }
+    expect(messages, ['checked', 'checked']);
+    expect(restart.preparedRestore, isNull);
+    expect(await directory.exists(), isFalse);
+    expect(
+        await File(p.join(legacy.path, BackupValues.databaseArchivePath))
+            .exists(),
+        isTrue);
+    expect(await kept.readAsString(), 'keep');
+    expect(await BackupJournalStore(keyRoot: restoreRoot).read(), isNull);
+    expect(sentinels.map((f) => BackupFilesystem.sha256File(f.path)), digests);
+    await expectLiveMutated();
+  });
+
+  Future<Process> previewProcess([String? package]) {
+    final parts =
+        p.split(File(Platform.resolvedExecutable).resolveSymbolicLinksSync());
+    final dart = p.joinAll([
+      ...parts.take(parts.lastIndexOf('cache') + 1),
+      'dart-sdk',
+      'bin',
+      Platform.isWindows ? 'dart.exe' : 'dart'
+    ]);
+    return Process.start(dart, [
+      '--packages=.dart_tool/package_config.json',
+      'test/backup/support/preview_owner_process.dart',
+      restoreRoot.path,
+      if (package != null) package,
+    ]);
+  }
+
+  test('a different OS process retains its preview until it exits', () async {
+    final child = await previewProcess(await exportPackage());
+    final errors = child.stderr.transform(utf8.decoder).join();
+    try {
+      expect(
+          await child.stdout
+              .transform(utf8.decoder)
+              .transform(const LineSplitter())
+              .first
+              .timeout(const Duration(seconds: 30)),
+          'ready');
+      final stage = previewDirectory();
+      final db = File(p.join(stage.path, BackupValues.databaseArchivePath));
+      final active = await runtime().recoverStartupIfNeeded();
+      expect(active.blocked, isFalse);
+      expect(active.failure, isNull);
+      expect(await db.exists(), isTrue);
+      child.stdin.writeln('exit');
+      await child.stdin.close();
+      expect(await child.exitCode.timeout(const Duration(seconds: 30)), 0);
+      expect(await errors, isEmpty);
+      final released = await runtime().recoverStartupIfNeeded();
+      expect(released.failure, isNull);
+      expect(released.recoveredJournalState, isNull);
+      expect(await previewParent().list().isEmpty, isTrue);
+    } finally {
+      child.kill();
+    }
+  });
+
+  test('two startups finishing the same released preview keep retry evidence',
+      () async {
+    final owner = runtime();
+    await owner.prepareRestore(await exportPackage());
+    await owner.simulatePreviewProcessExitForTesting();
+    final first = await previewProcess();
+    final errors = first.stderr.transform(utf8.decoder).join();
+    try {
+      expect(
+          await first.stdout
+              .transform(utf8.decoder)
+              .transform(const LineSplitter())
+              .first
+              .timeout(const Duration(seconds: 30)),
+          'ready');
+      final other = await runtime().recoverStartupIfNeeded();
+      expect(other.blocked, isFalse);
+      expect(other.recoveredJournalState, isNull);
+      if (other.failure == null) {
+        expect(await previewParent().list().isEmpty, isTrue);
+      } else {
+        expect(other.failure, BackupFailure.storageUnavailable);
+        expect(await previewParent().list().isEmpty, isFalse);
+      }
+      first.stdin.writeln('continue');
+      await first.stdin.close();
+      expect(await first.exitCode.timeout(const Duration(seconds: 30)),
+          anyOf(0, 2));
+      expect(await errors, isEmpty);
+      expect((await runtime().recoverStartupIfNeeded()).failure, isNull);
+      expect(await previewParent().list().isEmpty, isTrue);
+      await expectLiveRestored();
+    } finally {
+      first.kill();
+    }
+  });
+
+  test(
+      'partial orphan cleanup stays retryable without claiming recovery or blocking LIVE',
+      () async {
+    final preparing = runtime();
+    await preparing.prepareRestore(await exportPackage());
+    final stage = previewDirectory();
+    await preparing.simulatePreviewProcessExitForTesting();
+    var deletes = 0;
+    final messages = <String>[];
+    LogWriter.setRecordHandler((record) {
+      if (record.message == 'B0 startup recovery') {
+        messages.add(record.data['status'] as String);
+      }
+    });
+    addTearDown(() => LogWriter.setRecordHandler(null));
+    final interrupted = await BackupRestoreCoordinator(
+        operations: runtime(faults: _Faults(onBeforePreviewDelete: () async {
+      if (++deletes == 2) throw const FileSystemException('cleanup');
+    }))).recoverStartupIfNeeded();
+    expect(deletes, 2);
+    expect(interrupted.blocked, isFalse);
+    expect(interrupted.failure, BackupFailure.storageUnavailable);
+    expect(interrupted.recoveredJournalState, isNull);
+    expect(messages, ['deferred']);
+    expect(BackupRestoreMutationGate.instance.isMaintenance, isFalse);
+    expect(await stage.exists(), isTrue);
+    expect(
+        await File(p.join(stage.path, BackupValues.manifestArchivePath))
+            .exists(),
+        isTrue);
+    expect(await BackupJournalStore(keyRoot: restoreRoot).read(), isNull);
+    final retry = await runtime().recoverStartupIfNeeded();
+    expect(retry.failure, isNull);
+    expect(await previewParent().list().isEmpty, isTrue);
+    await expectLiveRestored();
+  });
+
+  test(
+      'malformed, unreadable and rollback-failed journals retain orphan evidence',
+      () async {
+    final preparing = runtime();
+    final package = await exportPackage();
+    await preparing.prepareRestore(package);
+    final stage = previewDirectory();
+    await preparing.simulatePreviewProcessExitForTesting();
+    final store = BackupJournalStore(keyRoot: restoreRoot);
+    final journalFile = File(store.journalPath);
+    await journalFile.create(recursive: true);
+    await journalFile.writeAsString('{"version":999}');
+    expect((await runtime().recoverStartupIfNeeded()).blocked, isTrue);
+    expect(await journalFile.readAsString(), '{"version":999}');
+    expect(await stage.exists(), isTrue);
+    await journalFile.delete();
+    final unreadable = Directory(store.journalPath)..createSync();
+    final blocked = await runtime().recoverStartupIfNeeded();
+    expect(blocked.blocked, isTrue);
+    expect(blocked.failure, BackupFailure.journalInvalid);
+    expect(await stage.exists(), isTrue);
+    await unreadable.delete();
+    final failing = runtime(
+        faults: _Faults(
+            onFilesReplaced: () async => throw StateError('swap'),
+            onPermanentRollbackFailure: () async =>
+                throw StateError('rollback')));
+    await failing.prepareRestore(package);
+    await expectLater(
+        failing.commitPreparedRestore(), throwsA(isA<BackupException>()));
+    final original = (await store.read())!;
+    expect(original.state, RestoreJournalState.rollbackFailed);
+    final terminal = await runtime().recoverStartupIfNeeded();
+    expect(terminal.blocked, isTrue);
+    expect(terminal.recoveredJournalState, RestoreJournalState.rollbackFailed);
+    expect((await store.read())!.encode(), original.encode());
+    for (final dir in [
+      stage,
+      Directory(store.resolveKey(original.stagingKey)),
+      Directory(store.resolveKey(original.rollbackFilesKey))
+    ]) {
+      expect(await dir.exists(), isTrue);
+    }
+  });
+
+  test('foreign entries and directory links in a preview are left in place',
+      () async {
+    final preparing = runtime();
+    await preparing.prepareRestore(await exportPackage());
+    final stage = previewDirectory();
+    await preparing.simulatePreviewProcessExitForTesting();
+    final foreign =
+        File(p.join(stage.path, 'files', 'library', 'not-in-manifest'));
+    await foreign.writeAsString('foreign');
+    final target = Directory(p.join(temp.path, 'other-environment'))
+      ..createSync();
+    final sentinel = File(p.join(target.path, 'outside'))
+      ..writeAsStringSync('keep');
+    Future<void> linkDirectory(String name, String destination) async {
+      if (Platform.isWindows) {
+        final result = await Process.run('powershell', [
+          '-NoProfile',
+          '-Command',
+          r'New-Item -ItemType Junction -Path $env:B0_TEST_LINK -Target $env:B0_TEST_TARGET | Out-Null'
+        ], environment: {
+          'B0_TEST_LINK': name,
+          'B0_TEST_TARGET': destination
+        });
+        expect(result.exitCode, 0);
+      } else {
+        await Link(name).create(destination);
+      }
+    }
+
+    final original = File(p.join(stage.path, BackupValues.databaseArchivePath));
+    await runtime().recoverStartupIfNeeded();
+    expect(await foreign.readAsString(), 'foreign');
+    expect(await original.exists(), isTrue);
+    await foreign.delete();
+    final assets = Directory(p.join(stage.path, 'files', 'content_assets'));
+    await assets.delete();
+    await linkDirectory(assets.path, target.path);
+    await runtime().recoverStartupIfNeeded();
+    expect(await original.exists(), isTrue);
+    expect(await sentinel.readAsString(), 'keep');
+    await Link(assets.path).delete();
+    final database = original.parent;
+    final moved = Directory(p.join(temp.path, 'saved-stage-database'));
+    final externalDb = File(p.join(target.path, 'shiroha.db'))
+      ..writeAsStringSync('external');
+    var substituted = false;
+    final raced =
+        await runtime(faults: _Faults(onBeforePreviewDelete: () async {
+      if (substituted) return;
+      substituted = true;
+      await database.rename(moved.path);
+      await linkDirectory(database.path, target.path);
+    })).recoverStartupIfNeeded();
+    expect(substituted, isTrue);
+    expect(raced.failure, BackupFailure.storageUnavailable);
+    expect(await externalDb.readAsString(), 'external');
+    await Link(database.path).delete();
+    await moved.rename(database.path);
+    final realStaging =
+        await previewParent().rename(p.join(target.path, 'staging'));
+    await linkDirectory(previewParent().path, realStaging.path);
+    await runtime().recoverStartupIfNeeded();
+    expect(await original.exists(), isTrue);
+    expect(await sentinel.readAsString(), 'keep');
+    await Link(previewParent().path).delete();
+    // A platform support-directory alias is legitimate. All lower environment
+    // paths retain their own identities and a redirect below it is rejected.
+    final alias = Directory(p.join(temp.path, 'support-alias'));
+    await linkDirectory(alias.path, target.path);
+    final canonical = await BackupPreviewStaging.resolveRestoreRoot(alias,
+        Directory(p.join(alias.path, 'development', 'runtime', 'restore')));
+    expect(
+        p.equals(canonical.path,
+            p.join(target.path, 'development', 'runtime', 'restore')),
+        isTrue);
+    final aliased = runtime(environmentRestoreRoot: canonical);
+    final copy = p.join(temp.path, 'package.shiroha');
+    await aliased.prepareRestore(copy);
+    await aliased.simulatePreviewProcessExitForTesting();
+    expect(
+        (await runtime(environmentRestoreRoot: canonical)
+                .recoverStartupIfNeeded())
+            .failure,
+        isNull);
+    expect(await Directory(p.join(canonical.path, 'staging')).list().isEmpty,
+        isTrue);
+    final changedEnvironment = Directory(p.join(target.path, 'production'));
+    await linkDirectory(
+        changedEnvironment.path, p.join(target.path, 'development'));
+    final redirected = await BackupPreviewStaging.resolveRestoreRoot(alias,
+        Directory(p.join(alias.path, 'production', 'runtime', 'restore')));
+    await expectLater(
+        runtime(environmentRestoreRoot: redirected).prepareRestore(copy),
+        throwsA(isA<BackupException>().having((e) => e.failure,
+            'redirected prepare', BackupFailure.journalInvalid)));
+    final rejected = await runtime(environmentRestoreRoot: redirected)
+        .recoverStartupIfNeeded();
+    expect(rejected.blocked, isTrue);
+    expect(rejected.failure, BackupFailure.journalInvalid);
+    await Link(changedEnvironment.path).delete();
+    await Link(alias.path).delete();
   });
 }

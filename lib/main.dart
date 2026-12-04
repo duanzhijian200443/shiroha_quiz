@@ -142,6 +142,7 @@ import 'services/agent/deepseek_responses_provider.dart';
 import 'services/agent/deepseek_agent_model_compatibility_adapter.dart';
 import 'services/backup/android_backup_directory_export.dart';
 import 'services/backup/backup_restore_runtime.dart';
+import 'services/backup/backup_preview_staging.dart';
 import 'services/bank_update_notifier.dart' as bank_updates;
 import 'services/import_review/import_perfect_auto_commit_service.dart';
 import 'services/file_library/file_ingestion_service.dart';
@@ -315,7 +316,9 @@ void runShirohaQuiz({
           snapshotRepository: backupSnapshotRepository,
           managedFileStorage: managedFileStorage,
           contentAssetStore: contentAssetStore,
-          restoreRoot: Directory(appDataPaths.restoreRoot),
+          restoreRoot: await BackupPreviewStaging.resolveRestoreRoot(
+              Directory(appDataPaths.applicationSupportRoot),
+              Directory(appDataPaths.restoreRoot)),
           managedFilesRoot: Directory(appDataPaths.managedFilesRoot),
         ),
       );
