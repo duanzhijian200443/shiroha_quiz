@@ -20,9 +20,9 @@ import 'package:shiroha_quiz/services/retrieval/deterministic_source_chunker.dar
 import 'package:shiroha_quiz/services/retrieval/parsed_artifact_retrieval_source.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'lexical_quality_baseline.dart';
+
 const _hiddenFact = '今天的隐藏数字是 59271';
-const _sourceSha256 =
-    'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -66,6 +66,23 @@ void main() {
   tearDown(() async {
     await DatabaseHelper.resetRuntimeProfileForTesting();
     if (await tempDir.exists()) await tempDir.delete(recursive: true);
+  });
+
+  test('offline Chinese and mixed-language lexical quality baseline', () async {
+    expect(await _indexBuildCount(), 0);
+    await checkLexicalQualityBaseline(
+      retrieval: retrievalService,
+      ingest: (fileId, markdown) => _ingestBytes(
+        tempDir: tempDir,
+        storage: originalStorage,
+        libraryRepository: libraryRepository,
+        fileId: fileId,
+        displayName: '$fileId.md',
+        mimeType: 'text/markdown',
+        storageKey: originalStorage.allocateStorageKey(fileId),
+        bytes: utf8.encode(markdown),
+      ),
+    );
   });
 
   test(
@@ -240,7 +257,7 @@ Future<void> _ingestBytes({
 }) async {
   final fixture = File(p.join(tempDir.path, displayName));
   await fixture.writeAsBytes(bytes);
-  await storage.copyIntoManagedStorage(
+  final copy = await storage.copyIntoManagedStorage(
     externalPath: fixture.path,
     storageKey: storageKey,
   );
@@ -250,8 +267,8 @@ Future<void> _ingestBytes({
       fileId: fileId,
       displayName: displayName,
       mimeType: mimeType,
-      sizeBytes: bytes.length,
-      sha256: _sourceSha256,
+      sizeBytes: copy.sizeBytes,
+      sha256: copy.sha256,
       storageKey: storageKey,
       createdAt: DateTime.utc(2026, 8, 14),
     ),
