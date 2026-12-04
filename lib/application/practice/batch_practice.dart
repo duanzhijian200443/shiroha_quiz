@@ -147,6 +147,24 @@ final class BatchPracticeSession {
       item.payload != null &&
       (item.finalCorrect == null || (manualRating && item.manualGrade == null));
 
+  /// The editor can supply an unsaved text draft for the first reveal.
+  bool allowsImmediateTextAi(BatchPracticeItem item) {
+    final view = item.view;
+    return mode == PracticeMode.immediate &&
+        phase == BatchPracticePhase.answering &&
+        strategy == PracticeStrategy.smart &&
+        !item.invalid &&
+        !item.settled &&
+        item.modality == AnswerAttemptModality.text &&
+        (!item.revealed ||
+            (item.finalCorrect == null &&
+                (item.original == PracticeVerdict.none ||
+                    item.original == PracticeVerdict.failed))) &&
+        view != null &&
+        view.kind == PracticeQuestionKind.shortAnswer &&
+        view.canJudgeShortAnswerAsText;
+  }
+
   bool requiresBudgetSelfReview(BatchPracticeItem item) =>
       strategy == PracticeStrategy.smart &&
       item.finalCorrect == null &&
@@ -281,14 +299,8 @@ class BatchPracticeCommand {
         item.payload == null) {
       throw BatchPracticeConflict();
     }
-    if (item.revealed &&
-        !(requestAi &&
-            item.modality == AnswerAttemptModality.text &&
-            view.kind == PracticeQuestionKind.shortAnswer &&
-            session.strategy == PracticeStrategy.smart &&
-            (item.original == PracticeVerdict.none ||
-                item.original == PracticeVerdict.failed) &&
-            item.finalCorrect == null)) {
+    final requestTextAi = requestAi && session.allowsImmediateTextAi(item);
+    if (item.revealed && !requestTextAi) {
       throw BatchPracticeConflict();
     }
     final payload = jsonDecode(item.payload!) as Map<String, dynamic>;
@@ -302,11 +314,7 @@ class BatchPracticeCommand {
       } else if (view.kind == PracticeQuestionKind.fillBlank) {
         verdict =
             judgePracticeFill(payload['text'] as String, view.comparableAnswer);
-      } else if (requestAi &&
-          session.strategy == PracticeStrategy.smart &&
-          view.kind == PracticeQuestionKind.shortAnswer &&
-          view.canJudgeShortAnswerAsText &&
-          judgeText != null) {
+      } else if (requestTextAi && judgeText != null) {
         final latest = await loadExisting(session);
         if (latest == null || latest.revision != session.revision) {
           throw BatchPracticeConflict();

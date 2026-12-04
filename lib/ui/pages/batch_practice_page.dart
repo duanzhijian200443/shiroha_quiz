@@ -907,6 +907,8 @@ class _BatchPracticePageState extends State<BatchPracticePage>
     final item = session.items[index];
     final view = item.view;
     final immediate = session.mode == PracticeMode.immediate;
+    final canRequestTextAi =
+        widget.command.judgeText != null && session.allowsImmediateTextAi(item);
     final answering = session.phase == BatchPracticePhase.answering &&
         (!immediate || (!item.revealed && !item.settled));
     final payload = _dirty ? _draft : item.payload;
@@ -999,9 +1001,7 @@ class _BatchPracticePageState extends State<BatchPracticePage>
           FilledButton(
               onPressed: _busy || payload == null ? null : () => _reveal(item),
               child: const Text('查看答案并判定')),
-          if (view != null &&
-              view.canJudgeShortAnswerAsText &&
-              session.strategy == PracticeStrategy.smart)
+          if (canRequestTextAi)
             OutlinedButton(
                 onPressed: _busy || payload == null
                     ? null
@@ -1016,10 +1016,7 @@ class _BatchPracticePageState extends State<BatchPracticePage>
                 child:
                     Text(_pendingPhotoItemId == item.id ? '重试提交作答' : '拍照作答')),
         ] else if (!item.invalid && !item.settled && payload != null) ...[
-          if (view != null &&
-              view.canJudgeShortAnswerAsText &&
-              session.strategy == PracticeStrategy.smart &&
-              item.finalCorrect == null)
+          if (canRequestTextAi)
             OutlinedButton(
                 onPressed: _busy ? null : () => _reveal(item, requestAi: true),
                 child: const Text('呼叫 AI 助教判卷')),

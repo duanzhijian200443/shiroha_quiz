@@ -584,6 +584,125 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  Future<BatchPracticeSession> prepareRevealedShortAnswer(
+      PracticeVerdict verdict,
+      {bool uncertainPhoto = false}) async {
+    mode = PracticeMode.immediate;
+    strategy = PracticeStrategy.smart;
+    final round =
+        await command.openFormal(PracticeOrigin.bank(_bank, null), bank: _bank);
+    final item = round.items.first;
+    if (uncertainPhoto) {
+      return command.savePhoto(
+          round,
+          item.id,
+          AnswerAttempt(
+              attemptId: item.id,
+              questionId: item.questionId,
+              sessionKind: AnswerAttemptSessionKind.normal,
+              modality: AnswerAttemptModality.image,
+              answerPayloadJson: AnswerAttemptPayload.image(
+                  sourceFileId: 'synthetic-photo',
+                  transcription: '照片转录',
+                  feedback: '已存反馈'),
+              correctness: null,
+              answeredAt: 123));
+    }
+    final saved = await command.edit(round, item.id, answer('已存文字'));
+    return BatchPracticeRepository(Future.value(db))
+        .revealItem(saved, item.id, (verdict: verdict, feedback: '已存反馈'));
+  }
+
+  for (final photo in [false, true]) {
+    testWidgets(
+        'immediate ${photo ? 'uncertain photo' : 'partial text'} keeps manual confirmation without a text AI retry',
+        (tester) async {
+      final original = photo ? PracticeVerdict.none : PracticeVerdict.partial;
+      late BatchPracticeSession round;
+      late List<Map<String, Object?>> attempts, reviewStates;
+      await tester.runAsync(() async {
+        round =
+            await prepareRevealedShortAnswer(original, uncertainPhoto: photo);
+        attempts = await db.query('answer_attempts');
+        reviewStates = await db.query('review_states');
+        expect(attempts, hasLength(photo ? 1 : 0));
+        await expectLater(
+            command.revealItem(round, round.items.first.id, requestAi: true),
+            throwsA(isA<BatchPracticeConflict>()));
+      });
+      await tester.pumpWidget(MaterialApp(
+          home: BatchPracticePage(
+              bankName: _bank, initialSession: round, command: command)));
+      await _wait(tester, () => find.text('已存反馈').evaluate().isNotEmpty);
+      expect(find.text('呼叫 AI 助教判卷'), findsNothing);
+      final confirm = find.widgetWithText(FilledButton, '确认本题结果并继续');
+      expect(tester.widget<FilledButton>(confirm).onPressed, isNull);
+      await _tap(tester, find.widgetWithText(ChoiceChip, '正确'));
+      await _wait(
+          tester, () => tester.widget<FilledButton>(confirm).onPressed != null);
+      await tester.runAsync(() async {
+        final decided = (await command.loadExisting(round))!.items.first;
+        expect(decided.original, original);
+        expect(decided.finalCorrect, isTrue);
+        expect(decided.settled, isFalse);
+        expect(await db.query('answer_attempts'), attempts);
+        expect(await db.query('review_states'), reviewStates);
+        expect(await db.query('review_logs'), isEmpty);
+        expect(await db.query('practice_confirmations'), isEmpty);
+      });
+      await _tap(tester, confirm);
+      await _wait(
+          tester, () => find.text('第 2 / 2 题 · 未答').evaluate().isNotEmpty);
+      await tester.runAsync(() async {
+        final settled = (await command.loadExisting(round))!.items.first;
+        expect(settled.settled, isTrue);
+        expect(settled.finalCorrect, isTrue);
+        final saved = await db.query('answer_attempts');
+        expect(saved, hasLength(1));
+        if (photo) expect(saved, attempts);
+        expect((await db.query('review_logs')).single['grade'], 3);
+        expect((await db.query('practice_confirmations')).single['original'],
+            original.name);
+      });
+      expect(sends, isEmpty);
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  for (final original in [PracticeVerdict.none, PracticeVerdict.failed]) {
+    testWidgets('immediate revealed ${original.name} text retries explicitly',
+        (tester) async {
+      late BatchPracticeSession round;
+      await tester.runAsync(() async {
+        round = await prepareRevealedShortAnswer(original);
+      });
+      await tester.pumpWidget(MaterialApp(
+          home: BatchPracticePage(
+              bankName: _bank, initialSession: round, command: command)));
+      final retry = find.text('呼叫 AI 助教判卷');
+      await _wait(tester, () => retry.evaluate().isNotEmpty);
+      await _tap(tester, retry);
+      await tester.pumpAndSettle();
+      expect(sends, isEmpty);
+      await _tap(tester, find.text('确认发送'));
+      await _wait(tester, () => find.text('单题 AI 反馈').evaluate().isNotEmpty);
+      expect(sends, [
+        ['已存文字']
+      ]);
+      expect(retry, findsNothing);
+      await tester.runAsync(() async {
+        final judged = (await command.loadExisting(round))!.items.first;
+        expect(judged.original, PracticeVerdict.correct);
+        expect(judged.finalCorrect, isTrue);
+        expect(judged.settled, isFalse);
+        expect(await db.query('answer_attempts'), isEmpty);
+        expect(await db.query('review_logs'), isEmpty);
+        expect(await db.query('practice_confirmations'), isEmpty);
+      });
+      expect(tester.takeException(), isNull);
+    });
+  }
+
   testWidgets(
       'immediate fill uses local key and manual Again adds a fresh position',
       (tester) async {
