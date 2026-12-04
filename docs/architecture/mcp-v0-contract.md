@@ -135,7 +135,7 @@ Output fields:
 | `question_count` | Count |
 | `mastered_count` | Count |
 | `due_count` | Count |
-| `today_practice_count` | Count for the timezone's current day |
+| `today_practice_count` | Distinct questions with a formal review log from local midnight (inclusive) to the next local midnight (exclusive) in the selected timezone |
 | `wrong_question_count` | Count |
 
 No raw logs, answer text, or AI evaluation are returned.

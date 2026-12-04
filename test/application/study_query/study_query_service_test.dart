@@ -880,6 +880,7 @@ final class _BoomMetricsPort implements StudyMetricsQueryPort {
     String? bankName,
     required int nowUnixSeconds,
     required int todayStartUnixSeconds,
+    required int todayEndUnixSeconds,
   }) async =>
       _boom();
 

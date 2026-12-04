@@ -418,6 +418,7 @@ class ReviewRepository implements StudyMetricsQueryPort {
     String? bankName,
     required int nowUnixSeconds,
     required int todayStartUnixSeconds,
+    required int todayEndUnixSeconds,
     bool wrongBookOnly = false,
   }) async {
     final rows = await _metricsQueryRows((db) {
@@ -428,7 +429,7 @@ class ReviewRepository implements StudyMetricsQueryPort {
           COUNT(CASE WHEN rs.state = 3 THEN q.id END) AS mastered_count,
           COUNT(CASE WHEN rs.next_review_time <= ? THEN q.id END) AS due_count,
           COUNT(CASE WHEN q.id IN (
-            SELECT question_id FROM review_logs WHERE review_time >= ?
+            SELECT question_id FROM review_logs WHERE review_time >= ? AND review_time < ?
           ) THEN q.id END) AS today_practice_count,
           COUNT(CASE WHEN (
             EXISTS (
@@ -445,7 +446,13 @@ class ReviewRepository implements StudyMetricsQueryPort {
           OR (rs.lapses IS NOT NULL AND rs.lapses > 0)
         )''' : ''}
       ''',
-        <Object?>[nowUnixSeconds, todayStartUnixSeconds, bankName, bankName],
+        <Object?>[
+          nowUnixSeconds,
+          todayStartUnixSeconds,
+          todayEndUnixSeconds,
+          bankName,
+          bankName
+        ],
       );
     });
     final row = rows.single;

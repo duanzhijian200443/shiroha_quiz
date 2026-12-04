@@ -11,12 +11,14 @@ final class TodayStudyMetricsQuery extends ReviewRepository {
     String? bankName,
     required int nowUnixSeconds,
     required int todayStartUnixSeconds,
+    required int todayEndUnixSeconds,
     bool wrongBookOnly = false,
   }) =>
       super.getStudyOverviewCounts(
         bankName: bankName == '🔥 全局错题本' ? null : bankName,
         nowUnixSeconds: nowUnixSeconds,
         todayStartUnixSeconds: todayStartUnixSeconds,
+        todayEndUnixSeconds: todayEndUnixSeconds,
         wrongBookOnly: wrongBookOnly || bankName == '🔥 全局错题本',
       );
 }

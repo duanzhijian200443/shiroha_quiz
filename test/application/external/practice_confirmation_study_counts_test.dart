@@ -92,6 +92,10 @@ void main() {
           todayStartUnixSeconds:
               DateTime.utc(instant.year, instant.month, instant.day)
                       .millisecondsSinceEpoch ~/
+                  1000,
+          todayEndUnixSeconds:
+              DateTime.utc(instant.year, instant.month, instant.day + 1)
+                      .millisecondsSinceEpoch ~/
                   1000);
       final ctx = await read.openStudyContext(session: h.s.session);
       final external =
