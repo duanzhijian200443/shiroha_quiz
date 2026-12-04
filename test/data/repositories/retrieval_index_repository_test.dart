@@ -94,6 +94,69 @@ void main() {
     });
   }
 
+  test('cache reuse compares lexical columns and every source coordinate',
+      () async {
+    final db = await openSyntheticRetrievalDatabase();
+    addTearDown(db.close);
+    final repo = SqliteRetrievalIndexRepository();
+    final snapshot = syntheticRetrievalSnapshot();
+    final chunks = syntheticRetrievalChunks(paragraphs: 2);
+    await _ensure(repo, snapshot, chunks);
+    final original = await _cacheRows(db);
+    final hits = (await _search(repo, snapshot)).hits.map(retrievalHitValues);
+    for (final change in <String, Object?>{
+      'heading': 'spurious',
+      'body': 'spurious',
+      'part_ordinal': 7,
+      'window_ordinal': 7,
+      'page_number': 7,
+      'block_id': null,
+      'reading_order': 7,
+      'end_page_number': 7,
+      'end_block_id': null,
+      'end_reading_order': 7,
+    }.entries) {
+      await db.update('retrieval_chunks', {change.key: change.value},
+          where: 'chunk_id = ?', whereArgs: [chunks.last.chunkId]);
+      expect(await _ensure(repo, snapshot, chunks),
+          RetrievalBuildEffect.derivedCache,
+          reason: change.key);
+      expect(await _cacheRows(db), original, reason: change.key);
+      expect((await _search(repo, snapshot)).hits.map(retrievalHitValues), hits,
+          reason: change.key);
+      expect(
+          await db.rawQuery(
+              'SELECT rowid FROM retrieval_chunks_fts WHERE retrieval_chunks_fts MATCH ?',
+              ['"spurious"']),
+          isEmpty,
+          reason: change.key);
+    }
+    expect(
+        await _ensure(repo, snapshot, chunks), RetrievalBuildEffect.unchanged);
+  });
+
+  test('zero-token chunk has an indexed row and reuses its build', () async {
+    final db = await openSyntheticRetrievalDatabase();
+    addTearDown(db.close);
+    final repo = SqliteRetrievalIndexRepository();
+    final snapshot = syntheticRetrievalSnapshot();
+    final chunks = [
+      _chunk(
+          id: 'punctuation',
+          artifact: snapshot.artifactId,
+          revision: snapshot.revision,
+          ordinal: 0,
+          heading: '',
+          content: '…')
+    ];
+    expect(await _ensure(repo, snapshot, chunks),
+        RetrievalBuildEffect.derivedCache);
+    expect(await db.query('retrieval_chunks_fts_docsize'), hasLength(1));
+    expect((await _search(repo, snapshot)).hits, isEmpty);
+    expect(
+        await _ensure(repo, snapshot, chunks), RetrievalBuildEffect.unchanged);
+  });
+
   test(
       'later batch failure rolls back earlier chunks, FTS and head replacement',
       () async {
@@ -442,6 +505,42 @@ void main() {
     );
     expect(await db.query('retrieval_index_builds'), isEmpty);
     await db.close();
+  });
+
+  test('stale cache cannot be reused or unsafely cleaned for a new generation',
+      () async {
+    final db = await openSyntheticRetrievalDatabase();
+    addTearDown(db.close);
+    final repo = SqliteRetrievalIndexRepository();
+    final old = syntheticRetrievalSnapshot();
+    final oldChunks = syntheticRetrievalChunks(paragraphs: 2);
+    await _ensure(repo, old, oldChunks);
+    final next = syntheticRetrievalSnapshot(revision: 2);
+    await db.update(
+        'parsed_artifacts',
+        {
+          'artifact_id': next.artifactId,
+          'revision': next.revision,
+          'payload_sha256': next.payloadDigest
+        },
+        where: 'file_id = ?',
+        whereArgs: [next.fileId]);
+    await expectLater(
+        _ensure(repo, old, oldChunks),
+        throwsA(isA<RetrievalException>().having(
+            (e) => e.failure, 'failure', RetrievalFailure.sourceChanged)));
+    await db.execute('''
+      INSERT INTO retrieval_chunks_fts(retrieval_chunks_fts, rowid, heading, body)
+      SELECT 'delete', rowid, heading, body FROM retrieval_chunks WHERE chunk_id = ?
+    ''', [oldChunks.last.chunkId]);
+    final before = await _cacheRows(db);
+    await expectLater(
+        _ensure(
+            repo, next, syntheticRetrievalChunks(paragraphs: 1, revision: 2)),
+        throwsA(isA<RetrievalException>()));
+    expect(await _cacheRows(db), before);
+    expect((await _search(repo, next)).hits, isEmpty);
+    expect((await _search(repo, old)).sourceChangedFileIds, [old.fileId]);
   });
 }
 

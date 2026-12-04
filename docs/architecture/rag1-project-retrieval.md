@@ -58,6 +58,22 @@ Build creation, chunk insertion, head replacement, and old-build cleanup are
 transactional. A failed build never falls back to an older generation.
 Deletion cascades derived rows only and never changes authoritative content.
 
+Cache reuse requires the current F1 tuple, the exact visible build and an
+ordered match of every persisted chunk field against the current projection,
+including lexical heading/body and provenance. Each content row must have its
+own FTS5 columnsize entry, including rows with zero tokens. An unconstrained
+external-content query reads from `retrieval_chunks` and cannot establish
+index membership.
+
+A missing chunk or a changed projection triggers a rebuild in the existing
+transaction. Before cascading deletes for that file, every surviving content
+row in its builds must have an indexed row. Replaying the delete trigger for
+an already absent FTS entry can damage shared ranking statistics. The old
+indexed rowids must disappear before new inserts can reuse them. The rebuilt
+chunk and indexed-row counts must agree with the projection before the head
+is published. Failure rolls back the transaction, reports `indexBuildFailed`
+for the file and excludes it from search.
+
 Queries capture the ordered distinct scope and current artifact tuples,
 ensure exact builds, validate current tuples again, then execute inside a
 SQLite read transaction that joins both the visible retrieval head and current

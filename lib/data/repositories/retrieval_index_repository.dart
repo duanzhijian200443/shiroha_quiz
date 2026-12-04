@@ -26,7 +26,7 @@ final class SqliteRetrievalIndexRepository
       : _databaseHelper = databaseHelper ?? DatabaseHelper.instance;
   final DatabaseHelper _databaseHelper;
   final Map<String, Future<void>> _ensureChains = <String, Future<void>>{};
-  static const int _chunkInsertBatchSize = 256;
+  static const int _chunkBatchSize = 256;
 
   @override
   Future<void> ensureBuild(
@@ -67,89 +67,23 @@ final class SqliteRetrievalIndexRepository
       String lexicalProjectionVersion,
       List<RetrievalChunk> chunks) async {
     final db = await _databaseHelper.database;
-    if (chunks.asMap().entries.any((entry) =>
-        entry.key != entry.value.ordinal ||
-        entry.value.fileId != snapshot.fileId ||
-        entry.value.artifactId != snapshot.artifactId ||
-        entry.value.revision != snapshot.revision)) {
+    if (!_chunksBelongTo(snapshot, chunks)) {
       throw const RetrievalException(RetrievalFailure.internalError);
     }
     final chunkDigest = _chunkDigest(chunks);
     final buildId = _buildId(
         snapshot, chunkerVersion, lexicalProjectionVersion, chunkDigest);
     final changed = await db.transaction<bool>((txn) async {
-      final hit = await txn.rawQuery('''
-        SELECT b.build_id, b.chunk_count, b.chunk_digest FROM retrieval_index_heads h
-        JOIN retrieval_index_builds b ON b.build_id = h.build_id
-        WHERE h.file_id = ? AND b.artifact_id = ? AND b.revision = ?
-          AND b.payload_digest = ? AND b.chunker_version = ? AND b.lexical_projection_version = ?
-      ''', <Object?>[
-        snapshot.fileId,
-        snapshot.artifactId,
-        snapshot.revision,
-        snapshot.payloadDigest,
-        chunkerVersion,
-        lexicalProjectionVersion
-      ]);
-      if (hit.isNotEmpty) {
-        final storedChunks = await txn.query('retrieval_chunks',
-            columns: <String>[
-              'chunk_id',
-              'ordinal',
-              'safe_content',
-              'content_hash',
-              'safe_heading',
-              'kind',
-              'locator'
-            ],
-            where: 'build_id = ?',
-            whereArgs: <Object?>[hit.single['build_id']],
-            orderBy: 'ordinal ASC');
-        final storedDigest = sha256
-            .convert(utf8
-                .encode(storedChunks.map((row) => row['chunk_id']).join('\n')))
-            .toString();
-        final ftsRows = await txn.rawQuery('''
-          SELECT count(*) AS count FROM retrieval_chunks_fts f
-          JOIN retrieval_chunks c ON c.rowid = f.rowid
-          WHERE c.build_id = ?
-        ''', <Object?>[hit.single['build_id']]);
-        final rowsMatch = storedChunks.length == chunks.length &&
-            storedChunks.asMap().entries.every((entry) {
-              final expected = chunks[entry.key];
-              final row = entry.value;
-              return row['chunk_id'] == expected.chunkId &&
-                  row['ordinal'] == expected.ordinal &&
-                  row['safe_content'] == expected.content &&
-                  row['content_hash'] == expected.contentHash &&
-                  row['safe_heading'] == expected.heading &&
-                  row['kind'] == expected.kind.name &&
-                  row['locator'] == expected.locator;
-            });
-        if (hit.single['chunk_count'] == chunks.length &&
-            hit.single['chunk_digest'] == chunkDigest &&
-            rowsMatch &&
-            storedDigest == chunkDigest &&
-            ftsRows.single['count'] == chunks.length) {
-          return false;
-        }
-        await txn.delete('retrieval_index_builds',
-            where: 'build_id = ?',
-            whereArgs: <Object?>[hit.single['build_id']]);
-      }
-      final current = await txn.query('parsed_artifacts',
-          columns: <String>['artifact_id', 'revision', 'payload_sha256'],
-          where: 'file_id = ?',
-          whereArgs: <Object?>[snapshot.fileId],
-          limit: 1);
-      if (current.isEmpty ||
-          current.single['artifact_id'] != snapshot.artifactId ||
-          current.single['revision'] != snapshot.revision ||
-          current.single['payload_sha256'] != snapshot.payloadDigest) {
+      final head = await _currentBuild(
+          txn, snapshot, chunkerVersion, lexicalProjectionVersion);
+      if (head == null) {
         throw const RetrievalException(RetrievalFailure.sourceChanged);
       }
-      await txn.delete('retrieval_index_builds',
-          where: 'build_id = ?', whereArgs: <Object?>[buildId]);
+      if (_matchesBuild(head, buildId, chunks.length, chunkDigest) &&
+          await _matchesIndexedChunks(txn, buildId, chunks)) {
+        return false;
+      }
+      await _clearBuildsForReplacement(txn, snapshot.fileId);
       await txn.insert(
           'retrieval_index_builds',
           <String, Object?>{
@@ -171,23 +105,61 @@ final class SqliteRetrievalIndexRepository
       for (final chunk in chunks) {
         batch.insert('retrieval_chunks', _chunkValues(buildId, chunk),
             conflictAlgorithm: ConflictAlgorithm.abort);
-        if (batch.length == _chunkInsertBatchSize) {
+        if (batch.length == _chunkBatchSize) {
           await batch.commit(noResult: true);
           batch = txn.batch();
         }
       }
       if (batch.length > 0) await batch.commit(noResult: true);
+      final counts = (await txn.rawQuery('''
+        SELECT count(*) AS chunks, count(d.id) AS indexed FROM retrieval_chunks c
+        LEFT JOIN retrieval_chunks_fts_docsize d ON d.id = c.rowid
+        WHERE c.build_id = ?
+      ''', [buildId])).single;
+      if (counts['chunks'] != chunks.length ||
+          counts['indexed'] != chunks.length) {
+        throw const RetrievalException(RetrievalFailure.internalError);
+      }
       await txn.insert('retrieval_index_heads',
           <String, Object?>{'file_id': snapshot.fileId, 'build_id': buildId},
           conflictAlgorithm: ConflictAlgorithm.replace);
-      await txn.delete('retrieval_index_builds',
-          where: 'file_id = ? AND build_id <> ?',
-          whereArgs: <Object?>[snapshot.fileId, buildId]);
       return true;
     });
     return changed
         ? RetrievalBuildEffect.derivedCache
         : RetrievalBuildEffect.unchanged;
+  }
+
+  Future<void> _clearBuildsForReplacement(
+      Transaction txn, String fileId) async {
+    // Cascades also retire older builds. Replaying an FTS delete for an
+    // absent row can corrupt shared statistics even when SQLite accepts it.
+    final oldRows = await txn.rawQuery('''
+      SELECT d.id AS indexed_rowid FROM retrieval_index_builds b
+      JOIN retrieval_chunks c ON c.build_id = b.build_id
+      LEFT JOIN retrieval_chunks_fts_docsize d ON d.id = c.rowid
+      WHERE b.file_id = ?
+    ''', [fileId]);
+    if (oldRows.any((row) => row['indexed_rowid'] == null)) {
+      throw const RetrievalException(RetrievalFailure.internalError);
+    }
+    await txn.delete('retrieval_index_builds',
+        where: 'file_id = ?', whereArgs: [fileId]);
+    // Verify the old rowids before new chunk inserts can reuse them.
+    for (var start = 0; start < oldRows.length; start += _chunkBatchSize) {
+      final ids = oldRows
+          .skip(start)
+          .take(_chunkBatchSize)
+          .map((row) => row['indexed_rowid'])
+          .toList();
+      final placeholders = List.filled(ids.length, '?').join(',');
+      final remaining = await txn.rawQuery(
+          'SELECT id FROM retrieval_chunks_fts_docsize WHERE id IN ($placeholders) LIMIT 1',
+          ids);
+      if (remaining.isNotEmpty) {
+        throw const RetrievalException(RetrievalFailure.internalError);
+      }
+    }
   }
 
   @override
@@ -331,56 +303,18 @@ final class SqliteRetrievalIndexRepository
     final digest = _chunkDigest(chunks);
     final buildId = _buildId(file, chunkerVersion, lexicalVersion, digest);
     check();
-    final heads = await txn.rawQuery('''
-      SELECT a.artifact_id, a.revision, a.payload_sha256,
-             b.build_id, b.chunk_count, b.chunk_digest
-      FROM parsed_artifacts a
-      LEFT JOIN retrieval_index_heads h ON h.file_id = a.file_id
-      LEFT JOIN retrieval_index_builds b ON b.build_id = h.build_id
-        AND b.file_id = a.file_id AND b.artifact_id = a.artifact_id
-        AND b.revision = a.revision AND b.payload_digest = a.payload_sha256
-        AND b.chunker_version = ? AND b.lexical_projection_version = ?
-      WHERE a.file_id = ?
-    ''', [chunkerVersion, lexicalVersion, file.fileId]);
+    final head = await _currentBuild(txn, file, chunkerVersion, lexicalVersion);
     check();
-    if (heads.isEmpty ||
-        heads.single['artifact_id'] != file.artifactId ||
-        heads.single['revision'] != file.revision ||
-        heads.single['payload_sha256'] != file.payloadDigest) {
+    if (head == null) {
       throw const SemanticException(SemanticFailure.sourceChanged);
     }
-    if (heads.single['build_id'] != buildId ||
-        heads.single['chunk_count'] != chunks.length ||
-        heads.single['chunk_digest'] != digest) {
+    if (!_matchesBuild(head, buildId, chunks.length, digest) ||
+        !_chunksBelongTo(file, chunks)) {
       throw const SemanticException(SemanticFailure.fallbackUnverified);
     }
-    // An unconstrained FTS5 external-content SELECT reads the content table.
-    // The v21 index uses the default columnsize table, which also records
-    // indexed rows with zero tokens. Require each projected row to have one.
     check();
-    final rows = await txn.rawQuery('''
-      SELECT c.*, d.id AS indexed_rowid FROM retrieval_chunks c
-      LEFT JOIN retrieval_chunks_fts_docsize d ON d.id = c.rowid
-      WHERE c.build_id = ? ORDER BY c.ordinal ASC LIMIT ?
-    ''', [buildId, chunks.length + 1]);
-    check();
-    if (rows.length != chunks.length) {
+    if (!await _matchesIndexedChunks(txn, buildId, chunks, check: check)) {
       throw const SemanticException(SemanticFailure.fallbackUnverified);
-    }
-    for (var i = 0; i < rows.length; i++) {
-      final chunk = chunks[i];
-      final row = rows[i];
-      if (chunk.fileId != file.fileId ||
-          chunk.artifactId != file.artifactId ||
-          chunk.revision != file.revision ||
-          chunk.sourceRef.sourceId != file.artifactId ||
-          chunk.ordinal != i ||
-          row['indexed_rowid'] == null ||
-          !_chunkValues(buildId, chunk)
-              .entries
-              .every((e) => row[e.key] == e.value)) {
-        throw const SemanticException(SemanticFailure.fallbackUnverified);
-      }
     }
   }
 
@@ -410,6 +344,72 @@ final class SqliteRetrievalIndexRepository
       );
     });
   }
+}
+
+bool _chunksBelongTo(
+        RetrievalArtifactSnapshot file, List<RetrievalChunk> chunks) =>
+    chunks.asMap().entries.every((entry) =>
+        entry.value.ordinal == entry.key &&
+        entry.value.fileId == file.fileId &&
+        entry.value.artifactId == file.artifactId &&
+        entry.value.revision == file.revision &&
+        entry.value.sourceRef.sourceId == file.artifactId);
+
+// A missing artifact tuple returns no row. A current artifact with no
+// applicable visible build returns a row with null build columns.
+Future<Map<String, Object?>?> _currentBuild(
+    Transaction txn,
+    RetrievalArtifactSnapshot file,
+    String chunkerVersion,
+    String lexicalVersion) async {
+  final heads = await txn.rawQuery('''
+    SELECT b.build_id, b.chunk_count, b.chunk_digest
+    FROM parsed_artifacts a
+    LEFT JOIN retrieval_index_heads h ON h.file_id = a.file_id
+    LEFT JOIN retrieval_index_builds b ON b.build_id = h.build_id
+      AND b.file_id = a.file_id AND b.artifact_id = a.artifact_id
+      AND b.revision = a.revision AND b.payload_digest = a.payload_sha256
+      AND b.chunker_version = ? AND b.lexical_projection_version = ?
+    WHERE a.file_id = ? AND a.artifact_id = ? AND a.revision = ? AND a.payload_sha256 = ?
+  ''', [
+    chunkerVersion,
+    lexicalVersion,
+    file.fileId,
+    file.artifactId,
+    file.revision,
+    file.payloadDigest
+  ]);
+  return heads.isEmpty ? null : heads.single;
+}
+
+bool _matchesBuild(
+        Map<String, Object?> head, String buildId, int count, String digest) =>
+    head['build_id'] == buildId &&
+    head['chunk_count'] == count &&
+    head['chunk_digest'] == digest;
+
+Future<bool> _matchesIndexedChunks(
+    Transaction txn, String buildId, List<RetrievalChunk> chunks,
+    {void Function()? check}) async {
+  // An unconstrained external-content FTS query mirrors retrieval_chunks.
+  // The v21 columnsize table records indexed rowids, even for zero tokens.
+  final rows = await txn.rawQuery('''
+    SELECT c.*, d.id AS indexed_rowid FROM retrieval_chunks c
+    LEFT JOIN retrieval_chunks_fts_docsize d ON d.id = c.rowid
+    WHERE c.build_id = ? ORDER BY c.ordinal ASC LIMIT ?
+  ''', [buildId, chunks.length + 1]);
+  check?.call();
+  if (rows.length != chunks.length) return false;
+  for (var i = 0; i < rows.length; i++) {
+    final row = rows[i];
+    if (row['indexed_rowid'] == null ||
+        !_chunkValues(buildId, chunks[i])
+            .entries
+            .every((e) => row[e.key] == e.value)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 String _chunkDigest(List<RetrievalChunk> chunks) => sha256
