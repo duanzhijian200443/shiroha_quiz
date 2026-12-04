@@ -1,6 +1,6 @@
 # Android Streamable HTTP MCP v1 — Focused Canonical Contract
 
-Status: **Canonical Android Streamable HTTP MCP contract. H3 connects Profile 3 generation and proposal status to the default Android App. H3 physical-device acceptance is tracked separately from source delivery.**
+**H2 and H3 passed joint physical-device acceptance on the isolated Debug build tested after PR #374 merged.** H3 connects Profile 3 generation and proposal status to the default Android App. The device evidence and its scope are recorded in section 7.
 
 This contract defines the formal **Android Streamable HTTP MCP** mainline that supersedes the earlier local Link/Adapter (`SHAD`) route as the primary Android integration direction, while preserving existing Application authorization (`P0`/`P1`/`P3`–`P8`), SQLite **v36**, B0 **v2**, S0 `engine.*`, and MCP v0 (6-tool stdio) invariants.
 
@@ -150,5 +150,10 @@ ADB is available for installation and logs during development. Tailscale is defe
 | Increment | Scope | Activation / Status |
 |---|---|---|
 | **H1** | Hybrid TLS, protected multi-client credentials, foreground service and Profile 3's exact nine-tool READ server. | Core implemented and tested offline. |
-| **H2** | First-party Android HTTP setup, default composition, and physical-device Codex HTTPS acceptance. | Setup and composition implemented. See delivery evidence for device acceptance. |
-| **H3** | Enable Profile 3 STAGE (`propose_generated_questions` + `get_question_proposal`) over Android HTTP with existing first-party local Review / saved generation policy and original-key reconciliation. | Source implemented. Physical-device Codex HTTPS and local Review acceptance remain separately tracked. |
+| **H2** | First-party Android HTTP setup, default composition, and physical-device Codex HTTPS acceptance. | Passed on the verified Debug build. Codex discovered all 11 tools, read scoped synthetic questions and observed Grant denials, lock-screen admission and window withdrawal. |
+| **H3** | Enable Profile 3 STAGE (`propose_generated_questions` + `get_question_proposal`) over Android HTTP with existing first-party local Review / saved generation policy and original-key reconciliation. | Passed on the same installation. Local Review committed one item, original-key lookup recovered a pending draft after a discarded acknowledgement, and explicit direct mode saved a new item. |
+
+The 2026-11-30 pass used a physical Android 16 device, synthetic v36 banks and
+an isolated Debug APK with the default Android HTTP composition. Its scope is
+that artifact and the recorded protocol operations. Later commits, Release APKs
+and real model turns require their own evidence. [Formal post-merge H2/H3 device verification](https://github.com/duanzhijian200443/shiroha_quiz/pull/374#issuecomment-7275424471)

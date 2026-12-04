@@ -66,8 +66,8 @@ exit/log-drain suites. These portable tests load no Windows relay DLL and do not
 prove real Codex STAGE/Review or original-process settlement. The Windows native
 job separately configures and compiles `windows/local_relay` with MSVC x64 and
 the target's `/W4 /WX` settings; either command failing fails the job. It never
-loads the DLL or opens a relay. Relay C++/headers require Native and Contracts;
-its Dart FFI adapter and CMake configuration require all units. This compilation
+loads the DLL or opens a relay. Relay C++/headers require Native, Contracts and
+the Windows app build. Its Dart FFI adapter and CMake configuration require all units. This compilation
 coverage grants no runtime authentication or security admission.
 The existing exit suite also uses a real rotating file sink with a failed write
 followed by a successful one, proving the exit-only failure latch. The explicit
@@ -182,7 +182,19 @@ content digest of every tracked entry except the ordinary-document allowlist.
 | N | Windows native offline contracts | Native C++/header/C# or acceptance material changed |
 | T | TRAIN C finalization parity | Dart, TRAIN C tools or shared configuration changed |
 | C | Contract shard 1-4 | Any unit that owns standing contract coverage is required |
+| W | Windows app Debug build | Shared app inputs, Windows runner or native code, or full validation |
+| A | Android app Debug build | Shared app inputs, Android platform files, or full validation |
 | V | Changed Dart and focused contracts | Every event; fail-closed aggregate |
+
+The app jobs resolve `pubspec.lock` with Flutter 3.41.9 and build the default
+`lib/main.dart` entrypoint. Windows runs `flutter build windows --debug --no-pub`
+on the Windows 2022 runner. Android runs `flutter build apk --debug --no-pub`
+with the Android SDK and the full Temurin JDK 21 supplied by `setup-java`.
+Flutter selects that JDK from the runner's `JAVA_HOME`. The project leaves the
+Gradle JVM location to each machine. The runners can download public toolchain and
+package dependencies. The jobs compile locally on the runner and leave the app
+and APK there. Device installation, provider calls and release signing are
+outside this gate.
 
 `acceptance_material` maps to `windows_native`, because the only consumer of the
 acceptance plan and preparation guide is `check_acceptance_readiness.ps1`,
@@ -193,11 +205,14 @@ never read those files, so routing them there was incorrect in the shadow phase.
 | Changed input | Minimum units |
 |---|---|
 | Only a root `README.md` content edit | G, V |
-| Dart under `lib/`/`test/`, TRAIN C tools | G, S, T, C, V |
-| Native C++/header/C# source or tests | G, N, C, V |
-| Native Dart bindings/adapters | G, S, N, T, C, V |
+| Dart under `lib/` | G, S, T, C, W, A, V |
+| Dart under `test/`, TRAIN C tools | G, S, T, C, V |
+| C++/header/C# source or tests under the Windows native helper and local relay | G, N, C, W, V |
+| Files under `windows/runner/` or `windows/flutter/` | G, S, N, T, C, W, V |
+| Files under `android/` | G, S, N, T, C, A, V |
+| Native Dart bindings/adapters or shared `assets/` | Full |
 | Acceptance plan or preparation guide alone | G, N, V |
-| Any other Markdown, including security/diagnostic docs | Full: G, S, N, T, C, V |
+| Any other Markdown, including security/diagnostic docs | Full (G, S, N, T, C, W, A, V) |
 | Workflow, classifier, Source Guard, lockfile, toolchain or checker configuration | Full |
 | Unknown path, unsafe path/type, base divergence, unavailable diff, empty diff | Full or hard FAIL |
 
@@ -217,8 +232,9 @@ not trust those booleans. `verify_ci_plan.py` re-reads the uploaded
 commit and event, recomputes classification from Git, requires every required
 unit to be `EXECUTE` or recorded `REUSE` (never silently `NOT_APPLICABLE`),
 revalidates every reuse claim, compares each GitHub `needs.<job>.result` with the
-planned status, and, when contracts execute, requires exactly the four
-`Contract shard N/4` jobs with status `completed` and conclusion `success`.
+planned status, and requires one `completed` / `success` Jobs API record for
+each required app build. When contracts execute it also requires exactly the four
+`Contract shard N/4` jobs with the same completed-success state.
 The aggregate uses the Jobs API for the exact current run/attempt. On partial
 reruns, successful jobs carried forward by GitHub must appear in that attempt's
 response with that attempt identity; the gate never combines older attempts or
@@ -228,12 +244,12 @@ not the checked-out PR merge SHA). The plan still independently binds the tested
 merge commit and Base. The attempt-specific endpoint is described in the
 [GitHub Jobs API](https://docs.github.com/en/rest/actions/workflow-jobs#list-jobs-for-a-workflow-run-attempt).
 
-After `needs.contracts.result` succeeds, transient network/timeouts, rate limits,
-HTTP 5xx/404, incomplete API pages, missing shards and pending states share one
+After the required jobs report success, transient network/timeouts, rate limits,
+HTTP 5xx/404, incomplete API pages, missing shards or builds and pending states share one
 budget: at most 12 reads with 5 seconds between reads (plus the existing
 30-second request timeout). Each successful observation must independently
-contain the complete matrix; earlier successes are never accumulated. Duplicate
-or illegal shards, duplicate Job IDs, identity mismatch and any terminal
+contain every required build and the complete planned matrix. Duplicate builds
+or shards, illegal shards, duplicate Job IDs, identity mismatch and any terminal
 non-success conclusion fail immediately, even if another shard is missing.
 Authentication/permission failures and malformed responses also fail immediately.
 Persistent missing, pending or unavailable evidence exhausts the budget and
@@ -253,7 +269,8 @@ rejection codes. No API body, URL, token or exception text is emitted.
 
 Reuse targets one narrow case: a code PR that already passed this workflow, then
 received only ordinary root-`README.md` content edits, with no other input
-change. Only S, T and C may be reused. N always re-executes. A reuse claim is
+change. Only S, T and C may be reused. Required N, W and A jobs always execute
+on the current target, including when all three eligible units reuse evidence. A reuse claim is
 never a cached PASS; it is a revalidated statement that the two heads have the
 same verification inputs.
 
@@ -313,7 +330,7 @@ The aggregate writes `ci-execution-report.json` with each unit's planned status,
 GitHub result and duration, the contracts shard membership, the reuse source and
 the executed/not-applicable/reused counts, plus elapsed run time when the API is
 available. Successful reports also retain the current Attempt, sanitized job
-observation history and the four validated shard Job/Run/Attempt/Head identities
+observation history and the validated app build and shard Job/Run/Attempt/Head identities
 and completed-success states. Failed observation diagnostics remain in the job
 log; they never create a PASS report. It is uploaded for seven days. The job
 summary repeats the same facts. The report never contains source contents, prompts, raw API bodies or

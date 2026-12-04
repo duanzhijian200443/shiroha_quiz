@@ -19,7 +19,8 @@ import sys
 from urllib.parse import unquote
 
 
-JOBS = ("static", "windows_native", "train_c_finalization_parity", "contracts")
+JOBS = ("static", "windows_native", "train_c_finalization_parity", "contracts",
+        "windows_app", "android_app")
 EXECUTE = "EXECUTE"
 NOT_APPLICABLE = "NOT_APPLICABLE"
 REUSE = "REUSE"

@@ -1,7 +1,7 @@
 """Bounded cross-head reuse for changed-Dart verification units.
 
-Only the static, TRAIN C parity and contract-shard units may be reused. Windows
-native compilation always re-executes. Reuse is a claim about input equivalence
+Only the static, TRAIN C parity and contract-shard units may be reused. Required
+Windows native and app builds always execute. Reuse is a claim about input equivalence
 between two heads, never a cached test PASS: every condition below must hold on
 the real Git tree, the source run and its uploaded plan artifact.
 """
@@ -34,6 +34,7 @@ BLOCKING_REASONS = {
     "shared_configuration", "unknown_path", "unsafe_path_or_type", "contract_document",
     "document_structure_changed", "base_diverged_full", "diff_unavailable_full",
     "forced_full", "unsupported_document_reference_full", "empty_diff",
+    "windows_runner", "android_runner",
 }
 UNIT_JOBS = {
     "static": ("Static changed-Dart checks", 1),

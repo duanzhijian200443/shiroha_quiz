@@ -165,6 +165,8 @@ class ReuseTest(ReuseFixture):
         self.assertEqual(plan["units"]["static"]["status"], impact.REUSE)
         self.assertEqual(plan["units"]["contracts"]["status"], impact.REUSE)
         self.assertEqual(plan["units"]["windows_native"]["status"], impact.NOT_APPLICABLE)
+        self.assertEqual(plan["units"]["windows_app"]["status"], impact.EXECUTE)
+        self.assertEqual(plan["units"]["android_app"]["status"], impact.EXECUTE)
         self.assertEqual(plan["reuse"]["source"]["runId"], 1001)
         self.assertEqual(plan["reuse"]["source"]["headSha"], code)
         self.assertEqual(plan["reuse"]["source"]["evidenceSha256"],

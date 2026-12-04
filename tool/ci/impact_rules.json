@@ -22,28 +22,49 @@
         "windows/external_native/check_offline.ps1",
         "windows/local_relay/CMakeLists.txt"
       ],
-      "prefixes": [".github/", "tool/ci/", "tool/tests/", "tool/external/", "scripts/"],
+      "prefixes": [".github/", "tool/ci/", "tool/tests/", "tool/external/", "scripts/", "assets/"],
       "suffixes": [],
-      "jobs": ["static", "windows_native", "train_c_finalization_parity", "contracts"]
+      "jobs": ["static", "windows_native", "train_c_finalization_parity", "contracts", "windows_app", "android_app"]
     },
     {
       "id": "native_adapter",
       "paths": ["lib/data/external/windows_local_relay.dart"],
       "prefixes": ["lib/data/external/native/"],
       "suffixes": [".dart"],
-      "jobs": ["static", "windows_native", "train_c_finalization_parity", "contracts"]
+      "jobs": ["static", "windows_native", "train_c_finalization_parity", "contracts", "windows_app", "android_app"]
     },
     {
       "id": "native_code",
       "paths": [],
       "prefixes": ["windows/external_native/", "windows/local_relay/"],
       "suffixes": [".cpp", ".h", ".cs"],
-      "jobs": ["windows_native", "contracts"]
+      "jobs": ["windows_native", "contracts", "windows_app"]
+    },
+    {
+      "id": "windows_runner",
+      "paths": [],
+      "prefixes": ["windows/runner/", "windows/flutter/"],
+      "suffixes": [],
+      "jobs": ["static", "windows_native", "train_c_finalization_parity", "contracts", "windows_app"]
+    },
+    {
+      "id": "android_runner",
+      "paths": [],
+      "prefixes": ["android/"],
+      "suffixes": [],
+      "jobs": ["static", "windows_native", "train_c_finalization_parity", "contracts", "android_app"]
     },
     {
       "id": "dart",
       "paths": [],
-      "prefixes": ["lib/", "test/"],
+      "prefixes": ["lib/"],
+      "suffixes": [".dart"],
+      "jobs": ["static", "train_c_finalization_parity", "contracts", "windows_app", "android_app"]
+    },
+    {
+      "id": "test_dart",
+      "paths": [],
+      "prefixes": ["test/"],
       "suffixes": [".dart"],
       "jobs": ["static", "train_c_finalization_parity", "contracts"]
     },

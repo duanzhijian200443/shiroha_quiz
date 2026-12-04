@@ -24,6 +24,8 @@ RESULT_ENV = {
     "impact": "RESULT_IMPACT",
     "static": "RESULT_STATIC",
     "windows_native": "RESULT_WINDOWS_NATIVE",
+    "windows_app": "RESULT_WINDOWS_APP",
+    "android_app": "RESULT_ANDROID_APP",
     "train_c_finalization_parity": "RESULT_TRAIN_C_FINALIZATION_PARITY",
     "contracts": "RESULT_CONTRACTS",
 }
@@ -34,6 +36,7 @@ RETRYABLE_JOB_ERRORS = frozenset({
     "api_not_found", "evidence_incomplete",
 })
 SHARD_NAMES = tuple(f"Contract shard {index}/4" for index in range(1, 5))
+APP_BUILDS = {"windows_app": "Windows app Debug build", "android_app": "Android app Debug build"}
 PENDING_JOB_STATES = frozenset({"queued", "in_progress", "waiting", "pending", "requested"})
 
 
@@ -96,10 +99,22 @@ def _job_identities(jobs, run_id, attempt, head):
         _require(job.get("head_sha") == head, "job_head_mismatch")
 
 
-def _settled_jobs(api, run_id, attempt, contracts_execute, pause, head, observe=None):
-    # For NOT_APPLICABLE/REUSE the current job list is only duration telemetry;
-    # the original needs/result and independent source-reuse gates still apply.
-    if not contracts_execute:
+def _completion(jobs, expected_count, kind):
+    for job in jobs:
+        _require(job.get("conclusion") in (None, "success"), f"{kind}_not_success")
+        _require(job.get("status") in PENDING_JOB_STATES | {"completed"}, "job_state_invalid")
+    successes = sum(job.get("status") == "completed" and job.get("conclusion") == "success"
+                    for job in jobs)
+    if len(jobs) < expected_count:
+        return successes, f"{kind}_missing"
+    if successes < expected_count:
+        return successes, f"{kind}_pending"
+    return successes, None
+
+
+def _settled_jobs(api, run_id, attempt, contracts_execute, pause, head, observe=None,
+                  required_builds=()):
+    if not contracts_execute and not required_builds:
         try:
             return _jobs(api, run_id, attempt)
         except (reuse.ReuseRefusal, GateError):
@@ -108,8 +123,7 @@ def _settled_jobs(api, run_id, attempt, contracts_execute, pause, head, observe=
              "job_run_identity_invalid")
     observe = observe or (lambda _observation: None)
     # One shared budget covers transport errors, missing records and pending
-    # states. Each read must independently certify the whole current-attempt
-    # matrix; never accumulate successes from different observations/attempts.
+    # states. One observation must certify all required shards and builds.
     for poll in range(1, SHARD_POLL_ATTEMPTS + 1):
         observation = {"read": poll, "runId": run_id, "runAttempt": attempt,
                        "jobs": None, "shards": None, "successfulShards": None}
@@ -117,19 +131,18 @@ def _settled_jobs(api, run_id, attempt, contracts_execute, pause, head, observe=
             jobs = _jobs(api, run_id, attempt)
             observation["jobs"] = len(jobs)
             _job_identities(jobs, run_id, attempt, head)
-            shard_jobs = _shard_jobs(jobs, allow_missing=True)
+            shard_jobs = _shard_jobs(jobs, allow_missing=True) if contracts_execute else []
             observation["shards"] = len(shard_jobs)
-            for job in shard_jobs:
-                _require(job.get("conclusion") in (None, "success"), "shard_not_success")
-                _require(job.get("status") in PENDING_JOB_STATES | {"completed"}, "job_state_invalid")
-            successes = sum(job.get("status") == "completed" and job.get("conclusion") == "success"
-                            for job in shard_jobs)
-            observation["successfulShards"] = successes
-            if successes == len(SHARD_NAMES):
+            observation["successfulShards"], shard_state = _completion(
+                shard_jobs, len(SHARD_NAMES) if contracts_execute else 0, "shard")
+            builds = [job for job in jobs if job["name"] in required_builds]
+            _require(len({job["name"] for job in builds}) == len(builds), "app_build_duplicate")
+            observation["successfulAppBuilds"], build_state = _completion(builds, len(required_builds), "app_build")
+            code = shard_state or build_state
+            if code is None:
                 observe(dict(observation, code="settled"))
                 return jobs
-            code = "shard_missing" if len(shard_jobs) < len(SHARD_NAMES) else "shard_pending"
-            final_code = "shard_missing" if code == "shard_missing" else "shard_not_success"
+            final_code = code.replace("_pending", "_not_success")
         except reuse.ReuseRefusal as refusal:
             code = refusal.code
             final_code = f"matrix_unverifiable_{code}"
@@ -143,6 +156,13 @@ def _settled_jobs(api, run_id, attempt, contracts_execute, pause, head, observe=
         if poll == SHARD_POLL_ATTEMPTS:
             raise GateError(final_code)
         pause(SHARD_POLL_INTERVAL_SECONDS)
+
+
+def _job_evidence(jobs):
+    return [{"name": job["name"], "jobId": job["id"], "runId": job["run_id"],
+             "runAttempt": job["run_attempt"], "headSha": job["head_sha"],
+             "status": job["status"], "conclusion": job["conclusion"]}
+            for job in sorted(jobs, key=lambda job: job["name"])]
 
 
 def validate(plan, repo, results, api, event_name, event, run_id, attempt, now=None, pause=None,
@@ -188,6 +208,7 @@ def validate(plan, repo, results, api, event_name, event, run_id, attempt, now=N
             _require(required is True and status in (impact.EXECUTE, impact.REUSE),
                      "classification_mismatch")
     reuse_units = [job for job in impact.JOBS if plan["units"][job]["status"] == impact.REUSE]
+    _require(set(reuse_units) <= set(reuse.REUSABLE), "reuse_unit_not_allowed")
     _require(sorted(reuse_units) == sorted(plan["reuse"].get("units") or []), "reuse_mismatch")
     if reuse_units:
         try:
@@ -201,6 +222,8 @@ def validate(plan, repo, results, api, event_name, event, run_id, attempt, now=N
         _require(actual == expected, f"unit_{job}_{status.lower()}_not_{expected}")
 
     contracts_execute = plan["units"]["contracts"]["status"] == impact.EXECUTE
+    required_builds = {name for unit, name in APP_BUILDS.items()
+                       if plan["units"][unit]["status"] == impact.EXECUTE}
     observations = []
 
     def record(observation):
@@ -209,7 +232,7 @@ def validate(plan, repo, results, api, event_name, event, run_id, attempt, now=N
             observe(observation)
 
     jobs = _settled_jobs(api, run_id, attempt, contracts_execute, pause or time.sleep,
-                         plan["headSha"], observe=record)
+                         plan["headSha"], observe=record, required_builds=required_builds)
     shards = None
     if contracts_execute:
         shards = sorted(job.get("name") for job in _shard_jobs(jobs))
@@ -225,6 +248,7 @@ def validate(plan, repo, results, api, event_name, event, run_id, attempt, now=N
     display = {
         "static": "Static changed-Dart checks",
         "windows_native": "Windows native offline contracts",
+        **APP_BUILDS,
         "train_c_finalization_parity": "TRAIN C finalization parity",
         "contracts": "Contract shard 1/4",
     }
@@ -255,11 +279,8 @@ def validate(plan, repo, results, api, event_name, event, run_id, attempt, now=N
                   "units": plan["reuse"].get("units", [])},
         "shards": shards, "wronglySkipped": [],
         "jobObservations": observations,
-        "shardJobs": [{"name": job["name"], "jobId": job["id"], "runId": job["run_id"],
-                       "runAttempt": job["run_attempt"], "headSha": job["head_sha"],
-                       "status": job["status"], "conclusion": job["conclusion"]}
-                      for job in sorted(_shard_jobs(jobs), key=lambda job: job["name"])]
-        if contracts_execute else [],
+        "shardJobs": _job_evidence(_shard_jobs(jobs)) if contracts_execute else [],
+        "appBuildJobs": _job_evidence(job for job in (jobs or []) if job["name"] in required_builds),
     }
 
 

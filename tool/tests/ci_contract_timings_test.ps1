@@ -82,7 +82,7 @@ Assert-True ($sourceGate -ge 0 -and $vectorGate -gt $sourceGate -and $testRun -g
 
 $verify = [regex]::Match($workflow, '(?ms)^  verify:\r?\n(.*?)(?=^  [a-z_]+:|\z)')
 Assert-True ($verify.Success -and $verify.Value.Contains('    if: always()')) 'aggregate runs after upstream failures'
-$requiredJobs = @('impact', 'static', 'train_c_finalization_parity', 'contracts', 'windows_native')
+$requiredJobs = @('impact', 'static', 'train_c_finalization_parity', 'contracts', 'windows_native', 'windows_app', 'android_app')
 foreach ($job in $requiredJobs) {
     Assert-True ($verify.Value.Contains("      - $job")) "aggregate waits for $job"
 }
@@ -90,7 +90,8 @@ Assert-True ($verify.Value.Contains('tool/ci/verify_ci_plan.py')) 'aggregate rec
 Assert-True ($verify.Value.Contains('name: ci-impact-plan')) 'aggregate consumes the uploaded plan'
 foreach ($pair in @(
     @('impact', 'RESULT_IMPACT'), @('static', 'RESULT_STATIC'), @('windows_native', 'RESULT_WINDOWS_NATIVE'),
-    @('train_c_finalization_parity', 'RESULT_TRAIN_C_FINALIZATION_PARITY'), @('contracts', 'RESULT_CONTRACTS'))) {
+    @('train_c_finalization_parity', 'RESULT_TRAIN_C_FINALIZATION_PARITY'), @('contracts', 'RESULT_CONTRACTS'),
+    @('windows_app', 'RESULT_WINDOWS_APP'), @('android_app', 'RESULT_ANDROID_APP'))) {
     Assert-True ($verify.Value.Contains(('${{ needs.' + $pair[0] + '.result }}')) -and
         $verify.Value.Contains($pair[1])) "aggregate receives the $($pair[0]) result"
 }
@@ -104,7 +105,7 @@ foreach ($script in @(
     Assert-True ($observer.Value.Contains($script)) "impact job executes $script"
 }
 Assert-True ($observer.Value.Contains('name: ci-impact-plan')) 'impact uploads the plan artifact'
-foreach ($job in @('static', 'windows_native', 'train_c_finalization_parity', 'contracts')) {
+foreach ($job in @('static', 'windows_native', 'train_c_finalization_parity', 'contracts', 'windows_app', 'android_app')) {
     $block = [regex]::Match($workflow, "(?ms)^  ${job}:\r?\n(.*?)(?=^  [a-z_]+:|\z)")
     Assert-True ($block.Success -and $block.Value -match '(?m)^    needs: impact\r?$') "$job consumes the plan"
     Assert-True ($block.Value -match "(?m)^    if: needs\.impact\.outputs\.\w+ == 'execute'\r?$") "$job is plan-gated"

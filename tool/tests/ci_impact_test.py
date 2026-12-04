@@ -22,7 +22,8 @@ SPEC.loader.exec_module(impact)
 RULES, DIGEST = impact.read_rules(ROOT / "tool/ci/impact_rules.json")
 ALL = set(impact.JOBS)
 DART = ALL - {"windows_native"}
-NATIVE = {"windows_native", "contracts"}
+TEST_DART = {"static", "train_c_finalization_parity", "contracts"}
+NATIVE = {"windows_native", "contracts", "windows_app"}
 E, N, R = impact.EXECUTE, impact.NOT_APPLICABLE, impact.REUSE
 
 
@@ -53,7 +54,15 @@ class ClassificationTest(unittest.TestCase):
             ("lib/domain/content/content_node.dart", DART),
             ("lib/data/external/native/external_native_bindings.dart", ALL),
             ("lib/data/external/windows_local_relay.dart", ALL),
-            ("tool/train_c_evidence_collector.dart", DART),
+            ("test/widget_test.dart", TEST_DART),
+            ("tool/train_c_evidence_collector.dart", TEST_DART),
+            ("lib/main.dart", DART),
+            ("android/app/build.gradle.kts", ALL - {"windows_app"}),
+            ("android/app/src/main/AndroidManifest.xml", ALL - {"windows_app"}),
+            ("android/app/src/main/kotlin/MainActivity.kt", ALL - {"windows_app"}),
+            ("windows/runner/main.cpp", ALL - {"android_app"}),
+            ("windows/flutter/generated_plugins.cmake", ALL - {"android_app"}),
+            ("assets/images/today/welcome-landscape.png", ALL),
             ("pubspec.lock", ALL), ("pubspec.yaml", ALL),
             (".github/workflows/pr-contract-checks.yml", ALL),
             ("tool/ci/resolve_ci_impact.py", ALL),
@@ -134,6 +143,34 @@ class ClassificationTest(unittest.TestCase):
         self.assertIn("cron: '0 20 * * 0'", workflow)
         self.assertIn("'schedule'", workflow)
         self.assertNotIn("paths-ignore", workflow)
+
+    def test_app_builds_wire_real_default_commands_to_distinct_plan_and_gate_results(self):
+        workflow = (ROOT / ".github/workflows/pr-contract-checks.yml").read_text(encoding="utf-8")
+        for job, route, output, runner, target in (
+                ("windows_app", "windowsApp", "unitWindowsApp", "windows-2022", "windows"),
+                ("android_app", "androidApp", "unitAndroidApp", "ubuntu-latest", "apk")):
+            with self.subTest(job=job):
+                block = re.search(rf"(?ms)^  {job}:\n.*?(?=^  [a-z_]+:|\Z)", workflow)[0]
+                self.assertIn(f"{route}: " + "${{ steps.plan.outputs." + output + " }}", workflow)
+                self.assertIn(f"    if: needs.impact.outputs.{route} == 'execute'", block)
+                self.assertIn(f"    runs-on: {runner}", block)
+                self.assertIn("          flutter-version: 3.41.9", block)
+                self.assertIn("run: flutter pub get --enforce-lockfile", block)
+                self.assertRegex(block, rf"(?m)^        run: flutter build {target} --debug --no-pub$")
+                self.assertNotIn("continue-on-error", block)
+                self.assertNotRegex(block, r"(?m)^        if:")
+                self.assertIn(f"RESULT_{job.upper()}: " + "${{ needs." + job + ".result }}", workflow)
+
+    def test_android_build_uses_the_host_jdk_without_a_project_java_home(self):
+        properties = (ROOT / "android/gradle.properties").read_text(encoding="utf-8")
+        project_override = re.search(r"(?m)^[ \t]*org\.gradle\.java\.home(?:\s|[:=]|$)", properties)
+        self.assertIsNone(project_override, "Select the Gradle JDK on the host")
+        workflow = (ROOT / ".github/workflows/pr-contract-checks.yml").read_text(encoding="utf-8")
+        block = re.search(r"(?ms)^  android_app:\n.*?(?=^  [a-z_]+:|\Z)", workflow)[0]
+        install = block.index("uses: actions/setup-java@v4")
+        version = block.index("java-version: '21'", install)
+        select = block.index('run: flutter config --jdk-dir "$JAVA_HOME"', version)
+        self.assertGreater(block.index("run: flutter build apk --debug --no-pub"), select)
 
 
 class GitInputTest(unittest.TestCase):
@@ -340,6 +377,8 @@ class GitInputTest(unittest.TestCase):
         self.assertNotIn("fixture@example.invalid", output.getvalue())
         self.assertTrue(summary_path.exists())
         outputs = output_path.read_text()
+        self.assertIn("unitWindowsApp=execute", outputs)
+        self.assertIn("unitAndroidApp=execute", outputs)
         self.assertIn("unitStatic=execute", outputs)
         self.assertIn("planDigest=" + plan["planSha256"], outputs)
         # Corrupt input cannot produce a new success, even if an older report exists.
