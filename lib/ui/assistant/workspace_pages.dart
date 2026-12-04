@@ -257,6 +257,7 @@ class _FileLibraryContentState extends State<_FileLibraryContent> {
     if (controller.isLoading && controller.files.isEmpty) {
       return const Center(child: CircularProgressIndicator());
     }
+    final visibleFiles = controller.visibleFiles;
     return Column(
       children: [
         Padding(
@@ -313,23 +314,23 @@ class _FileLibraryContentState extends State<_FileLibraryContent> {
             ),
           ),
         Expanded(
-          child: controller.visibleFiles.isEmpty
+          child: visibleFiles.isEmpty
               ? Center(child: Text(_emptyMessage()))
               : _layout == _FileLibraryLayout.list
-                  ? _buildList(context)
-                  : _buildGrid(context),
+                  ? _buildList(visibleFiles)
+                  : _buildGrid(visibleFiles),
         ),
       ],
     );
   }
 
-  Widget _buildList(BuildContext context) {
+  Widget _buildList(List<LibraryFileSummary> visibleFiles) {
     return ListView.builder(
       key: const ValueKey<String>('u1-ux01-file-list'),
       padding: const EdgeInsets.fromLTRB(12, 6, 12, 24),
-      itemCount: controller.visibleFiles.length,
+      itemCount: visibleFiles.length,
       itemBuilder: (context, index) {
-        final file = controller.visibleFiles[index];
+        final file = visibleFiles[index];
         return Card(
           child: ListTile(
             key: ValueKey<String>('u1-ux01-file-${file.fileId}'),
@@ -349,7 +350,7 @@ class _FileLibraryContentState extends State<_FileLibraryContent> {
     );
   }
 
-  Widget _buildGrid(BuildContext context) {
+  Widget _buildGrid(List<LibraryFileSummary> visibleFiles) {
     return GridView.builder(
       key: const ValueKey<String>('u1-ux01-file-grid'),
       padding: const EdgeInsets.fromLTRB(16, 6, 16, 24),
@@ -359,9 +360,9 @@ class _FileLibraryContentState extends State<_FileLibraryContent> {
         crossAxisSpacing: 12,
         mainAxisSpacing: 12,
       ),
-      itemCount: controller.visibleFiles.length,
+      itemCount: visibleFiles.length,
       itemBuilder: (context, index) {
-        final file = controller.visibleFiles[index];
+        final file = visibleFiles[index];
         return Card(
           key: ValueKey<String>('u1-ux01-file-${file.fileId}'),
           clipBehavior: Clip.antiAlias,
