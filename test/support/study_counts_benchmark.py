@@ -1,10 +1,12 @@
-"""Compare the two repository aggregates with a Git baseline on synthetic SQLite.
+"""Compare repository aggregates with a Git baseline on synthetic SQLite.
 
 Run from the repository root with Python 3.
     python test/support/study_counts_benchmark.py --base <baseline-commit> --plans
+    python test/support/study_counts_benchmark.py --base <bounded-day-commit> --external --plans
 
-Only the aggregate SQL is timed. The home catalog and selection are outside the
-measurement. Timings use a warm in-memory database, with no pass/fail threshold.
+Only the aggregate SQL is timed. Home catalog/selection and external grant
+resolution/revalidation are outside the measurement. Timings use a warm
+in-memory database, with no pass/fail threshold.
 """
 
 import argparse
@@ -21,6 +23,7 @@ END = START + 86_400
 NOW = START + 3_600
 REPOSITORIES = Path("lib/data/repositories")
 DATABASE = Path("lib/core/database")
+BANK_PLACEHOLDERS = "${List.filled(banks.length, '?').join(',')}"
 
 
 def source(path, ref):
@@ -62,8 +65,27 @@ def aggregates(ref):
             cases[name] = (sql, bindings[sql.count("?")])
     for banks in (("B1",), ("B1", "B2")):
         placeholders = ",".join("?" for _ in banks)
-        sql = home.replace("${List.filled(banks.length, '?').join(',')}", placeholders)
+        sql = home.replace(BANK_PLACEHOLDERS, placeholders)
         cases[f"home/{len(banks)}-member"] = (sql, (START, END, *banks))
+    return cases
+
+
+def external_overviews(ref):
+    repository = source(REPOSITORIES / "external_study_read_repository.dart", ref)
+    overview = repository.split("Future<StudyOverviewCounts> overview(", 1)[1]
+    sql = overview.split("db.rawQuery('''", 1)[1].split("'''", 1)[0]
+    # Use the actual predicate passed by _read for the resolved set of banks.
+    predicates = re.search(r"banks\.isEmpty\s+\? '([^']+)'\s+: '(.+)';", repository)
+    if predicates is None or "$where" not in sql or sql.count("?") != 3:
+        raise ValueError("Expected a scoped Profile 3 overview with both day bounds")
+    empty, scoped = predicates.groups()
+    cases = {}
+    for banks in ((), ("B1",), ("B1", "B2"), ("B0", "B1", "B2", "B3", "B4")):
+        placeholders = ",".join("?" for _ in banks)
+        where = (scoped if banks else empty).replace(BANK_PLACEHOLDERS, placeholders)
+        cases[f"external/banks={len(banks)}"] = (
+            sql.replace("$where", where), (NOW, START, END, *banks)
+        )
     return cases
 
 
@@ -153,9 +175,11 @@ def compare(db, name, before, after, plans):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base", required=True, help="Git revision with the original aggregates")
+    parser.add_argument("--external", action="store_true", help="compare only scoped Profile 3 overviews")
     parser.add_argument("--plans", action="store_true", help="print plans for the large fixture")
     args = parser.parse_args()
-    before, after = aggregates(args.base), aggregates(None)
+    queries = external_overviews if args.external else aggregates
+    before, after = queries(args.base), queries(None)
     print(f"SQLite {sqlite3.sqlite_version}, two warmups, seven samples, median ms")
     for questions, history in ((40, 2), (1800, 45)):
         db = sqlite3.connect(":memory:")
