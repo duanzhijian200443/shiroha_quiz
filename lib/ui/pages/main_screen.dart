@@ -1,5 +1,6 @@
 import '../../application/modules/module_composition.dart';
 import '../../application/practice/study_session_launch.dart';
+import '../../application/profile/profile_study_stats_query.dart';
 import 'package:flutter/material.dart';
 import '../../application/agent/agent_config_service.dart';
 import '../../application/appearance/appearance_settings_service.dart';
@@ -41,6 +42,7 @@ class MainScreen extends StatefulWidget {
     required this.conversationService,
     required this.agentSettingsService,
     required this.appearanceSettings,
+    required this.profileStudyStatsQuery,
     required this.startAgentTurn,
     this.todayContextQuery,
     this.homeTraining,
@@ -68,6 +70,7 @@ class MainScreen extends StatefulWidget {
   final ConversationService conversationService;
   final AgentSettingsService agentSettingsService;
   final AppearanceSettingsService appearanceSettings;
+  final ProfileStudyStatsQuery profileStudyStatsQuery;
   final AgentTurnStarter startAgentTurn;
   final TodayContextQuery? todayContextQuery;
   final HomeTrainingDependencies? homeTraining;
@@ -221,6 +224,7 @@ class _MainScreenState extends State<MainScreen> {
       ), // Tab 1 — 助手
       ProfileScreen(
         isActive: _currentIndex == 2,
+        studyStatsQuery: widget.profileStudyStatsQuery,
         appearanceSettings: widget.appearanceSettings,
         aiConfigService: dependencies.aiConfigService,
         practiceSettings: widget.practiceCommands?.immediate,

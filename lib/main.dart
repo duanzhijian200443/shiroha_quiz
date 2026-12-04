@@ -1,4 +1,5 @@
 import 'application/practice/batch_practice.dart';
+import 'application/profile/profile_study_stats_query.dart';
 import 'application/practice/practice_variant_preview.dart';
 import 'services/llm_service.dart';
 import 'services/practice/llm_practice_variant_generator.dart';
@@ -955,6 +956,8 @@ void runShirohaQuiz({
             manager: taskManager,
             commitService: importCommitService);
         final app = ShirohaQuizApp(
+          profileStudyStatsQuery:
+              ProfileStudyStatsQuery(questionRepository.getHeatmapData),
           snapshotImport: localSnapshots,
           localAuthorization: authorizationService,
           generatedLocalAuthority: localAuthority,
@@ -1103,6 +1106,7 @@ class ShirohaQuizApp extends StatelessWidget {
     required this.u1WorkspaceFacade,
     required this.conversationService,
     required this.agentSettingsService,
+    required this.profileStudyStatsQuery,
     required this.startAgentTurn,
     this.startRetrievalTurn,
     this.proposalService,
@@ -1163,6 +1167,7 @@ class ShirohaQuizApp extends StatelessWidget {
   final U1WorkspaceFacade u1WorkspaceFacade;
   final ConversationService conversationService;
   final AgentSettingsService agentSettingsService;
+  final ProfileStudyStatsQuery profileStudyStatsQuery;
   final AgentTurnStarter startAgentTurn;
   final AgentRetrievalTurnStarter? startRetrievalTurn;
   final AgentWriteProposalService? proposalService;
@@ -1205,6 +1210,7 @@ class ShirohaQuizApp extends StatelessWidget {
           darkTheme: AppTheme.themeFor(themeName, Brightness.dark),
           themeMode: AppTheme.themeMode(themeName),
           home: MainScreen(
+            profileStudyStatsQuery: profileStudyStatsQuery,
             appearanceSettings: appearanceSettingsService,
             taskCenter: taskCenter ??
                 createTaskCenterDependencies(
@@ -1328,6 +1334,7 @@ class SplashScreen extends StatefulWidget {
     required this.u1WorkspaceFacade,
     required this.conversationService,
     required this.agentSettingsService,
+    required this.profileStudyStatsQuery,
     required this.startAgentTurn,
     this.proposalService,
     this.studyPlanDraftService,
@@ -1339,6 +1346,7 @@ class SplashScreen extends StatefulWidget {
   final U1WorkspaceFacade u1WorkspaceFacade;
   final ConversationService conversationService;
   final AgentSettingsService agentSettingsService;
+  final ProfileStudyStatsQuery profileStudyStatsQuery;
   final AgentTurnStarter startAgentTurn;
   final AgentWriteProposalService? proposalService;
   final StudyPlanDraftService? studyPlanDraftService;
@@ -1375,6 +1383,7 @@ class _SplashScreenState extends State<SplashScreen> {
     Navigator.of(context).pushReplacement(
       MaterialPageRoute(
         builder: (_) => MainScreen(
+          profileStudyStatsQuery: widget.profileStudyStatsQuery,
           appearanceSettings: appearanceSettingsService,
           homeTraining: _createHomeTrainingDependencies(),
           u1WorkspaceFacade: widget.u1WorkspaceFacade,
