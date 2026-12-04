@@ -7,8 +7,9 @@ import 'package:uuid/uuid.dart';
 import '../../domain/backup/backup_failure.dart';
 import '../../domain/backup/backup_manifest.dart';
 import '../../domain/backup/backup_values.dart';
-import '../file_library/windows_reparse_point_probe.dart';
+import 'backup_journal_store.dart';
 import 'backup_filesystem.dart';
+import 'backup_native_files.dart';
 
 /// Private ownership of a validated preview until cancellation or PREPARED.
 /// The sibling receipt survives partial deletion. Process exit releases its lock.
@@ -17,19 +18,10 @@ final class BackupPreviewStaging {
 
   static const _uuid =
       r'[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}';
-  static final _receiptName =
-      RegExp('^preview-v1-([0-9]+)-($_uuid)-([A-Za-z0-9_-]{1,128})\\.owner\$');
+  static final _receiptName = RegExp(
+      '^preview-v1-([0-9]+)-($_uuid)-([A-Za-z0-9_-]{1,128})\\.owner\$',
+      caseSensitive: !Platform.isWindows);
   static final _session = const Uuid().v4();
-  static const _journalFiles = {
-    'journal.json',
-    'journal.json.bak',
-    'journal.json.tombstone'
-  };
-  static const _journalTemps = {
-    'journal.json.tmp',
-    'journal.json.tombstone.tmp',
-    'journal.json.tombstone.bak'
-  };
   // POSIX byte-range locks belong to a process, including its other isolates.
   static final _held = <String>{};
 
@@ -44,47 +36,21 @@ final class BackupPreviewStaging {
     if (!p.isWithin(support.absolute.path, restore.absolute.path)) {
       throw const BackupException(BackupFailure.storageUnavailable);
     }
-    final anchor = await _existingPrefix(support.absolute);
+    final anchor = await BackupFilesystem.existingPrefix(support.absolute);
     return Directory(p.join(await anchor.resolveSymbolicLinks(),
         p.relative(restore.absolute.path, from: anchor.path)));
-  }
-
-  static Future<Directory> _existingPrefix(Directory directory) async {
-    var anchor = directory;
-    while (await FileSystemEntity.type(anchor.path, followLinks: false) ==
-            FileSystemEntityType.notFound &&
-        !p.equals(anchor.path, anchor.parent.path)) {
-      anchor = anchor.parent;
-    }
-    return anchor;
   }
 
   static Future<Directory> createDirectory(
       Directory root, String operationId) async {
     final staging = Directory(p.join(root.path, 'staging'));
-    if (!await _plainRoot(await _existingPrefix(staging)) ||
+    if (!await BackupFilesystem.isPlainDirectory(
+            await BackupFilesystem.existingPrefix(staging)) ||
         !RegExp(r'^[A-Za-z0-9_-]{1,100}$').hasMatch(operationId)) {
       throw const BackupException(BackupFailure.storageUnavailable);
     }
     await staging.create(recursive: true);
     return staging.createTemp('$operationId-');
-  }
-
-  static Future<void> checkJournalLocation(Directory root) async {
-    final journal = Directory(p.join(root.path, 'journal'));
-    final existing = await _existingPrefix(journal);
-    if (!await _plainRoot(existing)) {
-      throw const BackupException(BackupFailure.journalInvalid);
-    }
-    if (p.equals(existing.path, journal.path)) {
-      await for (final entry in journal.list(followLinks: false)) {
-        final name = p.basename(entry.path);
-        if ((_journalFiles.contains(name) || _journalTemps.contains(name)) &&
-            !_plain(entry)) {
-          throw const BackupException(BackupFailure.journalInvalid);
-        }
-      }
-    }
   }
 
   static Future<BackupPreviewStaging> hold(
@@ -120,7 +86,7 @@ final class BackupPreviewStaging {
     _held.remove(_key(_receipt));
     if (forget) {
       try {
-        _deletePlainEntry(_receipt.parent.parent, _receipt);
+        await BackupNativeFiles.remove(_receipt.parent.parent, _receipt);
       } catch (_) {
         // Startup can remove a released receipt after its stage is gone.
       }
@@ -131,23 +97,28 @@ final class BackupPreviewStaging {
       ? p.normalize(file.absolute.path).toLowerCase()
       : p.normalize(file.absolute.path);
 
-  static bool _plain(FileSystemEntity entry) =>
-      entry is! Link && !WindowsReparsePointProbe.isReparsePoint(entry.path);
-
   /// Called only by startup, while its exclusive B0 gate is quiescent.
   static Future<void> reclaim(Directory root,
       {Future<void> Function()? beforeDelete}) async {
-    if (!await _plainRoot(root)) return;
-    await _requireAbsentJournal(root);
+    if (!await BackupFilesystem.isPlainDirectory(root)) return;
+    await BackupJournalStore(keyRoot: root).requireAbsent();
     final staging = Directory(p.join(root.path, 'staging'));
-    if (!await _plainRoot(staging)) return;
+    if (!await BackupFilesystem.isPlainDirectory(staging)) return;
+    final claims = <String, List<FileSystemEntity>>{};
     await for (final entry in staging.list(followLinks: false)) {
       final match = _receiptName.firstMatch(p.basename(entry.path));
-      if (match == null || entry is! File || !_plain(entry)) continue;
-      if (await FileSystemEntity.type(entry.path, followLinks: false) !=
-          FileSystemEntityType.file) {
-        continue;
-      }
+      if (match == null) continue;
+      final stage = match[3]!;
+      final id = Platform.isWindows ? stage.toLowerCase() : stage;
+      (claims[id] ??= []).add(entry);
+    }
+    for (final owners in claims.values) {
+      // A receipt proves a released owner only for a uniquely claimed stage.
+      // Include even malformed/wrong-type competing entries in that decision.
+      if (owners.length != 1) continue;
+      final entry = owners.single;
+      if (entry is! File || !BackupFilesystem.isPlainEntry(entry)) continue;
+      final match = _receiptName.firstMatch(p.basename(entry.path))!;
       // Never open another isolate's lock in the same process. Closing that
       // second descriptor could release its POSIX lock.
       if (match[1] == '$pid' && match[2] != _session) continue;
@@ -174,53 +145,11 @@ final class BackupPreviewStaging {
     }
   }
 
-  static Future<bool> _plainRoot(Directory directory) async {
-    final kind =
-        await FileSystemEntity.type(directory.path, followLinks: false);
-    if (kind == FileSystemEntityType.notFound) {
-      try {
-        await directory.list(followLinks: false).drain<void>();
-      } on PathNotFoundException {
-        return false;
-      }
-      throw const BackupException(BackupFailure.storageUnavailable);
-    }
-    return kind == FileSystemEntityType.directory &&
-        _plain(directory) &&
-        p.equals(
-            await directory.resolveSymbolicLinks(), directory.absolute.path);
-  }
-
-  static Future<void> _requireAbsentJournal(Directory root) async {
-    final journal = Directory(p.join(root.path, 'journal'));
-    try {
-      final type =
-          await FileSystemEntity.type(journal.path, followLinks: false);
-      if (type != FileSystemEntityType.notFound &&
-          (type != FileSystemEntityType.directory || !_plain(journal))) {
-        throw const BackupException(BackupFailure.journalInvalid);
-      }
-      await for (final entry in journal.list(followLinks: false)) {
-        final name = p.basename(entry.path);
-        if (_journalFiles.contains(name)) {
-          throw const BackupException(BackupFailure.journalInvalid);
-        }
-        if (_journalTemps.contains(name)) {
-          throw const BackupException(BackupFailure.storageUnavailable);
-        }
-      }
-    } on PathNotFoundException {
-      // A fresh environment has no journal directory.
-    } on FileSystemException {
-      throw const BackupException(BackupFailure.journalInvalid);
-    }
-  }
-
   static Future<bool> _missingChild(Directory parent, String name) async {
-    if (!await _plainRoot(parent)) return false;
+    if (!await BackupFilesystem.isPlainDirectory(parent)) return false;
     return !(await parent
         .list(followLinks: false)
-        .any((e) => p.basename(e.path) == name));
+        .any((e) => p.equals(p.basename(e.path), name)));
   }
 
   static Future<void> _reclaimReceipt(Directory root, File receipt,
@@ -248,10 +177,13 @@ final class BackupPreviewStaging {
 
       // A previously active preview may have published PREPARED between the
       // startup read and this lock. Every generation stays with journal recovery.
-      await _requireAbsentJournal(root);
+      await BackupJournalStore(keyRoot: root).requireAbsent();
       final kind = await FileSystemEntity.type(stage.path, followLinks: false);
       if (kind != FileSystemEntityType.notFound) {
-        if (kind != FileSystemEntityType.directory || !_plain(stage)) return;
+        if (kind != FileSystemEntityType.directory ||
+            !BackupFilesystem.isPlainEntry(stage)) {
+          return;
+        }
         if (!await _deletePreview(root, stage, digest, beforeDelete)) return;
       } else {
         // Distinguish an inaccessible directory from an already removed stage.
@@ -265,7 +197,7 @@ final class BackupPreviewStaging {
     } finally {
       await handle.close();
     }
-    _deletePlainEntry(root, receipt);
+    await BackupNativeFiles.remove(root, receipt);
   }
 
   static Future<bool> _deletePreview(Directory root, Directory stage,
@@ -276,11 +208,11 @@ final class BackupPreviewStaging {
         await FileSystemEntity.type(manifestFile.path, followLinks: false);
     if (kind == FileSystemEntityType.notFound) {
       if (!await stage.list(followLinks: false).isEmpty) return false;
-      _deletePlainEntry(root, stage);
+      await BackupNativeFiles.remove(root, stage);
       return true;
     }
     if (kind != FileSystemEntityType.file ||
-        !_plain(manifestFile) ||
+        !BackupFilesystem.isPlainEntry(manifestFile) ||
         await manifestFile.length() > BackupValues.manifestEntryMaxBytes ||
         BackupFilesystem.sha256File(manifestFile.path) != digest) {
       return false;
@@ -305,7 +237,7 @@ final class BackupPreviewStaging {
       await for (final entry in parent.list(followLinks: false)) {
         final name =
             p.split(p.relative(entry.path, from: stage.path)).join('/');
-        if (!_plain(entry)) return false;
+        if (!BackupFilesystem.isPlainEntry(entry)) return false;
         if (entry is File && name == BackupValues.manifestArchivePath) continue;
         if (entry is Directory && directories.contains(name)) {
           if (!await inspect(entry)) return false;
@@ -322,34 +254,8 @@ final class BackupPreviewStaging {
     // prove exactly the remaining subset on retry. Never delete recursively.
     for (final entry in [...removal, manifestFile, stage]) {
       await beforeDelete?.call();
-      _deletePlainEntry(root, entry);
+      await BackupNativeFiles.remove(root, entry);
     }
     return true;
-  }
-
-  static void _deletePlainEntry(Directory root, FileSystemEntity entry) {
-    final path = entry.absolute.path;
-    final base = root.absolute.path;
-    final expected = entry is Directory
-        ? FileSystemEntityType.directory
-        : FileSystemEntityType.file;
-    final type = FileSystemEntity.typeSync(path, followLinks: false);
-    if (!p.isWithin(base, path) ||
-        type != expected ||
-        !_plain(entry) ||
-        !p.equals(entry.resolveSymbolicLinksSync(), path)) {
-      throw const BackupException(BackupFailure.storageUnavailable);
-    }
-    // Recheck the parent chain immediately before a non-recursive unlink.
-    // No Dart callback can run between this check and deletion.
-    for (var parent = entry.parent;; parent = parent.parent) {
-      if (FileSystemEntity.typeSync(parent.path, followLinks: false) !=
-              FileSystemEntityType.directory ||
-          !_plain(parent)) {
-        throw const BackupException(BackupFailure.storageUnavailable);
-      }
-      if (p.equals(parent.absolute.path, base)) break;
-    }
-    entry.deleteSync();
   }
 }

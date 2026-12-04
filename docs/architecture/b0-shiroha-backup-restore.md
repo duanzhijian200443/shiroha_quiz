@@ -1117,19 +1117,44 @@ local ownership receipt bound to its fresh directory and validated manifest.
 Commit transfers ownership to the durable `PREPARED` journal. Cancellation
 releases the receipt after attempting to remove the preview.
 
+Startup readers share OS journal access for this environment. A publisher or
+journal recovery needs exclusive journal access and exclusive LIVE access.
+Normal production startup acquires shared LIVE access before releasing journal
+access and retains it through database open and normal use. Multiple admitted
+processes can coexist. Restore in an admitted process temporarily releases its
+own shared access under the journal lock. Another admitted process prevents the
+restore from starting. The original shared admission is restored before the
+journal lock is released, including after a refused upgrade or recomposition.
+Normal engine-group teardown releases its admission even if the OS process
+continues. Process exit releases any remaining handles. A process that cannot establish journal or
+LIVE access stays in maintenance. These private locks stay outside swapped roots.
+
 Startup may discard a released, unjournaled preview without opening LIVE.
-It checks for journal evidence again after acquiring the receipt lock, verifies
-the manifest digest, and removes only the listed staged files and their
-directories. Filesystem links, Windows reparse points, unexpected entries,
-unmarked legacy directories and previews with active or uncertain ownership
-are retained. The composition root resolves OS aliases at the application-support
-boundary, retaining the selected environment and staging components for
-containment checks. Exports, rollback copies, other environments and external
-packages are outside the cleanup scope. The manifest and receipt survive
-partial cleanup so a later startup can retry the remaining files. An ordinary
-cleanup I/O failure leaves LIVE available and reports a deferred check.
-Uncertain journal identity keeps startup blocked. A successful no-journal
-check records no recovered journal state or formal restore success.
+It verifies that the stage has exactly one receipt, takes its lock, checks for
+journal evidence again, and validates the manifest digest. Competing receipts,
+including entries with uncertain types, leave the stage intact. Startup checks
+the journal again after both successful and deferred cleanup. A newly observed
+journal requires exclusive recovery or blocks LIVE admission.
+
+The primary, backup and clear marker are looked up by fixed OS pathname with
+no-follow type checks. An occupied slot with an invalid type blocks startup.
+Only a missing primary allows fallback to the backup. Ordinary scratch files
+defer orphan cleanup. A scratch directory cannot establish journal absence.
+An obstructed cleanup of an already valid committed journal remains retryable.
+
+Only listed staged files and their directories may be removed. Windows opens
+the child relative to its verified physical parent and requests disposition on
+that child handle. Linux and Android open each directory component without
+following links and unlink the child relative to its parent descriptor. A
+platform or filesystem that cannot establish the binding leaves the entry for
+retry. Filesystem links, Windows reparse points, unexpected entries and unmarked
+legacy directories are retained. The composition root resolves OS aliases at
+the application-support boundary. Exports, rollback copies, other environments
+and external packages are outside the cleanup scope. The manifest and receipt
+survive partial cleanup so startup can retry remaining files. An ordinary
+cleanup I/O failure leaves LIVE available once journal absence is established.
+Uncertain journal identity blocks startup. A successful no-journal check
+records no recovered journal state or formal restore success.
 
 Valid journal:
 
@@ -1506,6 +1531,10 @@ The B0-V0 acceptance suite must cover:
 39. startup after a completed preview and pre-commit exit reclaims only the
     released preview, preserves active, unowned and journal-dependent material,
     retries partial cleanup, and leaves LIVE DB, originals and content assets intact.
+    This includes concurrent startup readers, publication during successful or
+    deferred cleanup, a refused LIVE upgrade and its handback, occupied primary
+    slots with an older backup, duplicate stage receipts and a namespace change
+    after the OS deletion handle or directory descriptor has been bound.
 
 ## 20. Contract authorities
 

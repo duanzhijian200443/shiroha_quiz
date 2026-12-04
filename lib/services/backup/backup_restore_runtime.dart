@@ -17,6 +17,7 @@ import 'backup_archive_io.dart';
 import 'backup_disk_space.dart';
 import 'backup_filesystem.dart';
 import 'backup_preview_staging.dart';
+import 'backup_profile_access.dart';
 import 'backup_journal_store.dart';
 import 'backup_rollback_files.dart';
 
@@ -59,6 +60,7 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
     ContentAssetStore? contentAssetStore,
     required Directory restoreRoot,
     required Directory managedFilesRoot,
+    bool admitLiveOnStartup = false,
     BackupDiskSpaceProbe diskSpaceProbe = const PlatformDiskSpaceProbe(),
     BackupFaultInjector faultInjector = const BackupFaultInjector(),
     String Function()? operationIdFactory,
@@ -67,6 +69,8 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
         _managedFiles = managedFileStorage,
         _contentAssets = contentAssetStore,
         _restoreRoot = restoreRoot,
+        _access = BackupProfileAccess(restoreRoot),
+        _admitLiveOnStartup = admitLiveOnStartup,
         _managedFilesRoot = managedFilesRoot,
         _diskSpaceProbe = diskSpaceProbe,
         _faultInjector = faultInjector,
@@ -79,6 +83,8 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
   final ManagedFileStorage _managedFiles;
   final ContentAssetStore? _contentAssets;
   final Directory _restoreRoot;
+  final BackupProfileAccess _access;
+  final bool _admitLiveOnStartup;
   final Directory _managedFilesRoot;
   final BackupDiskSpaceProbe _diskSpaceProbe;
   final BackupFaultInjector _faultInjector;
@@ -354,7 +360,7 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
     if (_staged != null) {
       throw const BackupException(BackupFailure.restoreBusy);
     }
-    await _ensureNoPendingJournal();
+    await _access.withJournal(_ensureNoPendingJournal);
     final manifest = await BackupArchiveIo.readManifestOnly(packagePath);
     if (manifest.packageVersion > BackupValues.currentPackageVersion) {
       throw const BackupException(BackupFailure.unsupportedPackageVersion);
@@ -408,7 +414,10 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
   }
 
   @override
-  Future<void> cancelPreparedRestore() async {
+  Future<void> cancelPreparedRestore() =>
+      _access.withJournal(_cancelPreparedRestore);
+
+  Future<void> _cancelPreparedRestore() async {
     final journal = await _journalStoreOrCreate.read();
     if (journal != null && journal.state != RestoreJournalState.prepared) {
       throw const BackupException(BackupFailure.restoreBusy);
@@ -444,12 +453,18 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
     _staged = null;
     _stagedPackagePath = null;
     await _releasePreviewOwner(forget: false);
+    _access.releaseLive();
   }
 
   @override
   Future<BackupRestoreSuccess> commitPreparedRestore({
     Future<void> Function()? beforeCommitted,
-  }) async {
+  }) =>
+      _access.withJournal(() => _access
+          .withExclusiveLive(() => _commitPreparedRestore(beforeCommitted)));
+
+  Future<BackupRestoreSuccess> _commitPreparedRestore(
+      Future<void> Function()? beforeCommitted) async {
     final staged = _staged;
     if (staged == null) {
       throw const BackupException(BackupFailure.invalidPackage);
@@ -653,7 +668,6 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
   }
 
   Future<void> _ensureNoPendingJournal() async {
-    await BackupPreviewStaging.checkJournalLocation(_restoreRoot);
     final journal = await _journalStoreOrCreate.read();
     if (journal != null) {
       throw BackupException(journal.state == RestoreJournalState.rollbackFailed
@@ -817,46 +831,78 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
 
   @override
   Future<BackupStartupRecovery> recoverStartupIfNeeded() async {
-    final journalStore = _journalStoreOrCreate;
-    final RestoreJournal journal;
+    final store = _journalStoreOrCreate;
     try {
-      await BackupPreviewStaging.checkJournalLocation(_restoreRoot);
-      final value = await journalStore.read();
-      if (value == null) {
-        try {
-          if (_staged == null) {
-            await BackupPreviewStaging.reclaim(_restoreRoot,
-                beforeDelete: _faultInjector.beforeAbandonedPreviewEntryDelete);
-          }
-        } catch (error) {
-          final uncertainJournal = error is BackupException &&
-              error.failure == BackupFailure.journalInvalid;
-          return BackupStartupRecovery(
-            blocked: uncertainJournal,
-            diagnosticId: _diagnosticId(),
-            failure: uncertainJournal
-                ? BackupFailure.journalInvalid
-                : BackupFailure.storageUnavailable,
-          );
+      final clean = await _access
+          .withJournal(() => _checkReleasedPreviews(store), exclusive: false);
+      if (clean != null) return clean;
+      return await _access.withJournal(() async {
+        // Another startup may have recovered, or consumed a clear marker,
+        // between the shared probe and this exclusive journal acquisition.
+        var journal = await store.read();
+        if (journal == null) {
+          final clean = await _checkReleasedPreviews(store);
+          if (clean != null) return clean;
+          journal = await store.read();
         }
-        return BackupStartupRecovery(
-          blocked: false,
-          diagnosticId: _diagnosticId(),
-        );
-      }
-      journal = value;
+        if (journal == null) {
+          throw const BackupException(BackupFailure.journalInvalid);
+        }
+        final current = journal;
+        final result = await _access
+            .withExclusiveLive(() => _recoverJournal(store, current));
+        if (!result.blocked && _admitLiveOnStartup) _access.admitLive();
+        return result;
+      });
+    } on BackupCrashSimulation {
+      rethrow;
     } catch (error) {
       return BackupStartupRecovery(
-        blocked: true,
-        diagnosticId: error is BackupException
-            ? error.diagnosticId ?? _diagnosticId()
-            : _diagnosticId(),
-        failure: error is BackupException
-            ? error.failure
-            : BackupFailure.journalInvalid,
-        recoveredJournalState: RestoreJournalState.rollbackFailed,
-      );
+          blocked: true,
+          diagnosticId: error is BackupException
+              ? error.diagnosticId ?? _diagnosticId()
+              : _diagnosticId(),
+          failure: error is BackupException
+              ? error.failure
+              : BackupFailure.journalInvalid);
     }
+  }
+
+  Future<BackupStartupRecovery?> _checkReleasedPreviews(
+      BackupJournalStore store) async {
+    if (await store.hasDurableEvidence()) return null;
+    BackupFailure? deferred;
+    try {
+      if (_staged == null) {
+        await BackupPreviewStaging.reclaim(_restoreRoot,
+            beforeDelete: _faultInjector.beforeAbandonedPreviewEntryDelete);
+      }
+    } catch (error) {
+      deferred = error is BackupException &&
+              error.failure == BackupFailure.journalInvalid
+          ? BackupFailure.journalInvalid
+          : BackupFailure.storageUnavailable;
+    }
+    // Re-establish journal authority after successful and deferred cleanup.
+    if (await store.hasDurableEvidence()) return null;
+    if (deferred == BackupFailure.journalInvalid) {
+      throw const BackupException(BackupFailure.journalInvalid);
+    }
+    try {
+      await store.requireAbsent();
+    } on BackupException catch (error) {
+      if (error.failure != BackupFailure.storageUnavailable) rethrow;
+      deferred = error.failure;
+    }
+    // Production holds shared LIVE access from here through first database
+    // open and normal use. The journal lock still excludes a publisher.
+    if (_admitLiveOnStartup) _access.admitLive();
+    return BackupStartupRecovery(
+        blocked: false, diagnosticId: _diagnosticId(), failure: deferred);
+  }
+
+  Future<BackupStartupRecovery> _recoverJournal(
+      BackupJournalStore journalStore, RestoreJournal journal) async {
     try {
       final liveDbPath = await _database.productionDatabasePath();
       final liveManaged = _managedFilesRoot;

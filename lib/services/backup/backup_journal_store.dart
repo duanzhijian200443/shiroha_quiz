@@ -23,25 +23,91 @@ final class BackupJournalStore {
 
   String get journalPath => _journalPath;
 
-  Future<RestoreJournal?> read() async {
-    final tombstone = File(_tombstonePath);
-    if (await tombstone.exists()) {
-      await _consumeClearMarker(tombstone);
+  static const _journalFiles = {
+    'journal.json',
+    'journal.json.bak',
+    'journal.json.tombstone'
+  };
+  static const _journalTemps = {
+    'journal.json.tmp',
+    'journal.json.tombstone.tmp',
+    'journal.json.tombstone.bak'
+  };
+
+  Future<Map<String, FileSystemEntityType>> _occupiedSlots() async {
+    final dir = Directory(p.dirname(journalPath));
+    await BackupFilesystem.checkDirectoryPrefix(dir);
+    final occupied = <String, FileSystemEntityType>{};
+    for (final name in {..._journalFiles, ..._journalTemps}) {
+      final file = File(p.join(dir.path, name));
+      final kind = await _slotType(file);
+      if (kind == FileSystemEntityType.notFound) continue;
+      // Scratch directories can obstruct cleanup of a valid completed
+      // generation. They can never supply journal authority.
+      if (!BackupFilesystem.isPlainEntry(file) ||
+          kind != FileSystemEntityType.file &&
+              !(_journalTemps.contains(name) &&
+                  kind == FileSystemEntityType.directory)) {
+        throw const BackupException(BackupFailure.journalInvalid);
+      }
+      occupied[name] = kind;
     }
-    return _readJournal();
+    return occupied;
   }
 
-  Future<RestoreJournal?> _readJournal() async {
-    final file = File(_journalPath);
-    final backup = File('$_journalPath.bak');
-    final sourceFile = await file.exists()
-        ? file
-        : await backup.exists()
-            ? backup
-            : null;
-    if (sourceFile == null) return null;
-    final source = await sourceFile.readAsString();
-    return RestoreJournal.fromJsonString(source);
+  // Look up each fixed slot by its actual OS pathname. File.exists() also
+  // reports false for directories and cannot justify fallback to the backup.
+  static Future<FileSystemEntityType> _slotType(File file) async {
+    try {
+      final kind = await FileSystemEntity.type(file.path, followLinks: false);
+      if (kind != FileSystemEntityType.notFound) return kind;
+      // type() also uses notFound for inaccessible metadata. Only an actual
+      // missing-path error proves absence.
+      await file.length();
+    } on PathNotFoundException {
+      return FileSystemEntityType.notFound;
+    } on FileSystemException {
+      throw const BackupException(BackupFailure.journalInvalid);
+    }
+    throw const BackupException(BackupFailure.journalInvalid);
+  }
+
+  /// A read-only probe for simultaneous startups. Only the exclusive journal
+  /// owner may consume a clear marker or act on a durable generation.
+  Future<bool> hasDurableEvidence() async =>
+      (await _occupiedSlots()).keys.any(_journalFiles.contains);
+
+  Future<void> requireAbsent() async {
+    final occupied = await _occupiedSlots();
+    if (occupied.keys.any(_journalFiles.contains) ||
+        occupied.values.any((kind) => kind != FileSystemEntityType.file)) {
+      throw const BackupException(BackupFailure.journalInvalid);
+    }
+    if (occupied.isNotEmpty) {
+      throw const BackupException(BackupFailure.storageUnavailable);
+    }
+  }
+
+  Future<RestoreJournal?> read() async {
+    final slots = await _occupiedSlots();
+    if (slots.containsKey('journal.json.tombstone')) {
+      await _consumeClearMarker(File(_tombstonePath));
+      return _readJournal();
+    }
+    return _readJournal(slots);
+  }
+
+  Future<RestoreJournal?> _readJournal(
+      [Map<String, FileSystemEntityType>? knownSlots]) async {
+    final slots = knownSlots ?? await _occupiedSlots();
+    for (final name in ['journal.json', 'journal.json.bak']) {
+      if (slots.containsKey(name)) {
+        final source =
+            await File(p.join(p.dirname(_journalPath), name)).readAsString();
+        return RestoreJournal.fromJsonString(source);
+      }
+    }
+    return null;
   }
 
   Future<void> write(RestoreJournal journal) {

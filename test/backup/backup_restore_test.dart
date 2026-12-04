@@ -33,6 +33,7 @@ import 'package:shiroha_quiz/services/backup/backup_disk_space.dart';
 import 'package:shiroha_quiz/services/backup/backup_filesystem.dart';
 import 'package:shiroha_quiz/services/backup/backup_journal_store.dart';
 import 'package:shiroha_quiz/services/backup/backup_preview_staging.dart';
+import 'package:shiroha_quiz/services/backup/backup_native_files.dart';
 import 'package:shiroha_quiz/services/backup/backup_restore_runtime.dart';
 import 'package:shiroha_quiz/services/file_library/managed_artifact_storage_adapter.dart';
 import 'package:shiroha_quiz/services/file_library/managed_file_storage_adapter.dart';
@@ -144,6 +145,7 @@ void main() {
     BackupFaultInjector faults = const BackupFaultInjector(),
     BackupDiskSpaceProbe diskSpaceProbe = const _InfiniteDisk(),
     Directory? environmentRestoreRoot,
+    bool admitLive = false,
   }) {
     return BackupRestoreRuntime(
       databaseAuthority: SqliteBackupDatabaseAuthority(
@@ -153,6 +155,7 @@ void main() {
       snapshotRepository: snapshots,
       managedFileStorage: storage,
       restoreRoot: environmentRestoreRoot ?? restoreRoot,
+      admitLiveOnStartup: admitLive,
       managedFilesRoot: managedRoot,
       diskSpaceProbe: diskSpaceProbe,
       faultInjector: faults,
@@ -1628,6 +1631,171 @@ void main() {
     ]);
   }
 
+  Future<Future<String> Function(String)> admissionProcess() async {
+    final child = await previewProcess('--admission');
+    final replies = StreamIterator(
+        child.stdout.transform(utf8.decoder).transform(const LineSplitter()));
+    final errors = child.stderr.transform(utf8.decoder).join();
+    addTearDown(() async {
+      child.stdin.writeln('exit');
+      await child.stdin.close();
+      try {
+        expect(await child.exitCode.timeout(const Duration(seconds: 10)), 0);
+        expect(await errors, isEmpty);
+      } finally {
+        child.kill();
+        await replies.cancel();
+      }
+    });
+    Future<String> read() async {
+      expect(await replies.moveNext().timeout(const Duration(seconds: 30)),
+          isTrue);
+      return replies.current;
+    }
+
+    expect(await read(), 'ready');
+    return (command) async {
+      child.stdin.writeln(command);
+      await child.stdin.flush();
+      return read();
+    };
+  }
+
+  test(
+      'journal publication and shared LIVE admission exclude one another across processes',
+      () async {
+    final peer = await admissionProcess();
+    expect(await peer('admit'), 'ok');
+    final app = runtime(admitLive: true);
+    addTearDown(app.simulatePreviewProcessExitForTesting);
+    expect((await app.recoverStartupIfNeeded()).blocked, isFalse);
+    await app.prepareRestore(await exportPackage());
+    await expectLater(
+        app.commitPreparedRestore(),
+        throwsA(isA<BackupException>().having((e) => e.failure,
+            'another admitted app', BackupFailure.restoreBusy)));
+    expect(app.preparedRestore, isNotNull);
+    expect(await BackupJournalStore(keyRoot: restoreRoot).read(), isNull);
+    expect(await peer('release'), 'ok');
+    // A refused upgrade must have handed the original shared admission back.
+    expect(await peer('try-writer'), 'restoreBusy');
+    var recomposed = false;
+    await app.commitPreparedRestore(beforeCommitted: () async {
+      expect((await BackupJournalStore(keyRoot: restoreRoot).read())!.state,
+          RestoreJournalState.swapping);
+      expect(await peer('try-writer'), 'restoreBusy');
+      recomposed = true;
+    });
+    expect(recomposed, isTrue);
+    expect(await peer('try-writer'), 'restoreBusy');
+    await app.simulatePreviewProcessExitForTesting();
+    expect(await peer('try-writer'), 'ok');
+    expect(await peer('hold-swapping'), 'swapping');
+    final result = await runtime().recoverStartupIfNeeded();
+    expect(result.blocked, isTrue);
+    expect(result.failure, BackupFailure.restoreBusy);
+    expect((await BackupJournalStore(keyRoot: restoreRoot).read())!.state,
+        RestoreJournalState.swapping);
+  });
+
+  test('engine group exit releases shared admission within the same OS process',
+      () async {
+    final peer = await admissionProcess();
+    expect(await peer('engine-exit'), 'ok');
+    expect(await peer('try-writer'), 'ok');
+  });
+
+  for (final defer in [false, true]) {
+    test('startup checks SWAPPING at the end of a sweep (deferred=$defer)',
+        () async {
+      final owner = runtime();
+      await owner.prepareRestore(await exportPackage());
+      await owner.simulatePreviewProcessExitForTesting();
+      final peer = await admissionProcess();
+      var published = false;
+      String? writerDuringSweep;
+      final restarted = BackupRestoreCoordinator(
+          operations: runtime(faults: _Faults(onBeforePreviewDelete: () async {
+        if (published) return;
+        // The cooperating writer cannot publish while the sweep holds journal access.
+        writerDuringSweep = await peer('try-writer');
+        published = await peer('legacy-swapping') == 'ok';
+        if (defer) throw const FileSystemException('cleanup');
+      })));
+      final result = await restarted.recoverStartupIfNeeded();
+      expect(writerDuringSweep, 'restoreBusy');
+      expect(published, isTrue);
+      expect(result.blocked, isTrue);
+      expect(result.recoveredJournalState, isNotNull);
+      expect(await BackupJournalStore(keyRoot: restoreRoot).read(), isNotNull);
+      expect(BackupRestoreMutationGate.instance.isMaintenance, isTrue);
+      await expectLiveRestored();
+    });
+  }
+
+  test('fixed journal slots reject a wrong-type primary before backup fallback',
+      () async {
+    final owner = runtime();
+    await owner.prepareRestore(await exportPackage());
+    final stage = previewDirectory();
+    await owner.simulatePreviewProcessExitForTesting();
+    final store = BackupJournalStore(keyRoot: restoreRoot);
+    final peer = await admissionProcess();
+    expect(await peer('legacy-swapping'), 'ok');
+    final backup =
+        await File(store.journalPath).rename('${store.journalPath}.bak');
+    final originalBackup = await backup.readAsString();
+    final obstruction = Directory(p.join(backup.parent.path,
+        Platform.isWindows ? 'JOURNAL.JSON' : 'journal.json'));
+    await obstruction.create();
+    await expectLater(
+        store.read(),
+        throwsA(isA<BackupException>().having((e) => e.failure,
+            'invalid primary', BackupFailure.journalInvalid)));
+    final rejected = await runtime().recoverStartupIfNeeded();
+    expect(rejected.blocked, isTrue);
+    expect(rejected.failure, BackupFailure.journalInvalid);
+    expect(await obstruction.exists(), isTrue);
+    expect(await backup.readAsString(), originalBackup);
+    expect(await stage.exists(), isTrue);
+    await backup.delete();
+    expect((await runtime().recoverStartupIfNeeded()).blocked, isTrue);
+    expect(await stage.exists(), isTrue);
+    await obstruction.delete();
+    final tempSlot = Directory(p.join(backup.parent.path,
+        Platform.isWindows ? 'JOURNAL.JSON.TMP' : 'journal.json.tmp'));
+    await tempSlot.create();
+    expect((await runtime().recoverStartupIfNeeded()).blocked, isTrue);
+    expect(await stage.exists(), isTrue);
+  });
+
+  test('removal uses the bound OS object after the entry name moves', () async {
+    final root = Directory(p.join(temp.path, 'bound-stage'))..createSync();
+    final parent = Directory(p.join(root.path, 'database'))..createSync();
+    final original = File(p.join(parent.path, 'sample'))
+      ..writeAsStringSync('original');
+    final saved = Directory(p.join(root.path, 'bound-directory'));
+    var crossedBarrier = false;
+    await BackupNativeFiles.remove(root, original, afterBinding: () async {
+      if (Platform.isWindows) {
+        // Move the bound file, then replace its entire original parent. An
+        // absolute-path delete would now address the replacement generation.
+        await saved.create();
+        await original.rename(p.join(saved.path, 'sample'));
+        await parent.rename(p.join(root.path, 'retired-parent'));
+      } else {
+        // unlinkat retains the original parent across its rename.
+        await parent.rename(saved.path);
+      }
+      await parent.create();
+      await original.writeAsString('replacement');
+      crossedBarrier = true;
+    });
+    expect(crossedBarrier, isTrue);
+    expect(await original.readAsString(), 'replacement');
+    expect(await File(p.join(saved.path, 'sample')).exists(), isFalse);
+  });
+
   test('a different OS process retains its preview until it exits', () async {
     final child = await previewProcess(await exportPackage());
     final errors = child.stderr.transform(utf8.decoder).join();
@@ -1655,6 +1823,44 @@ void main() {
       expect(await previewParent().list().isEmpty, isTrue);
     } finally {
       child.kill();
+    }
+  });
+
+  test('duplicate receipts retain the stage while its OS owner is active',
+      () async {
+    final child = await previewProcess(await exportPackage());
+    final replies = StreamIterator(
+        child.stdout.transform(utf8.decoder).transform(const LineSplitter()));
+    final errors = child.stderr.transform(utf8.decoder).join();
+    try {
+      expect(await replies.moveNext().timeout(const Duration(seconds: 30)),
+          isTrue);
+      expect(replies.current, 'ready');
+      final stage = previewDirectory();
+      final id = p.basename(stage.path);
+      final digest = BackupFilesystem.sha256File(
+          p.join(stage.path, BackupValues.manifestArchivePath));
+      final second = File(p.join(stage.parent.path,
+          'preview-v1-0-11111111-1111-4111-8111-111111111111-$id.owner'));
+      await second.writeAsString('shiroha-preview-v1 $id $digest\n',
+          flush: true);
+      final stagedDb =
+          File(p.join(stage.path, BackupValues.databaseArchivePath));
+      final expected = BackupFilesystem.sha256File(stagedDb.path);
+      expect((await runtime().recoverStartupIfNeeded()).blocked, isFalse);
+      expect(BackupFilesystem.sha256File(stagedDb.path), expected);
+      child.stdin.writeln('exit');
+      await child.stdin.close();
+      expect(await child.exitCode.timeout(const Duration(seconds: 30)), 0);
+      expect(await errors, isEmpty);
+      expect((await runtime().recoverStartupIfNeeded()).blocked, isFalse);
+      expect(BackupFilesystem.sha256File(stagedDb.path), expected);
+      await second.delete();
+      expect((await runtime().recoverStartupIfNeeded()).failure, isNull);
+      expect(await previewParent().list().isEmpty, isTrue);
+    } finally {
+      child.kill();
+      await replies.cancel();
     }
   });
 

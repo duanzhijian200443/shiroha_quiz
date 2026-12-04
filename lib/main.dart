@@ -316,6 +316,7 @@ void runShirohaQuiz({
           snapshotRepository: backupSnapshotRepository,
           managedFileStorage: managedFileStorage,
           contentAssetStore: contentAssetStore,
+          admitLiveOnStartup: true,
           restoreRoot: await BackupPreviewStaging.resolveRestoreRoot(
               Directory(appDataPaths.applicationSupportRoot),
               Directory(appDataPaths.restoreRoot)),

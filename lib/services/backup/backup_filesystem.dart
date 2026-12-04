@@ -6,10 +6,47 @@ import 'package:path/path.dart' as p;
 
 import '../../domain/backup/backup_failure.dart';
 import '../../domain/backup/backup_manifest.dart';
+import '../file_library/windows_reparse_point_probe.dart';
 import 'sha256.dart';
 
 abstract final class BackupFilesystem {
   static const int chunkSize = 1024 * 1024;
+
+  static Future<Directory> existingPrefix(Directory directory) async {
+    var anchor = directory;
+    while (await FileSystemEntity.type(anchor.path, followLinks: false) ==
+            FileSystemEntityType.notFound &&
+        !p.equals(anchor.path, anchor.parent.path)) {
+      anchor = anchor.parent;
+    }
+    return anchor;
+  }
+
+  static bool isPlainEntry(FileSystemEntity entry) =>
+      entry is! Link && !WindowsReparsePointProbe.isReparsePoint(entry.path);
+
+  static Future<bool> isPlainDirectory(Directory directory) async {
+    final kind =
+        await FileSystemEntity.type(directory.path, followLinks: false);
+    if (kind == FileSystemEntityType.notFound) {
+      try {
+        await directory.list(followLinks: false).drain<void>();
+      } on PathNotFoundException {
+        return false;
+      }
+      throw const BackupException(BackupFailure.storageUnavailable);
+    }
+    return kind == FileSystemEntityType.directory &&
+        isPlainEntry(directory) &&
+        p.equals(
+            await directory.resolveSymbolicLinks(), directory.absolute.path);
+  }
+
+  static Future<void> checkDirectoryPrefix(Directory root) async {
+    if (!await isPlainDirectory(await existingPrefix(root))) {
+      throw const BackupException(BackupFailure.journalInvalid);
+    }
+  }
 
   static String sha256File(String path) {
     final file = File(path).openSync();
