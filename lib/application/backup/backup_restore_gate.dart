@@ -22,14 +22,18 @@ abstract final class BackupRestoreMutationGate {
 final class BackupRestoreMutationGateState {
   final Object _mutationContextKey = Object();
   bool _exclusive = false;
-  bool _maintenanceRequested = false;
+  Object? _liveDataGeneration = Object();
   bool _blockedUntilRestart = false;
   int _activeMutations = 0;
   Completer<void>? _drainWaiter;
 
   bool get isExclusive => _exclusive;
-  bool get isMaintenance => _maintenanceRequested || _blockedUntilRestart;
+  bool get isMaintenance => _liveDataGeneration == null;
   int get activeMutationCount => _activeMutations;
+
+  /// Identity of this process's current LIVE data. Maintenance retires it
+  /// synchronously. Reopening, including after raw rollback, gets a fresh one.
+  Object? get liveDataGeneration => _liveDataGeneration;
 
   void acquireExclusive() {
     if (_blockedUntilRestart) {
@@ -52,7 +56,7 @@ final class BackupRestoreMutationGateState {
     if (isMaintenance) {
       throw const BackupException(BackupFailure.restoreBusy);
     }
-    _maintenanceRequested = true;
+    _liveDataGeneration = null;
     while (_activeMutations > 0) {
       final waiter = Completer<void>();
       _drainWaiter = waiter;
@@ -67,16 +71,17 @@ final class BackupRestoreMutationGateState {
     if (isMaintenance || _activeMutations > 0) {
       throw const BackupException(BackupFailure.restoreBusy);
     }
-    _maintenanceRequested = true;
+    _liveDataGeneration = null;
   }
 
   void exitQuiescence() {
-    _maintenanceRequested = false;
+    if (!_blockedUntilRestart) _liveDataGeneration ??= Object();
   }
 
   /// Keep terminal recovery failures isolated for the rest of this process.
   void blockUntilRestart() {
     _blockedUntilRestart = true;
+    _liveDataGeneration = null;
   }
 
   void ensureMutationAllowed() {
@@ -120,7 +125,7 @@ final class BackupRestoreMutationGateState {
 
   void resetForTesting() {
     _exclusive = false;
-    _maintenanceRequested = false;
+    _liveDataGeneration = Object();
     _blockedUntilRestart = false;
     _activeMutations = 0;
     _drainWaiter = null;

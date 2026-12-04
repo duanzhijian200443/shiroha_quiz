@@ -1310,8 +1310,8 @@ void main() {
     });
 
     test(
-        'real attached TXT runs actual F1 provisioning, chunking, and FTS '
-        'search in one bounded tool round without tool-limit', () async {
+        'default F1 and FTS retrieval sends a matching DeepSeek turn one '
+        'authorized lexical hit on cold and warm reads', () async {
       TestWidgetsFlutterBinding.ensureInitialized();
       sqfliteFfiInit();
       databaseFactory = databaseFactoryFfi;
@@ -1341,68 +1341,139 @@ void main() {
         index: SqliteRetrievalIndexRepository(),
         chunker: const DeterministicSourceChunker(),
       );
-      const hiddenFact = '今天的隐藏数字是 59271';
-      final bytes = utf8.encode(hiddenFact);
-      final fixture = File(p.join(tempDir.path, 'hidden-number.txt'));
-      await fixture.writeAsBytes(bytes);
-      await originalStorage.copyIntoManagedStorage(
-        externalPath: fixture.path,
-        storageKey: 'library/file-1',
-      );
-      await fixture.delete();
-      await libraryRepository.save(
-        LibraryFile(
-          fileId: 'file-1',
-          displayName: 'hidden-number.txt',
+      const documents = {'A': '红茶\n\n绿茶', 'B': '白茶\n\n乌龙\n\n清水\n\n岩石'};
+      for (final entry in documents.entries) {
+        final name = '${entry.key}.txt';
+        final original = File(p.join(tempDir.path, name));
+        await original.writeAsBytes(utf8.encode(entry.value));
+        final key = originalStorage.allocateStorageKey(entry.key);
+        final copy = await originalStorage.copyIntoManagedStorage(
+            externalPath: original.path, storageKey: key);
+        await original.delete();
+        await libraryRepository.save(LibraryFile(
+          fileId: entry.key,
+          displayName: name,
           mimeType: 'text/plain',
-          sizeBytes: bytes.length,
-          sha256:
-              'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad',
-          storageKey: 'library/file-1',
+          sizeBytes: copy.sizeBytes,
+          sha256: copy.sha256,
+          storageKey: key,
           createdAt: DateTime.utc(2026, 8, 14),
-        ),
-      );
+        ));
+      }
 
-      const state = _TestContinuationState('rag-real-e2e');
+      final rounds = <({bool offered, List<Map<String, dynamic>> outputs})>[];
+      Future<http.Response> answer(http.Request request) async {
+        final wire = jsonDecode(request.body) as Map<String, dynamic>;
+        expect(request.url.path, '/v1/responses');
+        expect(wire['model'], 'deepseek-v4-flash');
+        final tools = (wire['tools'] as List? ?? []).whereType<Map>().where(
+            (tool) => tool['name'] == AgentRetrievalToolCatalog.toolName);
+        if (tools.isNotEmpty) {
+          expect((tools.single['parameters']['properties'] as Map).keys.toSet(),
+              {'query', 'file_ids', 'limit'});
+        }
+        final outputs = [
+          for (final item in (wire['input'] as List).whereType<Map>())
+            if (item['type'] == 'function_call_output')
+              jsonDecode(item['output'] as String) as Map<String, dynamic>
+        ];
+        rounds.add((offered: tools.isNotEmpty, outputs: outputs));
+        // Request the tool even if the model was never offered it.
+        final event = outputs.isEmpty
+            ? _toolEvent('rag-1', AgentRetrievalToolCatalog.toolName,
+                '{"query":"红茶","file_ids":["A","B"]}')
+            : _sseEvent('response.output_text.delta', {'delta': 'OK'});
+        return http.Response.bytes(
+            utf8.encode(event +
+                _sseEvent('response.completed', {
+                  'response': {'id': 'synthetic-response'}
+                })),
+            200);
+      }
+
       final harness = _Harness(
-        wireRetrieval: true,
-        retrievalOverride: retrieval,
-        scripts: <_Script>[
-          _toolRound(<AgentProviderFunctionCall>[
-            _call(
-              'rag-1',
-              name: AgentRetrievalToolCatalog.toolName,
-              arguments: '{"query":"59271","file_ids":["file-1"]}',
-            ),
-          ], state),
-          _finalAnswer('59271'),
-        ],
-      );
-      final (conversationId, userMessageId) = await harness.seedUser(
-        'read the approved attachment',
-        fileIds: const ['file-1'],
+        agentSurface: const ModuleComposer()
+            .compose([retrievalModule(retrieval)]).agentSurface,
+        primaryProviderFactory: (config) => DeepSeekResponsesProvider(
+            profile: config.profile, clientFactory: () => MockClient(answer)),
       );
 
-      final session = harness.runtime.startTurnWithRetrieval(
-          conversationId: conversationId,
-          userMessageId: userMessageId,
-          approval: RetrievalEgressApproval(const ['file-1']));
-      final result = await session.result;
-      expect(session.transcript!.toolGroups.single.receipt.knownEffect,
-          CapabilityEffect.derivedCache);
-      expect(session.transcript!.toolGroups.single.egress!.providerProfileId,
-          'profile-a');
-
-      expect(result, isA<AgentTurnSuccess>());
-      expect((result as AgentTurnSuccess).assistantMessage.content, '59271');
-      expect(harness.provider.callCount, 2);
-      expect(harness.provider.requests[1].toolOutputs, hasLength(1));
-      expect(harness.provider.requests[1].toolOutputs.single.output,
-          contains(hiddenFact));
+      for (final (granted, effect) in [
+        (false, CapabilityEffect.none),
+        (true, CapabilityEffect.derivedCache),
+        (true, CapabilityEffect.none),
+        (false, CapabilityEffect.none),
+      ]) {
+        rounds.clear();
+        final (cid, mid) = await harness.seedUser('read the attachments',
+            fileIds: documents.keys.toList());
+        final session = granted
+            ? harness.runtime.startTurnWithRetrieval(
+                conversationId: cid,
+                userMessageId: mid,
+                approval: RetrievalEgressApproval(documents.keys))
+            : harness.runtime
+                .startTurn(conversationId: cid, userMessageId: mid);
+        final result = await session.result;
+        expect(result, isA<AgentTurnSuccess>());
+        expect((result as AgentTurnSuccess).assistantMessage.content, 'OK');
+        expect(rounds.map((r) => r.offered), [granted, granted]);
+        expect(rounds.first.outputs, isEmpty);
+        final output = rounds.last.outputs.single;
+        final group = session.transcript!.toolGroups.single;
+        expect(group.receipt.knownEffect, effect);
+        if (!granted) {
+          expect(group.receipt.failure, CapabilityFailure.accessDenied);
+          expect(group.egress, isNull);
+          expect(output, {
+            'ok': false,
+            'error': {
+              'code': 'access_denied',
+              'message': 'File content is unavailable.',
+              'retryable': false,
+            }
+          });
+          continue;
+        }
+        expect(group.egress!.providerProfileId, 'profile-a');
+        final hit = (output['result']['hits'] as List).single as Map;
+        expect(output, {
+          'ok': true,
+          'result': {
+            'issues': [],
+            'hits': [
+              {
+                'file_id': 'A',
+                'artifact_id': isA<String>(),
+                'revision': 1,
+                'source_id': hit['artifact_id'],
+                'chunk_id': isA<String>(),
+                'content': '红茶',
+                'content_kind': 'paragraph',
+                'score': hit['lexical_score'],
+                'lexical_score': isA<double>(),
+                'embedding_score': null,
+                'locator': isA<String>(),
+                'part_ordinal': 0,
+                'window_ordinal': 0,
+                'nearest_heading': null,
+                'display_label': 'A.txt',
+                'source_ref': {
+                  'source_id': hit['artifact_id'],
+                  'display_label': 'A.txt',
+                  'start': null,
+                  'end': null,
+                },
+              }
+            ],
+          }
+        });
+      }
       expect(harness.dispatcher.calls, isEmpty);
-      expect((await artifactRepository.findCurrentByFileId('file-1'))!.revision,
-          1);
-      expect(await artifactRepository.readRevisionHead('file-1'), 1);
+      for (final id in documents.keys) {
+        expect((await artifactRepository.findCurrentByFileId(id))!.revision, 1);
+        expect(await artifactRepository.readRevisionHead(id), 1);
+      }
     });
 
     test('a later user message invalidates retrieval before serialization',

@@ -20,6 +20,8 @@ final class RetrievalRuntimeProbe {
   final List<int> chunkBatchSizes = [];
   final List<bool> batchNoResults = [];
   void Function()? afterChunkBatch;
+  void Function(int? transactionId)? afterQuery;
+  void Function(String sql)? inspectQuery;
 
   DatabaseFactory wrap(DatabaseFactory delegate) {
     // ignore: experimental_member_use
@@ -31,6 +33,10 @@ final class RetrievalRuntimeProbe {
               calls++;
               final args = event.arguments;
               if (args is! Map) return;
+              if (event.method == 'query') {
+                inspectQuery?.call(args['sql'] as String);
+                afterQuery?.call(args['transactionId'] as int?);
+              }
               if (_isChunkInsert(args)) {
                 individualChunkCalls++;
                 chunkInserts++;
@@ -110,21 +116,27 @@ List<RetrievalChunk> syntheticRetrievalChunks(
 Future<Database> openSyntheticRetrievalDatabase() async {
   final db =
       await DatabaseHelper.instance.openPathForTesting(inMemoryDatabasePath);
+  await seedSyntheticRetrievalFile(db, syntheticRetrievalSnapshot());
+  return db;
+}
+
+Future<void> seedSyntheticRetrievalFile(
+    Database db, RetrievalArtifactSnapshot snapshot) async {
   await db.insert('library_files', {
-    'file_id': 'file-1',
-    'display_name': 'synthetic.txt',
+    'file_id': snapshot.fileId,
+    'display_name': snapshot.displayLabel ?? 'synthetic.txt',
     'mime_type': 'text/plain',
     'size_bytes': 1,
     'sha256': 'a' * 64,
-    'storage_key': 'library/file-1',
+    'storage_key': 'library/${snapshot.fileId}',
     'created_at': 1
   });
-  await db.insert(
-      'parsed_artifact_heads', {'file_id': 'file-1', 'last_revision': 1});
+  await db.insert('parsed_artifact_heads',
+      {'file_id': snapshot.fileId, 'last_revision': snapshot.revision});
   await db.insert('parsed_artifacts', {
-    'file_id': 'file-1',
-    'artifact_id': 'artifact-1',
-    'revision': 1,
+    'file_id': snapshot.fileId,
+    'artifact_id': snapshot.artifactId,
+    'revision': snapshot.revision,
     'source_sha256': 'a' * 64,
     'cache_key_version': 1,
     'cache_fingerprint': 'cache',
@@ -132,12 +144,11 @@ Future<Database> openSyntheticRetrievalDatabase() async {
     'parser_version': '1',
     'options_schema_version': 1,
     'payload_schema_version': 1,
-    'storage_key': 'artifacts/artifact-1.json',
-    'payload_sha256': '1' * 64,
+    'storage_key': 'artifacts/${snapshot.artifactId}.json',
+    'payload_sha256': snapshot.payloadDigest,
     'size_bytes': 1,
     'published_at': 1
   });
-  return db;
 }
 
 List<Object?> retrievalHitValues(RetrievalHit hit) => [

@@ -271,23 +271,29 @@ final class BackupRestoreCoordinator {
   }
 
   Future<BackupStartupRecovery> recoverStartupIfNeeded() {
-    return TraceContext.runRoot<BackupStartupRecovery>(
+    return _runExclusive(
       operationKind: TraceOperationKind.backupRestore,
+      quiesceMutations: true,
       action: () async {
-        final result = await _operations.recoverStartupIfNeeded();
-        if (result.blocked) {
-          BackupRestoreMutationGate.instance.blockUntilRestart();
+        var recovered = false;
+        try {
+          final result = await _operations.recoverStartupIfNeeded();
+          recovered = !result.blocked;
+          LogWriter.info(
+            'B0 startup recovery',
+            module: 'Backup',
+            data: <String, Object?>{
+              'stage': 'startup_recovery',
+              'status': result.blocked ? 'blocked' : 'recovered',
+              'failureCode': result.failure?.name,
+            },
+          );
+          return result;
+        } finally {
+          if (!recovered) {
+            BackupRestoreMutationGate.instance.blockUntilRestart();
+          }
         }
-        LogWriter.info(
-          'B0 startup recovery',
-          module: 'Backup',
-          data: <String, Object?>{
-            'stage': 'startup_recovery',
-            'status': result.blocked ? 'blocked' : 'recovered',
-            'failureCode': result.failure?.name,
-          },
-        );
-        return result;
       },
     );
   }

@@ -357,6 +357,11 @@
         'test/data/credentials/secure_engine_credential_store_test.dart',
         'test/data/credentials/legacy_engine_credential_migrator_test.dart',
         'test/data/persistence/engine_credential_store_test.dart',
-        'test/services/import_pipeline/ocr_math_production_test.dart'
+        'test/services/import_pipeline/ocr_math_production_test.dart',
+        'test/application/retrieval/semantic_embedding_test.dart',
+        'test/application/retrieval/semantic_request_test.dart',
+        'test/application/retrieval/semantic_retrieval_service_test.dart',
+        'test/data/repositories/strict_lexical_index_test.dart',
+        'test/data/repositories/semantic_scope_resolver_test.dart'
     )
 }

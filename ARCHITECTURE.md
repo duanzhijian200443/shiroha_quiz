@@ -523,6 +523,11 @@ Agent file-content access requires a transient per-turn grant and an
 independent retrieval tool. MCP v0 remains exactly six read-only tools. See
 `docs/architecture/rag1-project-retrieval.md`.
 
+RAG-2 adds an explicit offline Application seam for exact cosine ranking over
+these verified chunks. It owns request-scoped vectors, separate encoder and hit
+release checks, and a complete-top-k lexical fallback. Production surfaces use
+RAG-1. See `docs/architecture/rag2-semantic-retrieval.md`.
+
 ## 5. Conversation foundation boundary
 
 Conversation Presentation consumes a dedicated `ConversationService` alongside

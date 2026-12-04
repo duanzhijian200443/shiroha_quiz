@@ -9,6 +9,9 @@ import 'package:shiroha_quiz/application/backup/backup_contracts.dart';
 import 'package:shiroha_quiz/application/backup/backup_restore_coordinator.dart';
 import 'package:shiroha_quiz/application/backup/backup_restore_gate.dart';
 import 'package:shiroha_quiz/application/projects/project_service.dart';
+import 'package:shiroha_quiz/application/retrieval/retrieval_service.dart';
+import 'package:shiroha_quiz/application/retrieval/semantic_embedding.dart';
+import 'package:shiroha_quiz/application/retrieval/semantic_request.dart';
 import 'package:shiroha_quiz/core/database/database_helper.dart';
 import 'package:shiroha_quiz/core/database/study_activity_v30_schema.dart';
 import 'package:shiroha_quiz/core/observability/trace_context.dart';
@@ -16,8 +19,11 @@ import 'package:shiroha_quiz/data/repositories/backup_database_authority.dart';
 import 'package:shiroha_quiz/data/repositories/backup_recovery_schema_inspection.dart';
 import 'package:shiroha_quiz/data/repositories/backup_snapshot_repository.dart';
 import 'package:shiroha_quiz/data/repositories/import_task_repository.dart';
+import 'package:shiroha_quiz/data/repositories/library_file_repository.dart';
+import 'package:shiroha_quiz/data/repositories/parsed_artifact_repository.dart';
 import 'package:shiroha_quiz/data/repositories/project_repository.dart';
 import 'package:shiroha_quiz/data/repositories/question_repository.dart';
+import 'package:shiroha_quiz/data/repositories/retrieval_index_repository.dart';
 import 'package:shiroha_quiz/domain/backup/backup_failure.dart';
 import 'package:shiroha_quiz/domain/backup/backup_manifest.dart';
 import 'package:shiroha_quiz/domain/backup/backup_values.dart';
@@ -26,8 +32,13 @@ import 'package:shiroha_quiz/services/backup/backup_disk_space.dart';
 import 'package:shiroha_quiz/services/backup/backup_filesystem.dart';
 import 'package:shiroha_quiz/services/backup/backup_journal_store.dart';
 import 'package:shiroha_quiz/services/backup/backup_restore_runtime.dart';
+import 'package:shiroha_quiz/services/file_library/managed_artifact_storage_adapter.dart';
 import 'package:shiroha_quiz/services/file_library/managed_file_storage_adapter.dart';
 import 'package:shiroha_quiz/services/import_review/local_snapshot_import_service.dart';
+import 'package:shiroha_quiz/services/parsed_artifacts/deterministic_parsed_artifact_generation_adapter.dart';
+import 'package:shiroha_quiz/services/parsed_artifacts/parsed_artifact_lifecycle_service.dart';
+import 'package:shiroha_quiz/services/retrieval/deterministic_source_chunker.dart';
+import 'package:shiroha_quiz/services/retrieval/parsed_artifact_retrieval_source.dart';
 import 'package:shiroha_quiz/services/task_manager.dart';
 import '../services/import_pipeline/local_question_snapshot_fixture.dart'
     as fixture;
@@ -1203,6 +1214,90 @@ void main() {
     final created =
         await projects.createProject(displayName: 'after safe rollback');
     expect(await projects.getProject(created.projectId), isNotNull);
+  });
+
+  test('raw rollback drains an admitted request and cannot revive its callback',
+      () async {
+    final package = await exportPackage();
+    await mutateLive();
+    final artifacts = ParsedArtifactRepository(databaseHelper: helper);
+    final lifecycle = ParsedArtifactLifecycleService(
+        libraryFileRepository: LibraryFileRepository(databaseHelper: helper),
+        artifactRepository: artifacts,
+        artifactStorage:
+            ManagedArtifactStorageAdapter(managedRoot: managedRoot),
+        generationPort: DeterministicParsedArtifactGenerationAdapter(
+            managedFileStorage: storage));
+    final source = ParsedArtifactRetrievalSource(
+        lifecycle: lifecycle, metadata: artifacts);
+    final original = await source.loadCurrent('file-1');
+    const chunker = DeterministicSourceChunker();
+    final chunks = chunker.project(
+        fileId: 'file-1',
+        artifactId: original.identity.artifactId,
+        revision: original.identity.revision,
+        document: original.sourceDocument);
+    await SqliteRetrievalIndexRepository(databaseHelper: helper).ensureBuild(
+        snapshot: original.identity,
+        chunkerVersion: chunker.version,
+        lexicalProjectionVersion: RetrievalService.lexicalProjectionVersion,
+        chunks: chunks.chunks);
+    Future<String> readHead() async =>
+        (await (await helper.database).query('retrieval_index_heads',
+                columns: ['build_id'],
+                where: 'file_id=?',
+                whereArgs: ['file-1']))
+            .single['build_id'] as String;
+    final originalHead = await readHead();
+
+    var swapped = 0;
+    final backup = BackupRestoreCoordinator(
+        operations: runtime(faults: _Faults(onDbReplaced: () async {
+      swapped++;
+      throw const BackupException(BackupFailure.databaseInvalid);
+    })));
+    await backup.prepareRestore(package);
+    final request = SemanticRequest();
+    final idleBeforeRestore = SemanticRequest();
+    final transport = Completer<void>();
+    var subsequentReads = 0;
+    Future<String> retainedCallback() async {
+      request.check();
+      subsequentReads++;
+      return readHead();
+    }
+
+    final cancelled = throwsA(isA<SemanticException>()
+        .having((e) => e.failure, 'failure', SemanticFailure.cancelled));
+    final work = expectLater(request.run(() async {
+      await transport.future;
+      return retainedCallback();
+    }), cancelled);
+    final restore = expectLater(
+        backup.commitPreparedRestore(),
+        throwsA(isA<BackupException>().having(
+            (e) => e.failure, 'swap failure', BackupFailure.databaseInvalid)));
+    expect(BackupRestoreMutationGate.instance.isMaintenance, isTrue);
+    expect(request.check, cancelled);
+    await Future<void>.delayed(Duration.zero);
+    expect(swapped, 0);
+    expect(BackupRestoreMutationGate.instance.activeMutationCount, 1);
+    transport.complete();
+    await work;
+    await restore;
+    expect(swapped, 1);
+    await expectLiveMutated();
+    final restored = await lifecycle.getCurrentArtifact('file-1');
+    expect(restored.sourceDocument.documentRef.sourceId,
+        original.identity.artifactId);
+    expect(
+        (await source.readCurrentIdentity('file-1'))!
+            .sameGeneration(original.identity),
+        isTrue);
+    expect(await SemanticRequest().run(readHead), originalHead);
+    await expectLater(retainedCallback(), cancelled);
+    await expectLater(idleBeforeRestore.run(readHead), cancelled);
+    expect(subsequentReads, 0);
   });
 
   test('post-swap validation failure rolls back original durable state',
