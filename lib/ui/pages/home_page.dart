@@ -195,7 +195,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     unawaited(_loadTaskBadge());
     await Future.wait([
       widget.homeTraining == null ? _loadContext() : _controller.loadTraining(),
-      if (widget.homeTraining != null) _controller.loadWeek(),
       _loadFocusedState()
     ]);
     await _loadResumeAvailability();
