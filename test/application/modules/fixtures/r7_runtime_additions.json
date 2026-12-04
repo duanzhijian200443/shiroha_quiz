@@ -152,6 +152,28 @@
       "count": 1
     }
   ],
+  "lib/application/agent/provider_round.dart": [
+    {
+      "before": "  void stopForCancellation() {\n    fail(isTurnTimedOut()\n        ? const AgentProviderException.detailed(\n            ProviderFailureCode.streamTimeout,\n            legacyFailure: AgentProviderFailure.timeout,\n          )\n        : const AgentProviderException(AgentProviderFailure.cancelled));\n  }\n\n",
+      "after": "  // The round timer spends the remaining turn budget, even if it fires before\n  // the Coordinator timer. Only a Provider's own typed timeout can fall back.\n  const turnDeadlineFailure = AgentProviderException.detailed(\n    ProviderFailureCode.streamTimeout,\n    legacyFailure: AgentProviderFailure.timeout,\n    legacyFallbackAllowed: false,\n  );\n  void stopForCancellation() {\n    fail(isTurnTimedOut()\n        ? turnDeadlineFailure\n        : const AgentProviderException(AgentProviderFailure.cancelled));\n  }\n\n",
+      "count": 1
+    },
+    {
+      "before": "  final timer = Timer(remainingBudget, () {\n    fail(const AgentProviderException.detailed(\n      ProviderFailureCode.streamTimeout,\n      legacyFailure: AgentProviderFailure.timeout,\n    ));\n  });\n",
+      "after": "  final timer = Timer(remainingBudget, () => fail(turnDeadlineFailure));\n",
+      "count": 1
+    },
+    {
+      "before": "    } else if (remainingBudget <= Duration.zero) {\n      fail(const AgentProviderException.detailed(\n        ProviderFailureCode.streamTimeout,\n        legacyFailure: AgentProviderFailure.timeout,\n      ));\n",
+      "after": "    } else if (remainingBudget <= Duration.zero) {\n      fail(turnDeadlineFailure);\n",
+      "count": 1
+    },
+    {
+      "before": "        if (done.isCompleted) return;\n        try {\n          cancellationToken.throwIfCancelled();\n",
+      "after": "        if (done.isCompleted) return;\n        if (cancellationToken.isCancelled) {\n          stopForCancellation();\n          return;\n        }\n        try {\n",
+      "count": 1
+    }
+  ],
   "lib/services/agent/deepseek_responses_provider.dart": [
     {
       "before": "  AgentProviderCapabilities get capabilities => const AgentProviderCapabilities(\n        functionTools: true,\n        nativeWebSearch: true,\n        adapterIdentity: AgentProviderAdapterIdentity.deepseekResponses,\n      );\n\n",

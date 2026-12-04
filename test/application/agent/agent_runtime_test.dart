@@ -74,6 +74,8 @@ import 'package:shiroha_quiz/services/retrieval/deterministic_source_chunker.dar
 import 'package:shiroha_quiz/services/retrieval/parsed_artifact_retrieval_source.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'controlled_timer.dart';
+
 part 'agent_read_continuation_cases.dart';
 part 'agent_retrieval_continuation_cases.dart';
 
@@ -81,6 +83,8 @@ typedef _Script = Stream<AgentProviderEvent> Function(
   AgentProviderRequest request,
   AgentCancellationToken token,
 );
+
+enum _TimeoutSource { roundDeadline, turnDeadline, providerTimeout }
 
 void main() {
   setUp(BackupRestoreMutationGate.resetForTesting);
@@ -4085,6 +4089,99 @@ void main() {
       expect(_failureOf(result), AgentTurnFailure.timeout);
       expect(harness.fallbackProvider.callCount, 0);
     });
+
+    test('zero shared turn deadline opens neither Provider', () async {
+      final harness = _Harness(
+        limits: const AgentRuntimeLimits(turnTimeout: Duration.zero),
+        fallbackProfileId: 'profile-fallback',
+      );
+      final (cid, mid) = await harness.seedUser('question');
+      final result = await harness.runtime
+          .startTurn(conversationId: cid, userMessageId: mid)
+          .result;
+      expect(_failureOf(result), AgentTurnFailure.timeout);
+      expect(harness.provider.callCount, 0);
+      expect(harness.fallbackProvider.callCount, 0);
+      expect((await harness.messagesOf(cid)).where(_isAssistant), isEmpty);
+    });
+
+    for (final afterRead in [false, true]) {
+      for (final source in _TimeoutSource.values) {
+        test(
+            'shared deadline and fallback: ${source.name}, afterRead=$afterRead',
+            () async {
+          final sink = _MemoryLogSink();
+          AppLogger.setSink(sink);
+          addTearDown(() => AppLogger.setSink(null));
+          final listening = Completer<void>();
+          final pending = StreamController<AgentProviderEvent>(
+              sync: true, onListen: listening.complete);
+          final fixture = _ReadContinuationFixture();
+          final harness = fixture.harness(enabled: afterRead, scripts: [
+            if (afterRead)
+              _toolRound([_r7Call('read')], const _TestContinuationState('p')),
+            (_, __) => pending.stream,
+          ]);
+          final (cid, mid) = await harness.seedUser('question');
+          final primaryRounds = afterRead ? 2 : 1;
+          final budget = const AgentRuntimeLimits().turnTimeout;
+          late void Function() fireDeadline;
+          final session = runZoned(
+            () => harness.runtime
+                .startTurn(conversationId: cid, userMessageId: mid),
+            zoneSpecification: controlFirstTimerWhere((duration) {
+              if (source == _TimeoutSource.turnDeadline) {
+                return duration == budget;
+              }
+              final last = sink.records.lastOrNull?.data;
+              return last?['stage'] == 'provider_round_started' &&
+                  last?['providerRound'] == primaryRounds &&
+                  duration > Duration.zero &&
+                  duration <= budget;
+            }, (fire) => fireDeadline = fire),
+          );
+          await listening.future;
+          final providerTimedOut = source == _TimeoutSource.providerTimeout;
+          if (providerTimedOut) {
+            pending.addError(
+                const AgentProviderException(AgentProviderFailure.timeout));
+          } else {
+            fireDeadline();
+            pending.add(AgentProviderTextDelta('late'));
+          }
+          final result = await session.result;
+          await pending.close();
+
+          expect(harness.provider.callCount, primaryRounds);
+          expect(harness.fallbackProvider.callCount, providerTimedOut ? 1 : 0);
+          expect(fixture.handlerEntries, afterRead ? 1 : 0);
+          if (providerTimedOut) {
+            expect(result, isA<AgentTurnSuccess>());
+          } else {
+            expect(_failureOf(result), AgentTurnFailure.timeout);
+          }
+          expect(
+              (await harness.messagesOf(cid))
+                  .where(_isAssistant)
+                  .map((m) => m.content),
+              providerTimedOut ? ['continued'] : isEmpty);
+          await AppLogger.flush();
+          _expectRoundTerminals(
+              sink, primaryRounds + (providerTimedOut ? 1 : 0));
+          expect(
+              sink.records
+                  .where((r) => r.data['stage'] == 'fallback_attempted'),
+              hasLength(providerTimedOut ? 1 : 0));
+          final failed = sink.records.singleWhere((r) =>
+              r.data['stage'] == 'provider_round_completed' &&
+              r.data['providerRound'] == primaryRounds);
+          expect(failed.data['outcome'], 'failed');
+          expect(failed.data['failureBoundary'], 'transport');
+          expect(failed.data['failureCode'], 'stream_timeout');
+          expect(failed.data['visibleCharacterCount'], 0);
+        });
+      }
+    }
 
     test(
         'retry after completed fallback turn returns existing Assistant message',
