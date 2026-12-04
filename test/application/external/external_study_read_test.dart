@@ -1,5 +1,7 @@
 import 'dart:async';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart'
+    show databaseFactory, OpenDatabaseOptions;
 import 'package:shiroha_quiz/application/external/external_invocation_core.dart';
 import 'package:shiroha_quiz/application/study_query/study_query_clock.dart';
 import 'package:shiroha_quiz/application/study_query/study_query_service.dart';
@@ -269,10 +271,15 @@ void _authorizedStudyReads() {
             allContent: true,
             categories: [ExternalContentCategory.studyStatistics]));
     final ref = await context();
-    expect(
-        (await read.studyOverview(session: h.s.session, context: ref))
-            .toJson()['questionCount'],
-        3);
+    final overview =
+        await read.studyOverview(session: h.s.session, context: ref);
+    expect(overview.toJson(), {
+      'questionCount': 3,
+      'masteredCount': 2,
+      'dueCount': 2,
+      'todayPracticeCount': 2,
+      'wrongQuestionCount': 3,
+    });
     for (var i = 0; i < 129; i++) {
       await h.s.h.db.insert(
           'bank_folders', {'bank_name': 'bounded-$i', 'folder_name': 'folder'});
@@ -283,10 +290,45 @@ void _authorizedStudyReads() {
             'fixed budget error', ExternalReadFailure.resourceLimit)));
   });
 
-  test('same-data T0 metrics agree for each authorized bank', () async {
+  test('mixed histories count once across grants and match T0 in each bank',
+      () async {
     final repo = ReviewRepository(databaseHelper: h.s.h.helper);
+    final db = h.s.h.db;
     final now = h.s.clock.current.millisecondsSinceEpoch ~/ 1000;
+    await h.legacy('without-logs');
+    await insertReviewState(db,
+        questionId: 'without-logs', state: 3, nextReviewTime: now);
+    await h.legacy('without-state', bank: 'second');
+    await insertReviewLog(db, questionId: 'without-state', reviewTime: now);
+    await insertReviewLog(db, questionId: 'without-state', reviewTime: now - 1);
+    await insertReviewLog(db,
+        questionId: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc', reviewTime: now);
+    for (final (attempt, question, correct) in [
+      ('wrong-1', 'without-state', 0),
+      ('wrong-2', 'without-state', 0),
+      ('also-lapsed', 'a', 0),
+      ('correct', 'without-logs', 1),
+    ]) {
+      await db.insert('answer_attempts', {
+        'attempt_id': attempt,
+        'question_id': question,
+        'session_kind': 'normal',
+        'modality': 'choice',
+        'answer_payload_json': '{}',
+        'correctness': correct,
+        'answered_at': now,
+      });
+    }
     final ref = await context();
+    final collection =
+        await read.studyOverview(session: h.s.session, context: ref);
+    expect(collection.toJson(), {
+      'questionCount': 4,
+      'masteredCount': 2,
+      'dueCount': 2,
+      'todayPracticeCount': 3,
+      'wrongQuestionCount': 3,
+    });
     final banks =
         (await read.listStudyBanks(session: h.s.session, context: ref))
             .toJson();
@@ -436,6 +478,30 @@ void _authorizedStudyReads() {
     await expectLater(
         held.release(h.s.session, ref, ExternalCallControl(clock: h.s.clock)),
         throwsA(isA<ExternalReadException>()));
+  });
+
+  test('held aggregate rejects a commit from a separate SQLite connection',
+      () async {
+    final ref = await context();
+    final held = await read.studyOverview(session: h.s.session, context: ref);
+    final db = h.s.h.db;
+    const changes = 'SELECT total_changes() AS n';
+    final original = await db.rawQuery(changes);
+    final writer = await databaseFactory.openDatabase(db.path,
+        options: OpenDatabaseOptions(singleInstance: false));
+    try {
+      expect(
+          await writer.update('review_states', {'state': 0},
+              where: 'question_id=?', whereArgs: ['a']),
+          1);
+    } finally {
+      await writer.close();
+    }
+    expect(await db.rawQuery(changes), original);
+    await expectLater(
+        held.release(h.s.session, ref, ExternalCallControl(clock: h.s.clock)),
+        throwsA(isA<ExternalReadException>().having(
+            (e) => e.failure, 'data revision', ExternalReadFailure.stale)));
   });
 
   test('cancelled query retains its original slot until SQLite work settles',
@@ -602,10 +668,13 @@ void _authorizedStudyReads() {
       () async {
     await grant(empty: true);
     final empty = await context();
-    expect(
-        (await readOverview(
-            session: h.s.session, context: empty))['questionCount'],
-        0);
+    expect(await readOverview(session: h.s.session, context: empty), {
+      'questionCount': 0,
+      'masteredCount': 0,
+      'dueCount': 0,
+      'todayPracticeCount': 0,
+      'wrongQuestionCount': 0,
+    });
     await grant();
     read.close();
     compose(afterQuery: () => grant(statistics: false));
