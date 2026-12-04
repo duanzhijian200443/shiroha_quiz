@@ -63,12 +63,16 @@ Future<ProviderRoundResult> normalizeProviderRound({
     ));
   }
 
+  // The round timer spends the remaining turn budget, even if it fires before
+  // the Coordinator timer. Only a Provider's own typed timeout can fall back.
+  const turnDeadlineFailure = AgentProviderException.detailed(
+    ProviderFailureCode.streamTimeout,
+    legacyFailure: AgentProviderFailure.timeout,
+    legacyFallbackAllowed: false,
+  );
   void stopForCancellation() {
     fail(isTurnTimedOut()
-        ? const AgentProviderException.detailed(
-            ProviderFailureCode.streamTimeout,
-            legacyFailure: AgentProviderFailure.timeout,
-          )
+        ? turnDeadlineFailure
         : const AgentProviderException(AgentProviderFailure.cancelled));
   }
 
@@ -76,12 +80,7 @@ Future<ProviderRoundResult> normalizeProviderRound({
     'stage': 'provider_round_started',
     'providerRound': providerRound,
   });
-  final timer = Timer(remainingBudget, () {
-    fail(const AgentProviderException.detailed(
-      ProviderFailureCode.streamTimeout,
-      legacyFailure: AgentProviderFailure.timeout,
-    ));
-  });
+  final timer = Timer(remainingBudget, () => fail(turnDeadlineFailure));
   unawaited(cancellationToken.whenCancelled.then((_) {
     if (!done.isCompleted) stopForCancellation();
   }));
@@ -90,16 +89,16 @@ Future<ProviderRoundResult> normalizeProviderRound({
     if (cancellationToken.isCancelled) {
       stopForCancellation();
     } else if (remainingBudget <= Duration.zero) {
-      fail(const AgentProviderException.detailed(
-        ProviderFailureCode.streamTimeout,
-        legacyFailure: AgentProviderFailure.timeout,
-      ));
+      fail(turnDeadlineFailure);
     } else {
       subscription =
           provider.stream(request, cancellationToken).listen((event) {
         if (done.isCompleted) return;
+        if (cancellationToken.isCancelled) {
+          stopForCancellation();
+          return;
+        }
         try {
-          cancellationToken.throwIfCancelled();
           if (terminalSeen) {
             throw AgentProviderException.detailed(
               event is AgentProviderCompleted ||

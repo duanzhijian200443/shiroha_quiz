@@ -10,6 +10,8 @@ import 'package:shiroha_quiz/core/observability/log_writer.dart';
 import 'package:shiroha_quiz/core/observability/log_record.dart';
 import 'package:shiroha_quiz/core/observability/trace_context.dart';
 
+import 'controlled_timer.dart';
+
 void main() {
   test(
       'AR-R7 request rejects orphan pairs, duplicate calls and mixed private state',
@@ -189,29 +191,40 @@ void main() {
     for (final terminalFirst in [false, true]) {
       test('terminal/deadline order terminalFirst=$terminalFirst', () async {
         final source = StreamController<AgentProviderEvent>(sync: true);
-        late _ControlledTimer deadline;
+        const budget = Duration(seconds: 1);
+        late void Function() fireDeadline;
         final future = runZoned(
-          () => _normalize(_RoundProvider(() => source.stream),
-              budget: const Duration(seconds: 1)),
-          zoneSpecification: ZoneSpecification(
-              createTimer: (self, parent, zone, duration, callback) {
-            expect(duration, const Duration(seconds: 1));
-            deadline = _ControlledTimer(callback);
-            return deadline;
-          }),
+          () => _normalize(_RoundProvider(() => source.stream), budget: budget),
+          zoneSpecification: controlFirstTimerWhere(
+              (duration) => duration == budget, (fire) => fireDeadline = fire),
         );
         if (terminalFirst) source.add(AgentProviderCompleted('r'));
-        deadline.fire();
+        fireDeadline();
         final result = await future;
         expect(result.outcome, ProviderRoundOutcome.failed);
         expect(result.failure!.safeCode, ProviderFailureCode.streamTimeout);
         expect(result.failure!.failure, AgentProviderFailure.timeout);
+        expect(result.failure!.legacyFallbackAllowed, isFalse);
         expect(_terminal(sink).data['terminalSeen'], terminalFirst);
         if (!terminalFirst) source.add(AgentProviderCompleted('r'));
         await source.close();
         _terminal(sink);
       });
     }
+
+    test('exhausted turn budget settles before opening the Provider stream',
+        () async {
+      var providerCalls = 0;
+      final result = await _normalize(_RoundProvider(() {
+        providerCalls++;
+        return const Stream.empty();
+      }), budget: Duration.zero);
+      expect(providerCalls, 0);
+      expect(result.outcome, ProviderRoundOutcome.failed);
+      expect(result.failure!.failure, AgentProviderFailure.timeout);
+      expect(result.failure!.legacyFallbackAllowed, isFalse);
+      expect(_terminal(sink).data['failureCode'], 'stream_timeout');
+    });
 
     test('completed stream wins before later cancellation', () async {
       final cancellation = AgentCancellationController();
@@ -402,24 +415,6 @@ final class _RoundSink implements LogSink {
   Future<void> write(LogRecord record) async => records.add(record);
   @override
   Future<void> flush() async {}
-}
-
-final class _ControlledTimer implements Timer {
-  _ControlledTimer(this.callback);
-  final void Function() callback;
-  @override
-  bool isActive = true;
-  @override
-  int tick = 0;
-  void fire() {
-    if (!isActive) return;
-    isActive = false;
-    tick = 1;
-    callback();
-  }
-
-  @override
-  void cancel() => isActive = false;
 }
 
 final class _FixtureContinuationState
