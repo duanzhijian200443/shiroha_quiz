@@ -128,4 +128,13 @@ RAG-1 excludes embeddings, vector databases, hybrid/reranked search, query
 rewrite, GraphRAG, Agent memory, Web crawling/RAG, whole-library retrieval,
 Question Store or answer-candidate indexing, MCP retrieval, RAG-specific UI,
 automatic Question/Answer mutation, persistent privacy policy, and S0/B0
-redesign. P7 remains NOT STARTED; RAG-2 and RAG-3 remain DEFERRED.
+redesign. At RAG-1 closure, P7 had not started and RAG-2 and RAG-3 were deferred.
+
+### RAG-2 design amendment
+
+Local lexical retrieval remains the default for the Built-in Agent and external
+P6 File READ. A user can use their selected answer model with RAG-1 without
+configuring an embedding model. The RAG-2 contract defines opt-in semantic
+ranking over the same verified chunks, independent source/query egress and an
+offline fake for acceptance. Runtime activation and RAG-3 hybrid ranking stay
+deferred. [RAG-2 semantic retrieval](rag2-semantic-retrieval.md)
