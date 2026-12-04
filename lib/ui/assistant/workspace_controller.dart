@@ -168,6 +168,8 @@ class FileLibraryController extends ChangeNotifier {
   LibraryFileDeletionResult? lastDeletionResult;
   LibraryFileArtifactState? artifactState;
   LibraryFileArtifactState? artifactActionFailure;
+  FileLibraryView? _snapshotView;
+  String? _snapshotFolderId;
   int _listRequest = 0;
   int _detailRequest = 0;
   int _metadataRefresh = 0;
@@ -182,6 +184,10 @@ class FileLibraryController extends ChangeNotifier {
 
   bool isFileDeletionPending(String fileId) =>
       _pendingFileDeletions.containsKey(fileId);
+
+  bool get hasSnapshotForSelection => selectedFolderId != null
+      ? selectedFolderId == _snapshotFolderId
+      : _snapshotFolderId == null && view == _snapshotView;
 
   List<LibraryFileSummary> get visibleFiles {
     final normalized = query.trim().toLowerCase();
@@ -216,6 +222,8 @@ class FileLibraryController extends ChangeNotifier {
       folders = loadedFolders;
       files = loadedFiles;
       spaces = loadedSpaces;
+      _snapshotFolderId = folderId;
+      _snapshotView = requestedView;
     } catch (_) {
       if (!_isCurrentLoad(request)) return;
       errorMessage = '暂时无法读取文件库，请稍后重试';

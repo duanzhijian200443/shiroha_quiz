@@ -254,10 +254,8 @@ class _FileLibraryContentState extends State<_FileLibraryContent> {
 
   @override
   Widget build(BuildContext context) {
-    if (controller.isLoading && controller.files.isEmpty) {
-      return const Center(child: CircularProgressIndicator());
-    }
-    final visibleFiles = controller.visibleFiles;
+    final visibleFiles =
+        controller.hasSnapshotForSelection ? controller.visibleFiles : null;
     return Column(
       children: [
         Padding(
@@ -313,13 +311,17 @@ class _FileLibraryContentState extends State<_FileLibraryContent> {
               icon: const Icon(Icons.refresh),
             ),
           ),
-        Expanded(
-          child: visibleFiles.isEmpty
-              ? Center(child: Text(_emptyMessage()))
-              : _layout == _FileLibraryLayout.list
-                  ? _buildList(visibleFiles)
-                  : _buildGrid(visibleFiles),
-        ),
+        if (controller.isLoading &&
+            (visibleFiles == null || controller.files.isEmpty))
+          const Expanded(child: Center(child: CircularProgressIndicator()))
+        else if (visibleFiles != null)
+          Expanded(
+            child: visibleFiles.isEmpty
+                ? Center(child: Text(_emptyMessage()))
+                : _layout == _FileLibraryLayout.list
+                    ? _buildList(visibleFiles)
+                    : _buildGrid(visibleFiles),
+          ),
       ],
     );
   }

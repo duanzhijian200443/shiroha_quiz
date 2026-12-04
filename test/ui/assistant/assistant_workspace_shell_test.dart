@@ -1408,21 +1408,119 @@ void main() {
       expect(library.errorMessage, '暂时无法读取文件库，请稍后重试');
       expect(library.isLoading, isFalse);
     });
+
+    for (final switchFolders in [false, true]) {
+      final layout = switchFolders ? 'grid' : 'list';
+      testWidgets('hides old $layout actions during a filter change and retry',
+          (tester) async {
+        if (switchFolders) {
+          folders.values['empty'] = LibraryFolder(
+            folderId: 'empty',
+            displayName: 'Notes archive',
+            createdAt: DateTime.utc(2026),
+          );
+          await library.selectFolder('folder-papers');
+        } else {
+          await library.load();
+        }
+        await tester.pumpWidget(MaterialApp(
+          home: FileLibraryWorkspace(controller: library),
+        ));
+        if (switchFolders) {
+          await tester.tap(find.byKey(const ValueKey('u1-file-layout-grid')));
+        }
+        final search = find.byKey(const ValueKey('u1-ux01-file-search'));
+        await tester.enterText(search, 'notes');
+        await tester.pumpAndSettle();
+        final row = find.byKey(const ValueKey('u1-ux01-file-file-notes'));
+        final move = find.byKey(const ValueKey('f0-1-move-file-file-notes'));
+        expect(find.byKey(ValueKey('u1-ux01-file-$layout')), findsOneWidget);
+        expect(row, findsOneWidget);
+        expect(move.hitTestable(), findsOneWidget);
+
+        final target = find.byKey(ValueKey(
+          switchFolders ? 'f0-1-folder-empty' : 'f0-1-view-unclassified',
+        ));
+        final spaces = projects.pendingProjects = _PendingListRead<Project>();
+        await tester.tap(target);
+        await tester.pump();
+        expect(spaces.started.isCompleted, isTrue);
+        expect(tester.widget<ListTile>(target).selected, isTrue);
+        expect(find.byType(CircularProgressIndicator), findsOneWidget);
+        expect(row, findsNothing);
+        expect(move, findsNothing);
+
+        projects.pendingProjects = null;
+        spaces.result.completeError(StateError('space read failed'));
+        await tester.pumpAndSettle();
+        final error = find.text('暂时无法读取文件库，请稍后重试');
+        expect(error, findsOneWidget);
+        expect(row, findsNothing);
+        expect(move, findsNothing);
+        expect(find.text('没有匹配的文件'), findsNothing);
+
+        final retry = projects.pendingProjects = _PendingListRead<Project>();
+        await tester.tap(find.byIcon(Icons.refresh));
+        await tester.pump();
+        expect(retry.started.isCompleted, isTrue);
+        expect(find.byType(CircularProgressIndicator), findsOneWidget);
+        expect(error, findsNothing);
+        expect(row, findsNothing);
+        expect(move, findsNothing);
+        projects.pendingProjects = null;
+        retry.result.complete([]);
+        await tester.pumpAndSettle();
+        expect(error, findsNothing);
+        expect(move, findsNothing);
+        expect(find.text('notes'), findsOneWidget);
+        expect(find.text('没有匹配的文件'), findsOneWidget);
+        await tester.enterText(search, '');
+        await tester.pump();
+        expect(find.text(switchFolders ? '这个文件夹还没有文件' : '没有未分类文件'),
+            findsOneWidget);
+      });
+    }
+
+    testWidgets('same-target refresh keeps matching files available',
+        (tester) async {
+      await library.load();
+      await tester.pumpWidget(MaterialApp(
+        home: FileLibraryWorkspace(controller: library),
+      ));
+      final spaces = projects.pendingProjects = _PendingListRead<Project>();
+      await tester.tap(find.byKey(const ValueKey('f0-1-view-all')));
+      await tester.pump();
+      final move = find.byKey(const ValueKey('f0-1-move-file-file-notes'));
+      expect(spaces.started.isCompleted, isTrue);
+      expect(move.hitTestable(), findsOneWidget);
+
+      projects.pendingProjects = null;
+      spaces.result.completeError(StateError('refresh failed'));
+      await tester.pumpAndSettle();
+      expect(find.text('暂时无法读取文件库，请稍后重试'), findsOneWidget);
+      expect(move.hitTestable(), findsOneWidget);
+    });
   });
 
   testWidgets('File Library search filters once per list or grid build',
       (tester) async {
-    final library = _CountingFileLibraryController(_facade());
-    library.files = [
-      for (final name in ['notes.md', 'Class NOTES.pdf', 'draft.md'])
-        LibraryFileSummary(
-          fileId: name,
-          displayName: name,
-          mimeType: 'text/plain',
-          sizeBytes: 12,
-          createdAt: DateTime.utc(2026),
-        ),
-    ];
+    final files = _Files();
+    final library = _CountingFileLibraryController(_facade(files: files));
+    for (final (id, name) in [
+      ('class', 'Class NOTES.pdf'),
+      ('draft', 'draft.md')
+    ]) {
+      files.values[id] = LibraryFile(
+        fileId: id,
+        displayName: name,
+        mimeType: 'text/plain',
+        sizeBytes: 12,
+        sha256: _sha,
+        storageKey: 'library/$id',
+        createdAt: DateTime.utc(2026),
+      );
+    }
+    await library.load();
     addTearDown(() async {
       await tester.pumpWidget(const SizedBox());
       library.dispose();
