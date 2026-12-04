@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:archive/archive.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:image/image.dart' as img;
 import 'package:path/path.dart' as p;
 import 'package:shiroha_quiz/services/import_pipeline/adapters/docx_document_adapter.dart';
 import 'package:shiroha_quiz/services/import_pipeline/document_part.dart';
@@ -47,6 +48,44 @@ void main() {
     final file = File(p.join(tempDir.path, name));
     file.writeAsBytesSync(zipBytes);
     return file;
+  }
+
+  for (final length in [254, 255]) {
+    test('reads a PNG with a $length-character archive filename', () async {
+      const extension = '.PNG';
+      final name = '${'a' * (length - extension.length)}$extension';
+      final archivePath = 'word/media/$name';
+      final png = img.encodePng(img.Image(width: 2, height: 1));
+      final file = createMockDocx('long.docx', {
+        'word/document.xml': _documentXml,
+        archivePath: png,
+      });
+
+      final parsed = await IOOverrides.runZoned(
+        () => DocxDocumentAdapter.parse(
+            filePath: file.path, sourceName: 'long.docx'),
+        getSystemTempDirectory: () => imageRoot,
+      );
+      addTearDown(parsed.releaseImages);
+      expect(parsed.fallbackUsed, isFalse);
+      expect(parsed.signals.imageCount, 1);
+      final asset = parsed.imageAssets.single;
+      final part = parsed.parts.whereType<ImagePart>().single;
+      expect(asset.originalPath, archivePath);
+      expect(asset.order, 0);
+      expect(asset.id, 'long.docx_img_0');
+      expect(asset.byteLength, png.length);
+      expect(asset.isResolvable, isTrue);
+      expect(part.path, archivePath);
+      expect(part.resolvedPath, asset.extractedPath);
+      final output = File(asset.extractedPath!);
+      expect(p.extension(output.path), extension);
+      final bytes = await output.readAsBytes();
+      expect(bytes, orderedEquals(png));
+      expect(img.decodePng(bytes)?.width, 2);
+      await parsed.releaseImages();
+      expect(imageRoot.listSync(), isEmpty);
+    });
   }
 
   test('same-name parses own independent readable images until release',

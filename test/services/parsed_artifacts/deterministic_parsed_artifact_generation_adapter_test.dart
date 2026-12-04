@@ -283,8 +283,11 @@ void main() {
       }
     });
 
-    test('DOCX round-trips through DocxDocumentAdapter', () async {
-      await seedManagedFile(bytes: _buildMinimalDocxBytes());
+    test('DOCX with a long media name round-trips through DocxDocumentAdapter',
+        () async {
+      await seedManagedFile(
+        bytes: _buildMinimalDocxBytes(mediaName: '${'a' * 251}.png'),
+      );
       final file = libraryFile(displayName: 'doc.docx');
 
       final plan =
@@ -647,7 +650,7 @@ Iterable<String> _publicStrings(SourceDocument document) sync* {
   }
 }
 
-List<int> _buildMinimalDocxBytes() {
+List<int> _buildMinimalDocxBytes({String mediaName = 'image.png'}) {
   const documentXml = '''<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
 <w:p><w:r><w:t>formal docx paragraph</w:t></w:r></w:p>
@@ -662,7 +665,7 @@ List<int> _buildMinimalDocxBytes() {
   archive.addFile(
     ArchiveFile('word/document.xml', documentBytes.length, documentBytes),
   );
-  archive.addFile(ArchiveFile('word/media/image.png', 3, [2, 4, 6]));
+  archive.addFile(ArchiveFile('word/media/$mediaName', 3, [2, 4, 6]));
   return ZipEncoder().encode(archive)!;
 }
 

@@ -43,6 +43,9 @@ Future<void> _removeImageDirectory(Directory? directory) async {
 }
 
 class DocxDocumentAdapter {
+  // Retain conventional media extensions without copying an unbounded ZIP name.
+  static final _mediaSuffix = RegExp(r'\.[A-Za-z0-9]{1,16}$');
+
   /// Set [extractImages] to false for consumers that only need text and metadata.
   static Future<ParsedDocxDocument> parse({
     required String filePath,
@@ -107,7 +110,8 @@ class DocxDocumentAdapter {
             imageDirectory = await Directory.systemTemp
                 .createTemp('shiroha_docx_${safeBase}_');
           }
-          final name = '${assetIdx}_${p.basename(file.name)}';
+          final suffix = _mediaSuffix.firstMatch(file.name)?.group(0) ?? '';
+          final name = '$assetIdx$suffix';
           final extractedFile = File(p.join(imageDirectory.path, name));
           final imgBytes = file.content as List<int>;
           await extractedFile.writeAsBytes(imgBytes);
