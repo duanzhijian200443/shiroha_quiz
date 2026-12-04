@@ -213,9 +213,13 @@ colors to the existing ThemeExtension; avatar, library entry and heatmap share
 it. Neutral features reuse the existing textSecondary/subtleFill. No independent
 per-page palette or unused study/date feature role is introduced.
 
-Profile reloads its review-log snapshot when its primary navigation tab becomes
-active. SQLite builds without local-time conversion use the system local
-calendar to group the same persisted review logs.
+When the Profile tab becomes active, it reads one snapshot through the
+Application `ProfileStudyStatsQuery`. The query reads the existing local-day
+review counts once. It sums every review record, including repeated reviews of
+one question, and counts days with a positive total across the full history.
+The heatmap uses the same snapshot for its visible window. SQLite builds
+without local-time conversion use the system local calendar to group the same
+persisted review logs.
 
 The heatmap retains the exact date calculation, 12×7 cells, record source,
 statistics and count thresholds (zero, 1–9, 10–29, 30–59, 60+). Zero uses the

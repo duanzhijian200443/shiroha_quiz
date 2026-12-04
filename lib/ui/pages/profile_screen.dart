@@ -5,8 +5,8 @@ import '../../application/ai_config/ai_config_service.dart';
 import '../../application/appearance/appearance_settings_service.dart';
 import '../../application/backup/backup_restore_coordinator.dart';
 import '../../application/practice/immediate_practice.dart';
+import '../../application/profile/profile_study_stats_query.dart';
 import 'practice_settings_page.dart';
-import '../../data/repositories/question_repository.dart';
 import '../../main.dart';
 import 'backup/backup_restore_screen.dart';
 import 'ai_settings_screen.dart';
@@ -17,15 +17,13 @@ import '../dependencies/local_authorization_scope.dart';
 import '../dependencies/android_device_scope.dart';
 import 'external_authorization_screen.dart';
 
-typedef ProfileHeatmapLoader = Future<Map<DateTime, int>> Function();
-
 class ProfileScreen extends StatefulWidget {
   const ProfileScreen({
     super.key,
     required this.aiConfigService,
     required this.agentSettingsService,
     this.isActive = true,
-    this.heatmapLoader,
+    required this.studyStatsQuery,
     this.backupRestore,
     this.onRestoreCompleted,
     this.onOpenFileLibrary,
@@ -36,7 +34,7 @@ class ProfileScreen extends StatefulWidget {
   final AiConfigPresentationService aiConfigService;
   final AgentSettingsService agentSettingsService;
   final bool isActive;
-  final ProfileHeatmapLoader? heatmapLoader;
+  final ProfileStudyStatsQuery studyStatsQuery;
   final BackupRestoreCoordinator? backupRestore;
   final VoidCallback? onRestoreCompleted;
   final VoidCallback? onOpenFileLibrary;
@@ -48,9 +46,7 @@ class ProfileScreen extends StatefulWidget {
 }
 
 class _ProfileScreenState extends State<ProfileScreen> {
-  Map<DateTime, int> _heatmapData = const {};
-  int _totalReviewed = 0;
-  int _learningDays = 0;
+  late ProfileStudyStats _stats;
   int _loadGeneration = 0;
   bool _isLoading = true;
   String? _loadErrorMessage;
@@ -71,7 +67,11 @@ class _ProfileScreenState extends State<ProfileScreen> {
   @override
   void didUpdateWidget(covariant ProfileScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.isActive && !oldWidget.isActive) _loadData();
+    if (widget.isActive &&
+        (!oldWidget.isActive ||
+            oldWidget.studyStatsQuery != widget.studyStatsQuery)) {
+      _loadData();
+    }
   }
 
   Future<void> _loadData() async {
@@ -81,16 +81,11 @@ class _ProfileScreenState extends State<ProfileScreen> {
       _loadErrorMessage = null;
     });
     try {
-      final heatmap = await (widget.heatmapLoader?.call() ??
-          QuestionRepository.instance.getHeatmapData());
-      final total = heatmap.values.fold<int>(0, (sum, value) => sum + value);
-      final learningDays = heatmap.values.where((value) => value > 0).length;
+      final stats = await widget.studyStatsQuery.read();
 
       if (!mounted || generation != _loadGeneration) return;
       setState(() {
-        _heatmapData = heatmap;
-        _totalReviewed = total;
-        _learningDays = learningDays;
+        _stats = stats;
         _isLoading = false;
         _loadErrorMessage = null;
       });
@@ -220,7 +215,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
         return Column(
           children: List<Widget>.generate(7, (day) {
             final currentDate = startDate.add(Duration(days: week * 7 + day));
-            final count = _heatmapData[currentDate] ?? 0;
+            final count = _stats.dailyCounts[currentDate] ?? 0;
 
             final Color cellColor;
             if (count == 0) {
@@ -321,7 +316,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
                       ),
                       const SizedBox(height: 4),
                       Text(
-                        '累计完成 $_totalReviewed 题 · 学习 $_learningDays 天',
+                        '累计完成 ${_stats.totalReviews} 题 · 学习 ${_stats.learningDays} 天',
                         style: TextStyle(
                           color: colors.onSurfaceVariant,
                           fontSize: 13,

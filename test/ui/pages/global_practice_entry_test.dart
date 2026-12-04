@@ -11,6 +11,7 @@ import 'package:shiroha_quiz/application/practice/practice_origin.dart';
 import 'package:shiroha_quiz/application/practice/practice_session_mutation_command.dart';
 import 'package:shiroha_quiz/application/practice/record_answer_attempt_command.dart';
 import 'package:shiroha_quiz/application/practice/study_session_launch.dart';
+import 'package:shiroha_quiz/application/profile/profile_study_stats_query.dart';
 import 'package:shiroha_quiz/application/questions/question_mutation_command.dart';
 import 'package:shiroha_quiz/application/questions/question_write_mutation_command.dart';
 import 'package:shiroha_quiz/application/today/today_context_query.dart';
@@ -475,7 +476,7 @@ void main() {
             agentSettingsService:
                 AgentSettingsService(configStore: ports, profileCatalog: ports),
             appearanceSettings: AppearanceSettingsService(ports),
-            heatmapLoader: () async => {},
+            studyStatsQuery: ProfileStudyStatsQuery(() async => {}),
             practiceSettings: settings)));
     await tester.pumpAndSettle();
     final row = find.byKey(const ValueKey('profile-practice-settings-row'));

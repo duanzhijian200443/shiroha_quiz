@@ -14,6 +14,7 @@ import 'package:shiroha_quiz/ui/widgets/shiroha_icons.dart';
 
 import 'package:shiroha_quiz/application/agent/agent_config.dart';
 import 'package:shiroha_quiz/application/agent/agent_config_service.dart';
+import 'package:shiroha_quiz/application/profile/profile_study_stats_query.dart';
 import 'package:shiroha_quiz/application/agent/agent_turn.dart';
 import 'package:shiroha_quiz/application/ai_config/ai_config_service.dart';
 import 'package:shiroha_quiz/application/answers/ai_answer_commit_command.dart';
@@ -548,18 +549,29 @@ void main() {
       final reviews = ReviewEngineService();
       final beforeMidnight = DateTime(2026, 8, 30, 23, 59, 57);
       for (var i = 0; i < 7; i++) {
-        final questionId = 'profile$i';
+        // Review the first question twice, once on each local day.
+        final questionId = i == 6 ? 'profile0' : 'profile$i';
         await reviews.submitReview(questionId, 3);
         // Pin synthetic logs around local midnight for both SQLite runtimes.
         final reviewedAt = beforeMidnight.add(Duration(seconds: i));
         await db.update(
           'review_logs',
           {'review_time': reviewedAt.millisecondsSinceEpoch ~/ 1000},
-          where: 'question_id = ?',
-          whereArgs: [questionId],
+          where: 'rowid = (SELECT MAX(rowid) FROM review_logs)',
         );
       }
       expect(await db.query('review_logs'), hasLength(7));
+      await db.insert('review_logs', {
+        'id': 'invalid-time',
+        'question_id': 'profile0',
+        'grade': 3,
+        'review_time': 253402300800, // Beyond SQLite's last valid year.
+        'duration_ms': 0,
+      });
+      final probe =
+          await db.rawQuery("SELECT date(0, 'unixepoch', 'localtime') AS day");
+      debugPrint(
+          'Profile fixture: SQLite localtime available = ${probe.single['day'] != null}');
       final persisted = await QuestionRepository.instance.getHeatmapData();
       expect(persisted, {DateTime(2026, 8, 30): 3, DateTime(2026, 8, 31): 4});
     });
@@ -578,6 +590,48 @@ void main() {
       await tester.tap(tab('今日'));
       await tester.pump();
     }
+    await tester.pumpWidget(const SizedBox());
+    await drainBackgroundWork(tester);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('Splash forwards its Profile query to the new main route',
+      (tester) async {
+    final previousFactory = databaseFactory;
+    await tester.runAsync(() async {
+      databaseFactory = databaseFactoryFfiNoIsolate;
+      await DatabaseHelper.resetRuntimeProfileForTesting();
+      DatabaseHelper.configureRuntimeProfile(
+          DatabaseRuntimeProfile.isolatedSmokeInMemory);
+      await DatabaseHelper.instance.database;
+    });
+    addTearDown(() async {
+      await DatabaseHelper.resetRuntimeProfileForTesting();
+      databaseFactory = previousFactory;
+    });
+
+    await pumpApp(tester, const Size(800, 1200));
+    final app = tester.widget<ShirohaQuizApp>(find.byType(ShirohaQuizApp));
+    final query = ProfileStudyStatsQuery(() async => {DateTime(2000): 11});
+    final navigator = Navigator.of(tester.element(find.byType(MainScreen)));
+    unawaited(navigator.pushReplacement<void, void>(MaterialPageRoute(
+      builder: (_) => SplashScreen(
+        u1WorkspaceFacade: app.u1WorkspaceFacade,
+        conversationService: app.conversationService,
+        agentSettingsService: app.agentSettingsService,
+        startAgentTurn: app.startAgentTurn,
+        profileStudyStatsQuery: query,
+      ),
+    )));
+    await pumpUntilFound(
+        tester,
+        find.byWidgetPredicate((widget) =>
+            widget is MainScreen &&
+            identical(widget.profileStudyStatsQuery, query)));
+    await tester.pumpAndSettle();
+    await tester.tap(find.descendant(
+        of: find.byType(BottomNavigationBar), matching: find.text('我的')));
+    await pumpUntilFound(tester, find.text('累计完成 11 题 · 学习 1 天'));
     await tester.pumpWidget(const SizedBox());
     await drainBackgroundWork(tester);
     expect(tester.takeException(), isNull);
@@ -1250,6 +1304,8 @@ Widget _buildTestApp({
         mapper: const QuestionV2PersistenceMapper(),
       );
   return ShirohaQuizApp(
+    profileStudyStatsQuery:
+        ProfileStudyStatsQuery(configuredQuestionRepository.getHeatmapData),
     engineRepository: engineRepository,
     aiConfigService: const UnavailableAiConfigPresentationService(),
     aiService: aiService,

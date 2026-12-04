@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shiroha_quiz/application/agent/agent_config_service.dart';
 import 'package:shiroha_quiz/application/ai_config/ai_config_service.dart';
+import 'package:shiroha_quiz/application/profile/profile_study_stats_query.dart';
 import 'package:shiroha_quiz/domain/ai_config/ai_config_contracts.dart';
 import 'package:shiroha_quiz/ui/pages/profile_screen.dart';
 import 'package:shiroha_quiz/ui/theme/app_theme.dart';
@@ -29,7 +30,7 @@ void main() {
     TextScaler textScaler = TextScaler.noScaling,
     ThemeData? theme,
     Map<DateTime, int> heatmap = const {},
-    ProfileHeatmapLoader? heatmapLoader,
+    ProfileStudyStatsQuery? studyStatsQuery,
     VoidCallback? onOpenFileLibrary,
     AiConfigPresentationService? aiConfigService,
     _AppearanceSettings? appearanceSettings,
@@ -40,6 +41,8 @@ void main() {
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
 
+    final query =
+        studyStatsQuery ?? ProfileStudyStatsQuery(() async => heatmap);
     Widget buildApp(ThemeData activeTheme) => MaterialApp(
           debugShowCheckedModeBanner: false,
           theme: themeEvidenceEnabled
@@ -58,7 +61,7 @@ void main() {
               configStore: _ProfileAgentConfigStore(),
               profileCatalog: _ProfileAgentCatalog(),
             ),
-            heatmapLoader: heatmapLoader ?? () async => heatmap,
+            studyStatsQuery: query,
             onOpenFileLibrary: onOpenFileLibrary,
             appearanceSettings: AppearanceSettingsService(
                 appearanceSettings ?? _AppearanceSettings()),
@@ -185,64 +188,118 @@ void main() {
     expect(find.text('Shiroha Agent 设置'), findsOneWidget);
   });
 
-  testWidgets('shows total learning days from real heatmap activity', (
+  test('one daily-count read produces an immutable all-history snapshot',
+      () async {
+    final day = DateTime(2000, 1, 1);
+    final counts = {day: 4, DateTime(2000, 1, 2): 0};
+    var reads = 0;
+    final query = ProfileStudyStatsQuery(() async {
+      reads++;
+      return counts;
+    });
+
+    final stats = await query.read();
+    expect(reads, 1);
+    counts.clear();
+    expect(stats.totalReviews, 4);
+    expect(stats.learningDays, 1);
+    expect(stats.dailyCounts, {day: 4, DateTime(2000, 1, 2): 0});
+    expect(() => stats.dailyCounts[day] = 1, throwsUnsupportedError);
+  });
+
+  testWidgets('reviews outside the heatmap still count towards both totals', (
     tester,
   ) async {
     await pumpProfile(
       tester,
       heatmap: <DateTime, int>{
-        DateTime(2026, 8, 30): 2,
-        DateTime(2026, 8, 31): 3,
-        DateTime(2026, 8, 29): 0,
+        DateTime(2000, 1, 1): 2,
+        DateTime(2000, 1, 2): 3,
+        DateTime(2000, 1, 3): 0,
       },
     );
 
     expect(find.text('累计完成 5 题 · 学习 2 天'), findsOneWidget);
+    for (var week = 0; week < 12; week++) {
+      for (var day = 0; day < 7; day++) {
+        final cell = tester.widget<Container>(
+          find.byKey(ValueKey('profile-heatmap-cell-$week-$day')),
+        );
+        expect((cell.decoration! as BoxDecoration).color,
+            AppTheme.lightTheme.colorScheme.outlineVariant);
+      }
+    }
   });
 
-  testWidgets('an older stats request cannot overwrite a newer activation',
-      (tester) async {
-    final active = ValueNotifier<bool>(true);
-    addTearDown(active.dispose);
-    final older = Completer<Map<DateTime, int>>();
-    final newer = Completer<Map<DateTime, int>>();
-    final settings = AgentSettingsService(
-      configStore: _ProfileAgentConfigStore(),
-      profileCatalog: _ProfileAgentCatalog(),
-    );
-    final appearance = AppearanceSettingsService(_AppearanceSettings());
-    final aiConfig = _ProfileAiConfigService();
-    var requests = 0;
-    await tester.pumpWidget(MaterialApp(
-      theme: AppTheme.lightTheme,
-      home: ValueListenableBuilder<bool>(
-        valueListenable: active,
-        builder: (_, isActive, __) => ProfileScreen(
-          aiConfigService: aiConfig,
-          agentSettingsService: settings,
-          appearanceSettings: appearance,
-          isActive: isActive,
-          heatmapLoader: () => requests++ == 0 ? older.future : newer.future,
+  Widget profileApp(ProfileStudyStatsQuery query, {bool active = true}) =>
+      MaterialApp(
+        theme: AppTheme.lightTheme,
+        home: ProfileScreen(
+          aiConfigService: _ProfileAiConfigService(),
+          agentSettingsService: AgentSettingsService(
+            configStore: _ProfileAgentConfigStore(),
+            profileCatalog: _ProfileAgentCatalog(),
+          ),
+          appearanceSettings: AppearanceSettingsService(_AppearanceSettings()),
+          isActive: active,
+          studyStatsQuery: query,
         ),
-      ),
-    ));
-    expect(requests, 1);
+      );
 
-    active.value = false;
-    await tester.pump();
-    expect(requests, 1);
-    active.value = true;
-    await tester.pump();
-    expect(requests, 2);
+  for (final lateFailure in [false, true]) {
+    testWidgets(
+        'older activation cannot replace current stats (failure=$lateFailure)',
+        (tester) async {
+      final older = Completer<Map<DateTime, int>>();
+      final newer = Completer<Map<DateTime, int>>();
+      var requests = 0;
+      final query = ProfileStudyStatsQuery(
+          () => requests++ == 0 ? older.future : newer.future);
+      await tester.pumpWidget(profileApp(query));
+      expect(find.byType(CircularProgressIndicator), findsOneWidget);
+      expect(requests, 1);
+      await tester.pumpWidget(profileApp(query, active: false));
+      expect(requests, 1);
+      await tester.pumpWidget(profileApp(query));
+      expect(requests, 2);
 
-    newer.complete({DateTime(2026, 8, 31): 7});
+      newer.complete({DateTime(2026, 8, 31): 7});
+      await tester.pumpAndSettle();
+      expect(find.text('累计完成 7 题 · 学习 1 天'), findsOneWidget);
+      if (lateFailure) {
+        older.completeError(StateError('PRIVATE_OLD_REQUEST'));
+      } else {
+        older.complete({});
+      }
+      await tester.pumpAndSettle();
+      expect(find.text('累计完成 7 题 · 学习 1 天'), findsOneWidget);
+      expect(find.text('累计完成 0 题 · 学习 0 天'), findsNothing);
+      expect(find.text('暂时无法读取学习记录'), findsNothing);
+    });
+  }
+
+  testWidgets(
+      'active Profile reads its replacement query and ignores completion after disposal',
+      (tester) async {
+    final pending = Completer<Map<DateTime, int>>();
+    final first = ProfileStudyStatsQuery(() async => {DateTime(2000): 2});
+    await tester.pumpWidget(profileApp(first));
     await tester.pumpAndSettle();
-    expect(find.text('累计完成 7 题 · 学习 1 天'), findsOneWidget);
+    expect(find.text('累计完成 2 题 · 学习 1 天'), findsOneWidget);
 
-    older.complete({});
-    await tester.pumpAndSettle();
-    expect(find.text('累计完成 7 题 · 学习 1 天'), findsOneWidget);
-    expect(find.text('累计完成 0 题 · 学习 0 天'), findsNothing);
+    var reads = 0;
+    final replacement = ProfileStudyStatsQuery(() {
+      reads++;
+      return pending.future;
+    });
+    await tester.pumpWidget(profileApp(replacement));
+    expect(reads, 1);
+    expect(find.byType(CircularProgressIndicator), findsOneWidget);
+    expect(find.text('累计完成 2 题 · 学习 1 天'), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+    pending.complete({});
+    await tester.pump();
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('load failure shows a safe retry state instead of false zeros', (
@@ -251,10 +308,10 @@ void main() {
     var shouldFail = true;
     await pumpProfile(
       tester,
-      heatmapLoader: () async {
+      studyStatsQuery: ProfileStudyStatsQuery(() async {
         if (shouldFail) throw StateError('PRIVATE_PROFILE_FAILURE');
         return <DateTime, int>{DateTime(2026, 8, 31): 3};
-      },
+      }),
     );
 
     expect(find.text('暂时无法读取学习记录'), findsOneWidget);
