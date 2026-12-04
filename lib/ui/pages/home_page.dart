@@ -4,7 +4,6 @@ import 'package:flutter/material.dart';
 import 'bank_detail_screen.dart';
 import 'import_settings_screen.dart';
 import 'photo_capture_screen.dart';
-import 'plan_config_screen.dart';
 import 'practice_page.dart';
 import 'batch_practice_page.dart';
 import '../../application/practice/batch_practice.dart';
@@ -131,7 +130,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         _displayedPlan?.planId,
         _displayedPlan?.bankName
       );
-  String get _currentBank => _controller.contextSnapshot.bankName ?? '点击修改选择题库';
   int get _newCount => _controller.contextSnapshot.newCount;
   int get _reviewCount => _controller.contextSnapshot.reviewCount;
   int get _totalCount => _controller.contextSnapshot.totalCount;
@@ -782,29 +780,13 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 Text('今日训练',
                     style: _visualTheme.textTheme.titleMedium
                         ?.copyWith(fontSize: 17, fontWeight: FontWeight.w700)),
-                InkWell(
-                    key: const ValueKey('home-switch-bank'),
-                    onTap: _handleSwitchBank,
-                    child: Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 6),
-                        child: Row(
-                            key: const ValueKey('home-bank-card'),
-                            children: [
-                              Flexible(
-                                  child: Text(
-                                      _controller.contextSnapshot.bankName ??
-                                          '选择题库',
-                                      style: const TextStyle(fontSize: 12))),
-                              const SizedBox(width: 4),
-                              const Icon(Icons.keyboard_arrow_down_rounded,
-                                  size: 16),
-                            ]))),
+                _legacyBankLabel(),
               ])),
-          if (_controller.contextSnapshot.bankName != null)
+          if (_controller.contextSnapshot.bankName case final bankName?)
             IconButton(
                 key: const ValueKey('home-bank-detail'),
                 tooltip: '题库详情',
-                onPressed: () => _openBankDetail(_currentBank),
+                onPressed: () => _openBankDetail(bankName),
                 icon: const Icon(Icons.chevron_right_rounded)),
         ]),
         if (_isLoading)
@@ -825,6 +807,31 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                   Icons.sync_rounded, StudySessionPool.dueReviews)),
         ]),
       ]));
+
+  Widget _legacyBankLabel() {
+    final switchBank = widget.onSwitchBank;
+    final emptyLabel =
+        _isLoading || _controller.contextUnavailable ? '—' : '未选择题库';
+    final bankLabel = _controller.contextSnapshot.bankName ??
+        (switchBank == null ? emptyLabel : '选择题库');
+    final label = Padding(
+      key: const ValueKey('home-bank-card'),
+      padding: const EdgeInsets.symmetric(vertical: 6),
+      child: Row(children: [
+        Flexible(child: Text(bankLabel, style: const TextStyle(fontSize: 12))),
+        if (switchBank != null) ...[
+          const SizedBox(width: 4),
+          const Icon(Icons.keyboard_arrow_down_rounded, size: 16),
+        ],
+      ]),
+    );
+    return switchBank == null
+        ? label
+        : InkWell(
+            key: const ValueKey('home-switch-bank'),
+            onTap: switchBank,
+            child: label);
+  }
 
   Widget _trainingEntry(String key, String title, int count, IconData icon,
       StudySessionPool pool) {
@@ -1166,25 +1173,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   void _showFocusedMessage(String message) {
     ScaffoldMessenger.of(context)
         .showSnackBar(SnackBar(content: Text(message)));
-  }
-
-  Future<void> _openBankSettings() async {
-    await Navigator.push(
-      context,
-      MaterialPageRoute(
-        builder: (_) => PlanConfigScreen(currentBank: _currentBank),
-      ),
-    );
-    if (mounted) await _refresh();
-  }
-
-  void _handleSwitchBank() {
-    final callback = widget.onSwitchBank;
-    if (callback != null) {
-      callback();
-      return;
-    }
-    _openBankSettings();
   }
 
   Future<void> _openBankDetail(String bankName) async {

@@ -27,9 +27,10 @@ the header. There is no Today mode selector or embedded exam
 polling surface. Primary navigation remains 今日 | 助手 | 我的. StudyPlan,
 FSRS, import, Assistant and Profile business contracts remain unchanged;
 complex statistics and full plan management remain deferred. The B4 contract at
-`home-training-v3.md` governs selection/count/Activity semantics;
-legacy bank-scoped Today entry and PlanConfigScreen remain compatibility code,
-and are absent from the production Home configuration route.
+`home-training-v3.md` governs selection, counts and Activity. The production
+Home configuration action opens the TrainingContent list. B6 retired
+`PlanConfigScreen` and its default route. The bank-scoped compatibility card
+offers bank switching only when its caller supplies the action.
 
 ## 1. Purpose
 

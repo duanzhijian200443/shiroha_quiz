@@ -64,7 +64,8 @@
 - `getStudyOverview.dueCount` 不直接替代普通训练卡的待复习数，两者当前
   生产口径并不相同。新接口只组合既有口径，不以名称相似为由混用。
 - 数量是总可用数量，不承诺一次会话一定加载全部；继续保留现有会话
-  数量限制与顺序语义。没有题库时显示「选择题库」及未就绪状态。
+  数量限制与顺序语义。没有题库时两项训练均未就绪。兼容卡的题库选择
+  提示由文末 B6 修订约定。
 - 缺失、失败和加载中的数据不伪装为 0；确认成功返回的真实 0 才显示 0。
 
 ### 3.2 单一活动计划
@@ -80,9 +81,8 @@
   也不能把普通题库掌握率当作计划完成率。
 - 无计划时显示「尚未采用学习计划」及「去助手制定计划」入口，沿用
   现有助手规划、预览和显式采用流程；页面不自动发起模型请求。
-- 轻量「当前计划」详情是本轮 Presentation 目标，复用现有能力，
-  **不把旧 `PlanConfigScreen` 冒充 StudyPlan 管理器**。旧 PlanConfig
-  仍是普通题库 / 训练配置，两套 quota 语义不互写。
+- 轻量「当前计划」详情复用 StudyPlan 能力。旧 `PlanConfigScreen`
+  曾管理普通题库和每库配额，其退休见下文 B6 修订。计划的 dailyTarget 独立。
 - 详情可展示既有策略和 advisory，并保留停止计划确认。启动前重新
   读取 / 选择真实候选，沿用 exact-order materialization 与非 preview
   Practice 路径；不能用 `initialQuestions` 模拟正式特训。
@@ -218,8 +218,8 @@ corner cycling 通过正式 preference CAS，stale 仅 reload。
 query failure 显示暂不可用。它不显示连续学习、不猜实时 open interval。
 配置入口直接到 B2 页面，融合题库详情先选择真实 member；normal prepared
 新题/Category review 分别传入 B3 ordinaryPractice/categoryReview scene。
-旧 adapter/launcher/PlanConfigScreen 保留兼容而不作为 production Home authority。
-TaskCenter UI/I3、复杂统计与 B6 物理退休仍延期。实机视觉验收仍独立进行，
+在 B4 交付时，旧 adapter/launcher/PlanConfigScreen 仍供兼容路径使用。
+当时 TaskCenter UI/I3、复杂统计与 B6 物理退休仍待实施。实机视觉验收独立进行，
 合成 widget visual evidence 不等价于实机验收。
 
 ## 2026-10-06 今日首页 UI 范围修订
@@ -229,3 +229,7 @@ TaskCenter UI/I3、复杂统计与 B6 物理退休仍延期。实机视觉验收
 顶部按解析任务、开书图标训练配置、创建/导入 `+` 顺序提供现有正式入口，并保留真实 TaskCenter badge 与返回刷新；底部不重复解析/导入。欢迎 Banner 增高，三摘要对应统计/勾选/火焰，Category 保留横滑/分页与可辨认的纸张卷角，新题/复习使用独立短卡。分类主卡仍至少 180 logical px，用户接受其相对图稿更高；无可靠连续天数 authority 时不展示虚构数字。
 
 同日用户明确不增加 production TrainingContent 首页成员题库详情入口，其可达性优化延期至第二次训练配置页重构；题库详情能力、真实 member identity 与数据保留，legacy compatibility 路径不变。此条覆盖前文首页必须直达融合题库详情的要求。历史 UI-R1/UI-CL 记录保持，实际视觉验收仍须独立记录。
+
+## B6 旧普通训练配置页退休
+
+旧 `PlanConfigScreen` 及兼容卡通向该页的默认路由已删除。首页顶部继续打开 TrainingContent 配置，返回后刷新。兼容单题库卡有切库回调时提供选择操作，无回调时显示已知题库名，确认无当前题库时显示「未选择题库」。已选题库仍可通过独立按钮打开详情。
