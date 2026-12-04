@@ -202,7 +202,10 @@ void main() {
       ('log1', DateTime.utc(2026, 10, 4, 17), 'zero-0'),
       ('log2', DateTime.utc(2026, 10, 5, 0), 'zero-0'),
       ('before-local-day', DateTime.utc(2026, 10, 4, 15, 59), 'new-0'),
+      ('at-start-without-state', DateTime.utc(2026, 10, 4, 16), 'q-Positive'),
+      ('last-local-second', DateTime.utc(2026, 10, 5, 15, 59, 59), 'mastered'),
       ('next-local-day', DateTime.utc(2026, 10, 5, 16), 'new-1'),
+      ('nonmember', DateTime.utc(2026, 10, 5), 'due-0'),
     ]) {
       await db.insert('review_logs', {
         'id': id,
@@ -226,7 +229,7 @@ void main() {
       expect(summary.totalCount,
           153); // Seed questions plus both configured members.
       expect(summary.masteredCount, 1);
-      expect(summary.todayPracticedCount, 1);
+      expect(summary.todayPracticedCount, 3);
     });
     expect(clocks, 1);
   });
