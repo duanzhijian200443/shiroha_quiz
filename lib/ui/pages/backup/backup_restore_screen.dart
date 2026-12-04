@@ -36,6 +36,9 @@ class BackupRestoreScreen extends StatefulWidget {
 }
 
 class _BackupRestoreScreenState extends State<BackupRestoreScreen> {
+  static const _restoreWarning = '恢复完整备份会替换当前设备的题库、学习记录、资料和对话等应用数据。'
+      '不会自动合并，也不支持单独恢复一个或多个题库。';
+
   _BackupUiState _state = _BackupUiState.idle;
   String? _message;
   BackupRestorePreview? _preview;
@@ -162,7 +165,7 @@ class _BackupRestoreScreenState extends State<BackupRestoreScreen> {
         if (current()) setState(() => _state = _BackupUiState.success);
       } else {
         final destination = await FilePicker.platform.saveFile(
-          dialogTitle: '导出 Shiroha 备份',
+          dialogTitle: '导出 Shiroha 完整备份',
           fileName: 'shiroha_backup.shiroha',
           type: FileType.custom,
           allowedExtensions: const <String>['shiroha'],
@@ -173,7 +176,7 @@ class _BackupRestoreScreenState extends State<BackupRestoreScreen> {
         if (!current()) return;
         setState(() {
           _state = _BackupUiState.success;
-          _message = '备份已导出：${summary.fileName}（${summary.fileCount} 个文件）';
+          _message = '完整备份已导出：${summary.fileName}（${summary.fileCount} 个文件）';
         });
       }
     } catch (error) {
@@ -197,7 +200,7 @@ class _BackupRestoreScreenState extends State<BackupRestoreScreen> {
     setState(() => _fileOperationInFlight = true);
     try {
       final picked = await FilePicker.platform.pickFiles(
-        dialogTitle: '选择 .shiroha 备份文件',
+        dialogTitle: '选择 .shiroha 完整备份',
         type: FileType.custom,
         allowedExtensions: const <String>['shiroha'],
       );
@@ -229,9 +232,10 @@ class _BackupRestoreScreenState extends State<BackupRestoreScreen> {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
-        title: const Text('恢复备份？'),
+        scrollable: true,
+        title: const Text('准备恢复完整备份？'),
         content: Text(
-          '恢复将覆盖当前本机 Shiroha 数据，不会自动合并。\n\n'
+          '$_restoreWarning\n\n'
           '包版本：${preview.packageVersion}\n'
           '数据版本：${preview.schemaVersion}\n'
           '创建时间：${preview.createdAtUtc.toLocal()}\n'
@@ -245,7 +249,7 @@ class _BackupRestoreScreenState extends State<BackupRestoreScreen> {
           ),
           FilledButton(
             onPressed: () => Navigator.of(context).pop(true),
-            child: const Text('确认恢复'),
+            child: const Text('准备恢复'),
           ),
         ],
       ),
@@ -281,7 +285,7 @@ class _BackupRestoreScreenState extends State<BackupRestoreScreen> {
       if (!mounted) return;
       setState(() {
         _state = _BackupUiState.success;
-        _message = '恢复成功（${result.fileCount} 个文件）';
+        _message = '完整备份恢复成功（${result.fileCount} 个文件）';
       });
       widget.onRestoreCompleted();
     } catch (error) {
@@ -368,7 +372,7 @@ class _BackupRestoreScreenState extends State<BackupRestoreScreen> {
                 DesignTokens.pageBottomPadding,
               ),
               children: <Widget>[
-                const _BackupSectionTitle('全量备份与迁移'),
+                const _BackupSectionTitle('完整备份与恢复'),
                 const SizedBox(height: 8),
                 _BackupSurface(
                   child: Padding(
@@ -377,7 +381,6 @@ class _BackupRestoreScreenState extends State<BackupRestoreScreen> {
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
                         Row(
-                          crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             Container(
                               width: 44,
@@ -395,26 +398,13 @@ class _BackupRestoreScreenState extends State<BackupRestoreScreen> {
                             ),
                             const SizedBox(width: 12),
                             Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Text(
-                                    'Shiroha 全量备份',
-                                    style: TextStyle(
-                                      color: colors.onSurface,
-                                      fontSize: 17,
-                                      fontWeight: FontWeight.w700,
-                                    ),
-                                  ),
-                                  const SizedBox(height: 4),
-                                  Text(
-                                    '备份全部本地学习数据与设置',
-                                    style: TextStyle(
-                                      color: colors.onSurfaceVariant,
-                                      fontSize: 13,
-                                    ),
-                                  ),
-                                ],
+                              child: Text(
+                                'Shiroha 完整备份',
+                                style: TextStyle(
+                                  color: colors.onSurface,
+                                  fontSize: 17,
+                                  fontWeight: FontWeight.w700,
+                                ),
                               ),
                             ),
                             TextButton(
@@ -423,13 +413,30 @@ class _BackupRestoreScreenState extends State<BackupRestoreScreen> {
                               ),
                               onPressed:
                                   busy || _prepared ? null : _pickRestore,
-                              child: const Text('从备份恢复'),
+                              child: const Text('恢复完整备份'),
                             ),
                           ],
                         ),
                         const SizedBox(height: 14),
                         Text(
-                          '恢复会覆盖现有本机数据，不会上传或自动合并。',
+                          '包含题库、题目、答案与解析、学习记录和已保存的练习进度。'
+                          '也包含资料库中的 PDF、图片等原文件、题目引用的图片和已保存的对话。',
+                          style: TextStyle(
+                            color: colors.onSurfaceVariant,
+                            fontSize: 13,
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                        Text(
+                          'API 密钥、外部访问授权、解析和检索缓存、未完成的导入任务不随备份迁移。',
+                          style: TextStyle(
+                            color: colors.onSurfaceVariant,
+                            fontSize: 12,
+                          ),
+                        ),
+                        const SizedBox(height: 14),
+                        Text(
+                          _restoreWarning,
                           style: TextStyle(
                             color: colors.onSurfaceVariant,
                             fontSize: 12,
@@ -441,8 +448,8 @@ class _BackupRestoreScreenState extends State<BackupRestoreScreen> {
                           onPressed: busy ? null : _export,
                           icon: const Icon(Icons.save_alt_outlined),
                           label: Text(widget.backupRestore.hasDirectoryExport
-                              ? '生成当前新备份'
-                              : '导出全量备份 (.shiroha)'),
+                              ? '在本机生成新的完整备份'
+                              : '导出完整备份 (.shiroha)'),
                         ),
                         for (final retained in _retained) ...[
                           const SizedBox(height: 12),
@@ -451,7 +458,7 @@ class _BackupRestoreScreenState extends State<BackupRestoreScreen> {
                             DirectoryBackupStage.generated =>
                               '备份已生成，完整副本已保存在本机。',
                             DirectoryBackupStage.unconfirmed =>
-                              '外部导出结果未确认。完整副本已保留，请先检查上次所选目录。',
+                              '外部导出结果未确认。本机完整副本已保留，请先检查上次所选目录。',
                             DirectoryBackupStage.confirmed =>
                               '外部导出已确认：${retained.fileName}',
                           }),
@@ -517,7 +524,7 @@ class _BackupRestoreScreenState extends State<BackupRestoreScreen> {
                             FilledButton.icon(
                               onPressed: busy ? null : _commitRestore,
                               icon: const Icon(Icons.swap_horiz),
-                              label: const Text('开始恢复'),
+                              label: const Text('开始恢复完整备份'),
                             ),
                           const SizedBox(height: 8),
                           TextButton(
@@ -546,7 +553,7 @@ class _BackupRestoreScreenState extends State<BackupRestoreScreen> {
                   ),
                 ],
                 const SizedBox(height: DesignTokens.sectionGap),
-                const _BackupSectionTitle('题库分发与导入'),
+                const _BackupSectionTitle('题目内容导入'),
                 const SizedBox(height: 8),
                 _BackupSurface(
                   child: ListTile(
@@ -561,7 +568,10 @@ class _BackupRestoreScreenState extends State<BackupRestoreScreen> {
                       color: colors.onSurfaceVariant,
                     ),
                     title: const Text('导入结构化题目包'),
-                    subtitle: const Text('.shiroha-content'),
+                    subtitle: const Text(
+                      '导入 .shiroha-content 题目包，校对确认后将题目添加到所选题库，不替换现有应用数据。\n'
+                      'PDF、图片等原文件可在「资料库」中上传。要从文件导题，请用「今日 → 创建 / 导入 → 文件导入」。',
+                    ),
                     trailing: const Icon(Icons.chevron_right),
                     enabled: snapshot != null && !busy && !_prepared,
                     onTap: snapshot == null || busy || _prepared

@@ -199,6 +199,11 @@
       "before": "    if (oldVersion < batchPracticeSchemaVersion) {\n      await createBatchPracticeSchema(db);\n    }\n",
       "after": "    if (oldVersion < batchPracticeSchemaVersion) {\n      await createBatchPracticeSchema(db);\n    }\n    if (oldVersion < snapshotReceiptSchemaVersion) {\n      await createSnapshotReceiptSchema(db);\n    }\n",
       "count": 1
+    },
+    {
+      "before": "  Future<String> getProductionDatabasePath() async {\n",
+      "after": "  /// Borrow the App's current handle without starting an open or migration.\n  Database? get alreadyOpenDatabase => _database;\n\n  Future<String> getProductionDatabasePath() async {\n",
+      "count": 1
     }
   ],
   "lib/data/repositories/backup_snapshot_repository.dart": [

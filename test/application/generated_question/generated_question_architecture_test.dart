@@ -125,6 +125,7 @@ void main() {
 ''';
     const amendments = {
       'lib/core/database/database_helper.dart': {
+        '  Database? get alreadyOpenDatabase => _database;': 1,
         "import 'formal_practice_v40_schema.dart';": 1,
         '  static const int _dbVersion = formalPracticeSchemaVersion;': 1,
         '    await validateFormalPracticeSchema(db);': 2,
