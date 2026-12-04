@@ -54,7 +54,12 @@ def aggregates(ref):
         for bank in (None, "B1"):
             scope = "all" if bank is None else "bank"
             name = f"overview/{scope}" + ("/wrong" if wrong_only else "")
-            cases[name] = (sql, (NOW, START, bank, bank))
+            # Older revisions only bind a lower bound for the practice day.
+            bindings = {
+                4: (NOW, START, bank, bank),
+                5: (NOW, START, END, bank, bank),
+            }
+            cases[name] = (sql, bindings[sql.count("?")])
     for banks in (("B1",), ("B1", "B2")):
         placeholders = ",".join("?" for _ in banks)
         sql = home.replace("${List.filled(banks.length, '?').join(',')}", placeholders)
@@ -116,8 +121,19 @@ def seed(db, questions, history):
 def compare(db, name, before, after, plans):
     statements = [before, after]
     results = [db.execute(sql, args).fetchall() for sql, args in statements]
-    if len(results[0]) != 1 or results[0] != results[1]:
-        raise ValueError(f"Aggregate mismatch for {name}: {results}")
+    if any(len(rows) != 1 for rows in results):
+        raise ValueError(f"Expected one aggregate row for {name}")
+    expected = results[0][0]
+    if name.startswith("overview/") and len(before[1]) == 4 and len(after[1]) == 5:
+        # Check the corrected count against the old query on history before END.
+        # The other four counts must still match the original unfiltered result.
+        bounded_sql = ("WITH review_logs AS "
+                       "(SELECT * FROM main.review_logs WHERE review_time < ?) "
+                       + before[0])
+        bounded_today = db.execute(bounded_sql, (END, *before[1])).fetchone()[3]
+        expected = (*expected[:3], bounded_today, expected[4])
+    if results[1][0] != expected:
+        raise ValueError(f"Aggregate mismatch for {name}: expected {expected}, got {results[1]}")
     samples = [[], []]
     for iteration in range(9):  # Two warmups, seven alternating-order samples.
         for side in ((0, 1) if iteration % 2 == 0 else (1, 0)):
@@ -127,7 +143,7 @@ def compare(db, name, before, after, plans):
             if iteration >= 2:
                 samples[side].append(elapsed / 1_000_000)
     old, new = map(median, samples)
-    print(f"{name:24} {old:9.3f} {new:9.3f}  {results[0][0]}", flush=True)
+    print(f"{name:24} {old:9.3f} {new:9.3f}  {results[1][0]}", flush=True)
     if plans:
         for label, (sql, args) in zip(("before", "after"), statements):
             details = [row[3] for row in db.execute("EXPLAIN QUERY PLAN " + sql, args)]
@@ -147,7 +163,7 @@ def main():
             seed(db, questions, history)
             logs = db.execute("SELECT COUNT(*) FROM review_logs").fetchone()[0]
             print(f"questions={questions} logs={logs}")
-            print("case                        before     after  equal result")
+            print("case                        before     after  current result")
             for name in before:
                 compare(db, name, before[name], after[name], args.plans and questions == 1800)
         finally:

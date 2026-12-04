@@ -171,6 +171,7 @@ abstract interface class StudyMetricsQueryPort {
     String? bankName,
     required int nowUnixSeconds,
     required int todayStartUnixSeconds,
+    required int todayEndUnixSeconds,
   });
 
   /// Scheduled (state > 0) review instants inside the half-open window

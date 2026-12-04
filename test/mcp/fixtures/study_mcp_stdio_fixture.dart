@@ -89,6 +89,7 @@ final class _EmptyMetricsQuery implements StudyMetricsQueryPort {
     String? bankName,
     required int nowUnixSeconds,
     required int todayStartUnixSeconds,
+    required int todayEndUnixSeconds,
   }) async {
     return const StudyOverviewCounts(
       questionCount: 0,

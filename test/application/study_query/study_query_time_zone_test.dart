@@ -51,6 +51,42 @@ void main() {
           const StudyLocalDate(year: 2026, month: 10, day: 25));
     });
 
+    test('transition dates start at the midnight before the clock changes', () {
+      for (final (zone, start, end) in [
+        (
+          'America/New_York',
+          DateTime.utc(2026, 11, 1, 4),
+          DateTime.utc(2026, 11, 2, 5)
+        ),
+        (
+          'Europe/London',
+          DateTime.utc(2026, 3, 29),
+          DateTime.utc(2026, 3, 29, 23)
+        ),
+        (
+          'Australia/Sydney',
+          DateTime.utc(2026, 4, 4, 13),
+          DateTime.utc(2026, 4, 5, 14)
+        ),
+        (
+          'Australia/Sydney',
+          DateTime.utc(2026, 10, 3, 14),
+          DateTime.utc(2026, 10, 4, 13)
+        ),
+      ]) {
+        expect(
+            resolver
+                .dayBounds(start.subtract(const Duration(seconds: 1)), zone)
+                .end,
+            start);
+        expect(resolver.dayBounds(start, zone), (start: start, end: end));
+        expect(
+            resolver.dayBounds(end.subtract(const Duration(seconds: 1)), zone),
+            (start: start, end: end));
+        expect(resolver.dayBounds(end, zone).start, end);
+      }
+    });
+
     test('New York EST/EDT day boundary', () {
       expect(date('2026-03-09T03:59:00Z', 'America/New_York'),
           const StudyLocalDate(year: 2026, month: 3, day: 8));

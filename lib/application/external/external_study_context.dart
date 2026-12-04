@@ -102,8 +102,12 @@ final class ExternalWeakCandidate {
 
 /// Data receives an App-minted, scope-bound proof, never client bank names.
 abstract interface class ExternalStudyReadPort {
-  Future<StudyOverviewCounts> overview(ExternalStudyReadAccess access,
-      int nowSeconds, int todayStartSeconds, void Function() check);
+  Future<StudyOverviewCounts> overview(
+      ExternalStudyReadAccess access,
+      int nowSeconds,
+      int todayStartSeconds,
+      int todayEndSeconds,
+      void Function() check);
   // Each page uses the existing 128-candidate bound; the owning READ deadline
   // bounds the complete scan and no partial summary is released.
   Future<List<ExternalScheduledReview>> scheduled(
@@ -329,9 +333,11 @@ extension ExternalStudyContexts on ExternalReadContextService {
             .contains(ExternalContentCategory.studyStatistics);
         final items = <Map<String, Object?>>[];
         for (final target in targets.sublist(offset, end)) {
+          // The bank list only projects question, due and mastered counts.
+          // Use an empty practice window; this endpoint takes no timezone.
           final counts = canReadStatistics
               ? await _studyReader.overview(access._one(target),
-                  now.millisecondsSinceEpoch ~/ 1000, 0, check)
+                  now.millisecondsSinceEpoch ~/ 1000, 0, 0, check)
               : null;
           final ref = _mint(
               _Handle(_HandleKind.target, access.runtime, parent.snapshot, now,
@@ -372,12 +378,12 @@ extension ExternalStudyContexts on ExternalReadContextService {
         final now = admission.trust.clock.now();
         const zone = EmbeddedIanaTimeZoneResolver();
         final selectedZone = _studyTimezone(timezone ?? studyTimeZone);
-        final start = zone.utcInstantOfLocalMidnight(
-            zone.localDateOf(now, selectedZone), selectedZone);
+        final day = zone.dayBounds(now, selectedZone);
         final counts = await _studyReader.overview(
             access,
             now.millisecondsSinceEpoch ~/ 1000,
-            start.millisecondsSinceEpoch ~/ 1000,
+            day.start.millisecondsSinceEpoch ~/ 1000,
+            day.end.millisecondsSinceEpoch ~/ 1000,
             check);
         return {
           'questionCount': counts.questionCount,

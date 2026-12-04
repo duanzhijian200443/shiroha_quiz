@@ -20,6 +20,20 @@ abstract interface class StudyQueryTimeZone {
   DateTime utcInstantOfLocalMidnight(StudyLocalDate date, String ianaName);
 }
 
+extension StudyQueryDayBounds on StudyQueryTimeZone {
+  /// Half-open UTC bounds of the local calendar day containing [instant].
+  ({DateTime start, DateTime end}) dayBounds(DateTime instant, String zone) {
+    final today = localDateOf(instant, zone);
+    final next = DateTime.utc(today.year, today.month, today.day + 1);
+    final tomorrow =
+        StudyLocalDate(year: next.year, month: next.month, day: next.day);
+    return (
+      start: utcInstantOfLocalMidnight(today, zone),
+      end: utcInstantOfLocalMidnight(tomorrow, zone),
+    );
+  }
+}
+
 /// Embedded bounded IANA resolver (see library comment for the supported
 /// set and its documented limits).
 final class EmbeddedIanaTimeZoneResolver implements StudyQueryTimeZone {
@@ -165,13 +179,15 @@ final class EmbeddedIanaTimeZoneResolver implements StudyQueryTimeZone {
       standard: Duration(hours: 10),
       daylight: Duration(hours: 11),
       start: _DstRule(month: 10, occurrence: 1, weekday: DateTime.sunday),
-      end: _DstRule(month: 4, occurrence: 1, weekday: DateTime.sunday),
+      end: _DstRule(
+          month: 4, occurrence: 1, weekday: DateTime.sunday, localHour: 3),
     ),
     'Australia/Melbourne': _DstZone(
       standard: Duration(hours: 10),
       daylight: Duration(hours: 11),
       start: _DstRule(month: 10, occurrence: 1, weekday: DateTime.sunday),
-      end: _DstRule(month: 4, occurrence: 1, weekday: DateTime.sunday),
+      end: _DstRule(
+          month: 4, occurrence: 1, weekday: DateTime.sunday, localHour: 3),
     ),
   };
 
@@ -245,10 +261,10 @@ final class EmbeddedIanaTimeZoneResolver implements StudyQueryTimeZone {
     final localDate = rule.occurrence < 0
         ? _lastWeekday(year, rule.month, rule.weekday)
         : _nthWeekday(year, rule.month, rule.weekday, rule.occurrence);
-    final wallClock = localDate.add(rule.atUtc);
-    if (rule.atUtc != Duration.zero) return wallClock;
-    final isStart = identical(rule, zone.start);
-    return wallClock.subtract(isStart ? zone.standard : zone.daylight);
+    if (rule.atUtc case final utcTime?) return localDate.add(utcTime);
+    final priorOffset =
+        identical(rule, zone.start) ? zone.standard : zone.daylight;
+    return localDate.add(Duration(hours: rule.localHour)).subtract(priorOffset);
   }
 }
 
@@ -259,13 +275,16 @@ final class _DstRule {
     required this.month,
     required this.occurrence,
     required this.weekday,
-    this.atUtc = Duration.zero,
+    this.localHour = 2,
+    this.atUtc,
   });
 
   final int month;
   final int occurrence;
   final int weekday;
-  final Duration atUtc;
+  // Clock time immediately before the transition, unless anchored in UTC.
+  final int localHour;
+  final Duration? atUtc;
 }
 
 final class _DstZone {

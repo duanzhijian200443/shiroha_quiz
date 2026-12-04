@@ -283,6 +283,7 @@ void main() {
           bankName: bank,
           nowUnixSeconds: 200,
           todayStartUnixSeconds: 100,
+          todayEndUnixSeconds: nextDay,
           wrongBookOnly: wrongBookOnly,
         );
         return [
@@ -294,12 +295,18 @@ void main() {
         ];
       }
 
-      expect(await counts(), [4, 1, 2, 2, 3]);
+      expect(await counts(), [4, 1, 2, 1, 3]);
       expect(await counts(bank: bankMath), [2, 1, 1, 1, 2]);
-      expect(await counts(wrongBookOnly: true), [3, 1, 1, 2, 3]);
+      expect(await counts(wrongBookOnly: true), [3, 1, 1, 1, 3]);
+      expect(await counts(bank: bankPhysics, wrongBookOnly: true),
+          [1, 0, 0, 0, 1]);
+      expect(await counts(bank: 'absent'), [0, 0, 0, 0, 0]);
+
+      // A question without ReviewState qualifies on its first in-window log.
+      await insertReviewLog(db, questionId: noState, reviewTime: nextDay - 1);
+      await insertReviewLog(db, questionId: noState, reviewTime: nextDay - 2);
       expect(await counts(bank: bankPhysics, wrongBookOnly: true),
           [1, 0, 0, 1, 1]);
-      expect(await counts(bank: 'absent'), [0, 0, 0, 0, 0]);
     });
 
     test('overview counts, scheduled window, and due now', () async {
@@ -311,6 +318,7 @@ void main() {
       final overview = await repository.getStudyOverviewCounts(
         nowUnixSeconds: 200,
         todayStartUnixSeconds: 100,
+        todayEndUnixSeconds: 100 + Duration.secondsPerDay,
       );
       expect(overview.questionCount, 3);
       expect(overview.masteredCount, 1);
@@ -322,6 +330,7 @@ void main() {
         bankName: bankMath,
         nowUnixSeconds: 200,
         todayStartUnixSeconds: 100,
+        todayEndUnixSeconds: 100 + Duration.secondsPerDay,
       );
       expect(math.questionCount, 2);
       expect(math.todayPracticeCount, 1);
@@ -374,6 +383,7 @@ void main() {
         await ReviewRepository().getStudyOverviewCounts(
           nowUnixSeconds: 1,
           todayStartUnixSeconds: 0,
+          todayEndUnixSeconds: Duration.secondsPerDay,
         );
       } on StudyQueryRepositoryException catch (error) {
         caught = error;

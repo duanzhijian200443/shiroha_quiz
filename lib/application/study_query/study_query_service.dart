@@ -84,13 +84,13 @@ final class StudyQueryService {
     final trimmedBank = _optionalBankName(bankName);
     final tz = _requireTimeZone(timezone);
     final now = _clock.nowUtc();
-    final today = _timeZone.localDateOf(now, tz);
-    final todayStart = _timeZone.utcInstantOfLocalMidnight(today, tz);
+    final day = _timeZone.dayBounds(now, tz);
     final counts = await _guard(
       () => _metricsQuery.getStudyOverviewCounts(
         bankName: trimmedBank,
         nowUnixSeconds: now.millisecondsSinceEpoch ~/ 1000,
-        todayStartUnixSeconds: todayStart.millisecondsSinceEpoch ~/ 1000,
+        todayStartUnixSeconds: day.start.millisecondsSinceEpoch ~/ 1000,
+        todayEndUnixSeconds: day.end.millisecondsSinceEpoch ~/ 1000,
       ),
     );
     return StudyOverview(

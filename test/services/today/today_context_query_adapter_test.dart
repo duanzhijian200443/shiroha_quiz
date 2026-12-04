@@ -146,6 +146,7 @@ void main() {
     addTearDown(DatabaseHelper.deleteDatabaseFile);
     final db = await DatabaseHelper.instance.database;
     final midnight = DateTime(2026, 10, 1).millisecondsSinceEpoch ~/ 1000;
+    final nextMidnight = DateTime(2026, 10, 2).millisecondsSinceEpoch ~/ 1000;
     for (final id in ['today', 'old', 'other']) {
       await db.insert('questions', {
         'id': id,
@@ -166,6 +167,7 @@ void main() {
       ('today', midnight),
       ('today', midnight + 60),
       ('old', midnight - 1),
+      ('old', nextMidnight),
       ('other', midnight + 1)
     ]) {
       await db.insert('review_logs', {
@@ -201,7 +203,8 @@ void main() {
     final ordinaryT0 = await ReviewRepository.instance.getStudyOverviewCounts(
         bankName: '🔥 全局错题本',
         nowUnixSeconds: midnight + 43200,
-        todayStartUnixSeconds: midnight);
+        todayStartUnixSeconds: midnight,
+        todayEndUnixSeconds: nextMidnight);
     expect(ordinaryT0.questionCount, 0); // Unchanged T0 exact bank-name scope.
   });
 }

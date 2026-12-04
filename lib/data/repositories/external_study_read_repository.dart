@@ -81,15 +81,19 @@ final class SqliteExternalStudyReadRepository implements ExternalStudyReadPort {
   }
 
   @override
-  Future<StudyOverviewCounts> overview(ExternalStudyReadAccess access,
-          int nowSeconds, int todayStartSeconds, void Function() check) =>
+  Future<StudyOverviewCounts> overview(
+          ExternalStudyReadAccess access,
+          int nowSeconds,
+          int todayStartSeconds,
+          int todayEndSeconds,
+          void Function() check) =>
       _read(access, check, (db, banks, where) async {
         // Exact T0 definitions, with authorization limiting q before aggregation.
         final rows = await db.rawQuery('''
           SELECT COUNT(DISTINCT q.id) AS question_count,
             COUNT(DISTINCT CASE WHEN rs.state=3 THEN q.id END) AS mastered_count,
             COUNT(DISTINCT CASE WHEN rs.next_review_time<=? THEN q.id END) AS due_count,
-            COUNT(DISTINCT CASE WHEN rl.review_time>=? THEN q.id END) AS today_count,
+            COUNT(DISTINCT CASE WHEN rl.review_time>=? AND rl.review_time<? THEN q.id END) AS today_count,
             COUNT(DISTINCT CASE WHEN (
               EXISTS (SELECT 1 FROM answer_attempts aa WHERE aa.question_id=q.id AND aa.correctness=0)
               OR (rs.lapses IS NOT NULL AND rs.lapses>0)
@@ -98,7 +102,7 @@ final class SqliteExternalStudyReadRepository implements ExternalStudyReadPort {
           LEFT JOIN review_states rs ON rs.question_id=q.id
           LEFT JOIN review_logs rl ON rl.question_id=q.id
           WHERE $where
-        ''', [nowSeconds, todayStartSeconds, ...banks]);
+        ''', [nowSeconds, todayStartSeconds, todayEndSeconds, ...banks]);
         final row = rows.single;
         int count(String name) => (row[name] as num).toInt();
         return StudyOverviewCounts(

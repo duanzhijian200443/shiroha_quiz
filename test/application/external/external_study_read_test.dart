@@ -1,6 +1,9 @@
 import 'dart:async';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shiroha_quiz/application/external/external_invocation_core.dart';
+import 'package:shiroha_quiz/application/study_query/study_query_clock.dart';
+import 'package:shiroha_quiz/application/study_query/study_query_service.dart';
+import 'package:shiroha_quiz/data/repositories/question_repository.dart';
 import 'package:shiroha_quiz/data/repositories/review_repository.dart';
 import 'package:shiroha_quiz/application/external/external_trust_core.dart';
 import 'package:shiroha_quiz/application/capabilities/capability.dart';
@@ -15,6 +18,113 @@ import '../study_query/study_query_test_support.dart'
 
 void main() {
   initializeGeneratedTests();
+  group('authorized study reads', _authorizedStudyReads);
+  for (final (start, end, zone) in [
+    // Independent UTC expectations for New York's 23- and 25-hour days.
+    (
+      DateTime.utc(2026, 3, 8, 5),
+      DateTime.utc(2026, 3, 9, 4),
+      'America/New_York'
+    ),
+    (
+      DateTime.utc(2026, 11, 1, 4),
+      DateTime.utc(2026, 11, 2, 5),
+      'America/New_York'
+    ),
+    // Shanghai's Dec 31 ends on Jan 1 local time.
+    (
+      DateTime.utc(2026, 12, 30, 16),
+      DateTime.utc(2026, 12, 31, 16),
+      'Asia/Shanghai'
+    ),
+  ]) {
+    test('T0 and Profile 3 count the same scoped day starting $start in $zone',
+        () async {
+      final now = end.subtract(const Duration(minutes: 1));
+      final h = QuestionReadHarness();
+      h.s.clock.current = now;
+      await h.open();
+      addTearDown(h.close);
+      final revision =
+          (await h.s.management.read(h.s.profile)).profile.grantRevision;
+      await h.s.management.replaceGrant(
+          h.s.profile,
+          revision,
+          h.s.policy(
+              permissions: [CapabilityPermission.read],
+              scopes: [h.s.bank],
+              categories: [ExternalContentCategory.studyStatistics]));
+      final helper = h.s.h.helper;
+      final read = ExternalReadContextService(
+          admission: h.s.service.runtimeAdmission,
+          studyTimeZone: zone,
+          targets: SqliteExternalTargetReadRepository(databaseHelper: helper),
+          study: SqliteExternalStudyReadRepository(databaseHelper: helper));
+      addTearDown(() async {
+        read.close();
+        await read.whenIdle;
+      });
+      final clock = _OverviewClock(now);
+      final local = StudyQueryService(
+          questionQuery: QuestionRepository(databaseHelper: helper),
+          metricsQuery: ReviewRepository(databaseHelper: helper),
+          clock: clock);
+      final db = h.s.h.db;
+      for (final id in ['before', 'first', 'last', 'midnight', 'later']) {
+        await h.legacy(id);
+      }
+      await h.legacy('hidden', bank: 'private');
+      final first = start.millisecondsSinceEpoch ~/ 1000;
+      final next = end.millisecondsSinceEpoch ~/ 1000;
+      for (final (id, time) in [
+        ('before', first - 1),
+        ('midnight', next),
+        ('later', next + 1),
+        ('hidden', first)
+      ]) {
+        await insertReviewLog(db, questionId: id, reviewTime: time);
+      }
+      final context = await read.openStudyContext(session: h.s.session);
+      Future<void> expectBoth(int practiced) async {
+        final reads = clock.reads;
+        final t0 =
+            await local.getStudyOverview(bankName: 'bank', timezone: zone);
+        expect(clock.reads, reads + 1);
+        expect(t0.todayPracticeCount, practiced);
+        final result =
+            await read.studyOverview(session: h.s.session, context: context);
+        expect(result.toJson(), {
+          'questionCount': 5,
+          'masteredCount': 0,
+          'dueCount': 0,
+          'todayPracticeCount': practiced,
+          'wrongQuestionCount': 0,
+        });
+      }
+
+      await expectBoth(0);
+      await insertReviewLog(db, questionId: 'first', reviewTime: first);
+      await expectBoth(1);
+      await insertReviewLog(db, questionId: 'first', reviewTime: first + 1);
+      await insertReviewLog(db, questionId: 'last', reviewTime: next - 1);
+      await expectBoth(2);
+    });
+  }
+}
+
+final class _OverviewClock implements StudyClock {
+  _OverviewClock(this.instant);
+  final DateTime instant;
+  int reads = 0;
+
+  @override
+  DateTime nowUtc() {
+    reads++;
+    return instant;
+  }
+}
+
+void _authorizedStudyReads() {
   late QuestionReadHarness h;
   late ExternalReadContextService read;
   late List<ExternalGrantScope> scopes;
@@ -180,7 +290,19 @@ void main() {
     final banks =
         (await read.listStudyBanks(session: h.s.session, context: ref))
             .toJson();
+    expect(banks['statisticsAuthorized'], true);
+    expect(banks['items'], hasLength(2));
     for (final bank in banks['items'] as List) {
+      expect(
+          (bank as Map).keys,
+          unorderedEquals([
+            'targetRef',
+            'bankName',
+            'folderName',
+            'questionCount',
+            'dueCount',
+            'masteredCount'
+          ]));
       final single = await read.openStudyContext(
           session: h.s.session, targetRef: bank['targetRef']);
       final actual =
@@ -190,7 +312,12 @@ void main() {
           bankName: bank['bankName'],
           nowUnixSeconds: now,
           todayStartUnixSeconds:
-              DateTime.utc(2026, 8, 8).millisecondsSinceEpoch ~/ 1000);
+              DateTime.utc(2026, 8, 8).millisecondsSinceEpoch ~/ 1000,
+          todayEndUnixSeconds:
+              DateTime.utc(2026, 8, 9).millisecondsSinceEpoch ~/ 1000);
+      expect(bank['questionCount'], expected.questionCount);
+      expect(bank['dueCount'], expected.dueCount);
+      expect(bank['masteredCount'], expected.masteredCount);
       expect(actual, {
         'questionCount': expected.questionCount,
         'masteredCount': expected.masteredCount,
@@ -451,8 +578,11 @@ void main() {
     final ref = await context();
     final banks = await banksPage(session: h.s.session, context: ref);
     expect(banks['statisticsAuthorized'], false);
-    expect(
-        ((banks['items'] as List).first as Map).containsKey('dueCount'), false);
+    expect(banks['items'], isNotEmpty);
+    for (final item in banks['items'] as List) {
+      expect((item as Map).keys,
+          unorderedEquals(['targetRef', 'bankName', 'folderName']));
+    }
     await expectLater(readOverview(session: h.s.session, context: ref),
         throwsA(isA<ExternalReadException>()));
   });

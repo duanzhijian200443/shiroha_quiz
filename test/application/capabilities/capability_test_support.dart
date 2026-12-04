@@ -123,6 +123,7 @@ final class CapabilityMetricsPort implements StudyMetricsQueryPort {
     String? bankName,
     required int nowUnixSeconds,
     required int todayStartUnixSeconds,
+    required int todayEndUnixSeconds,
   }) async {
     calls.add('overview');
     return const StudyOverviewCounts(
