@@ -128,15 +128,21 @@ void main() {
     final origin = PracticeOrigin.ordinary('Bank', 'mixed');
     var session = await repo.startFormal(
         origin, 'Bank', candidates, prefs, PracticeMode.immediate);
+    final firstId = session.items.first.id;
+    session = await repo.edit(
+        session, firstId, AnswerAttemptPayload.text(text: 'draft'));
+    await expectLater(repo.decide(session, firstId, true),
+        throwsA(isA<BatchPracticeConflict>()));
     session = await answer(session, correct: false);
     final beforeConfirm = session;
-    final firstId = session.items.first.id;
     session = await repo.confirmItem(session, firstId, false, 1);
     expect(session.items, hasLength(3));
     expect(session.items.last.questionId, candidates.first.storageId);
     expect(session.items.last.id, isNot(firstId));
     expect(session.currentIndex, 1);
     expect(session.items.first.settled, isTrue);
+    await expectLater(repo.decide(session, firstId, true),
+        throwsA(isA<BatchPracticeConflict>()));
     session = await repo.move(session, 0);
     expect(session.items.first.view, isNotNull);
     session = await repo.move(session, 1);

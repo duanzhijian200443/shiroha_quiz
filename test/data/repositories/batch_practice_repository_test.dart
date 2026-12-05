@@ -65,6 +65,58 @@ void main() {
           (strategy: strategy, manualRating: manual));
   String textAnswer(String value) => AnswerAttemptPayload.text(text: value);
 
+  Future<BatchPracticeRepository> observeSql(
+      void Function(SqfliteLoggerSqlEvent) observe) async {
+    // The test connection records SQL without changing the production factory.
+    // ignore: experimental_member_use
+    final factory = SqfliteDatabaseFactoryLogger(databaseFactoryFfiNoIsolate,
+        options: SqfliteLoggerOptions(log: (event) {
+      if (event is SqfliteLoggerSqlEvent) observe(event);
+    }));
+    final observed = await factory.openDatabase(db.path,
+        options: OpenDatabaseOptions(
+            singleInstance: false,
+            onConfigure: (db) => db.execute('PRAGMA foreign_keys = ON')));
+    addTearDown(observed.close);
+    return BatchPracticeRepository(Future.value(observed));
+  }
+
+  Future<void> expectMatchesReload(BatchPracticeSession returned) async {
+    final reloaded = (await repo.loadById(returned.id))!;
+    Object header(BatchPracticeSession session) => (
+          session.id,
+          session.bank,
+          session.origin?.key,
+          session.mode,
+          session.filterType,
+          session.revision,
+          session.phase,
+          session.currentIndex,
+          session.strategy,
+          session.manualRating
+        );
+    Object fields(BatchPracticeItem item) => (
+          item.id,
+          item.questionId,
+          item.fingerprint,
+          item.view?.stemText,
+          item.view?.answerText,
+          item.modality,
+          item.payload,
+          item.invalid,
+          item.revealed,
+          item.settled,
+          item.original,
+          item.feedback,
+          item.finalCorrect,
+          item.manualGrade,
+          item.aiState,
+          item.ticket
+        );
+    expect(header(returned), header(reloaded));
+    expect(returned.items.map(fields), reloaded.items.map(fields));
+  }
+
   Future<void> expectNoWrites() async {
     for (final table in [
       'answer_attempts',
@@ -521,6 +573,9 @@ void main() {
         (await BatchPracticeRepository(Future.value(db)).load('Bank', -1))!;
     expect(session.items.map((i) => i.ticket), everyElement(originalTicket));
     session = await repo.decide(session, ids[0], false);
+    expect(session.items.first.aiState, BatchAiState.none);
+    expect(session.items.first.ticket, isNull);
+    await expectMatchesReload(session);
     session = await repo.claim(session, [ids[1]], retryTicket, retry: true);
     await db.delete('questions', where: 'id=?', whereArgs: ['three']);
     session = await repo.finish(session.id, originalTicket, {
@@ -538,8 +593,13 @@ void main() {
     expect(session.items[1].finalCorrect, isNull);
     expect(session.items[1].feedback, '部分');
     session = await repo.decide(session, ids[1], true);
+    expect(session.items[1].aiState, BatchAiState.done);
+    expect(session.items[1].feedback, '部分');
+    await expectMatchesReload(session);
     session = await repo.decide(session, ids[3], true);
+    expect(session.items[3].aiState, BatchAiState.failed);
     expect(session.items[3].original, PracticeVerdict.failed);
+    await expectMatchesReload(session);
     await repo.confirm(session);
     final receipts = {
       for (final r in await db.query('practice_confirmations'))
@@ -551,23 +611,9 @@ void main() {
   test('draft save reads the fixed list once and retains sibling invalidation',
       () async {
     var materializations = 0;
-    final loggerOptions = SqfliteLoggerOptions(log: (event) {
-      if (event is SqfliteLoggerSqlEvent &&
-          event.sql.contains('JOIN question_v2_payloads')) {
-        materializations++;
-      }
+    final editor = await observeSql((event) {
+      if (event.sql.contains('JOIN question_v2_payloads')) materializations++;
     });
-    // This test-only observer leaves the production database factory untouched.
-    // ignore: experimental_member_use
-    final loggedFactory = SqfliteDatabaseFactoryLogger(
-        databaseFactoryFfiNoIsolate,
-        options: loggerOptions);
-    final observed = await loggedFactory.openDatabase(db.path,
-        options: OpenDatabaseOptions(
-            singleInstance: false,
-            onConfigure: (db) => db.execute('PRAGMA foreign_keys = ON')));
-    addTearDown(observed.close);
-    final editor = BatchPracticeRepository(Future.value(observed));
     final questions = [for (var i = 0; i < 40; i++) await seed('draft-$i')];
     var caller = await start(questions);
     final editedId = caller.items.first.id;
@@ -606,6 +652,140 @@ void main() {
     expect(invalid.revision, cleared.revision + 1);
     expect(invalid.items.first.invalid, isTrue);
     expect(invalid.items.first.payload, isNull);
+    await expectNoWrites();
+  });
+
+  for (final (count, expectedChunks) in [
+    (8, [8]),
+    (65, [64, 1]),
+    (129, [64, 64, 1]),
+  ]) {
+    test('move and decide read the $count-item round once', () async {
+      var itemReads = 0;
+      final chunks = <int>[];
+      final observed = await observeSql((event) {
+        if (event.sql.contains('FROM batch_practice_items ') &&
+            event.sql.contains('ORDER BY position')) {
+          itemReads++;
+        }
+        if (event.sql.contains('JOIN question_v2_payloads')) {
+          chunks.add((event.arguments as List).length);
+        }
+      });
+      void expectOneRead() {
+        expect(itemReads, 1);
+        expect(chunks, expectedChunks);
+        itemReads = 0;
+        chunks.clear();
+      }
+
+      var round = await start([
+        for (var i = 0; i < count; i++)
+          await seed('source-$i', content: 'Stem $i')
+      ], manual: true);
+      final target = round.items.first.id;
+      round = await repo.edit(round, target, textAnswer('wrong'));
+      final moved = await observed.move(round, count - 1);
+      expectOneRead();
+      expect(moved.revision, round.revision + 1);
+      expect(moved.currentIndex, count - 1);
+      await expectMatchesReload(moved);
+
+      final review = await repo.freeze(moved);
+      final decided =
+          await observed.decide(review, target, true, manualGrade: 4);
+      expectOneRead();
+      expect(decided.revision, review.revision + 1);
+      final item = decided.items.first;
+      expect((item.original, item.finalCorrect, item.manualGrade),
+          (PracticeVerdict.incorrect, true, 4));
+      await expectMatchesReload(decided);
+      final revised = await observed.decide(decided, target, false);
+      expectOneRead();
+      expect(revised.items.first.manualGrade, 4);
+      await expectMatchesReload(revised);
+      await expectNoWrites();
+    });
+  }
+
+  test('move and decide reconcile siblings atomically and reject stale callers',
+      () async {
+    Future<void> expectRollback(
+        Future<BatchPracticeSession> Function() action, Matcher failure) async {
+      final headers = await db.query('batch_practice_sessions');
+      final items = await db.query('batch_practice_items', orderBy: 'position');
+      await expectLater(action(), failure);
+      expect(await db.query('batch_practice_sessions'), headers);
+      expect(
+          await db.query('batch_practice_items', orderBy: 'position'), items);
+    }
+
+    var caller = await start([
+      for (final id in ['target', 'changed', 'deleted', 'blank'])
+        await seed(id, type: 3)
+    ], manual: true);
+    for (final item in caller.items.take(3)) {
+      caller = await repo.edit(caller, item.id, textAnswer('saved'));
+    }
+    await db.update('questions', {'content': 'New stem'},
+        where: 'id=?', whereArgs: ['changed']);
+    await expectRollback(() => repo.move(caller, 4), throwsRangeError);
+    final moved = await repo.move(caller, 2);
+    expect(moved.revision, caller.revision + 2);
+    expect(moved.currentIndex, 2);
+    expect(moved.items[1].invalid, isTrue);
+    expect(moved.items[1].view, isNull);
+    expect(moved.items[1].payload, textAnswer('saved'));
+    await expectMatchesReload(moved);
+    await expectLater(
+        repo.move(caller, 0), throwsA(isA<BatchPracticeConflict>()));
+
+    final target = moved.items.first.id;
+    final sibling = moved.items[2].id;
+    final review = await repo.freeze(moved);
+    final claimed = await repo.claim(
+        review, [sibling], '656c8b40-c51c-42ff-b84b-b44c1a4612c5',
+        retry: false);
+    expect(claimed.items.first.aiState, BatchAiState.pending);
+    await db.delete('questions', where: 'id=?', whereArgs: ['deleted']);
+    // Fail the action's advance after the invalidation and item update.
+    await db.execute('CREATE TRIGGER abort_decision BEFORE UPDATE OF revision '
+        'ON batch_practice_sessions WHEN NEW.revision=${claimed.revision + 2} '
+        "BEGIN SELECT RAISE(ABORT, 'synthetic decision failure'); END");
+    await expectRollback(
+        () => repo.decide(claimed, target, true, manualGrade: 2),
+        throwsA(isA<DatabaseException>()));
+    await db.execute('DROP TRIGGER abort_decision');
+    await db.execute('CREATE TRIGGER ignore_decision BEFORE UPDATE OF '
+        'final_correct ON batch_practice_items BEGIN SELECT RAISE(IGNORE); END');
+    await expectRollback(() => repo.decide(claimed, target, true),
+        throwsA(isA<BatchPracticeConflict>()));
+    await db.execute('DROP TRIGGER ignore_decision');
+
+    final decided = await repo.decide(claimed, target, true, manualGrade: 2);
+    expect(decided.revision, claimed.revision + 2);
+    expect(decided.items.first.aiState, BatchAiState.none);
+    final deleted = decided.items[2];
+    expect(deleted.invalid, isTrue);
+    expect(deleted.view, isNull);
+    expect(deleted.aiState, BatchAiState.none);
+    expect(deleted.ticket, isNull);
+    expect(deleted.payload, textAnswer('saved'));
+    await expectMatchesReload(decided);
+    await expectLater(repo.decide(claimed, target, false),
+        throwsA(isA<BatchPracticeConflict>()));
+    await expectLater(repo.decide(decided, decided.items.last.id, false),
+        throwsA(isA<BatchPracticeConflict>()));
+    final noOp = await repo.decide(decided, sibling, false);
+    expect(noOp.revision, decided.revision);
+    await expectMatchesReload(noOp);
+    await db.delete('questions', where: 'id=?', whereArgs: ['target']);
+    final invalid = await repo.decide(noOp, target, false, manualGrade: 1);
+    expect(invalid.revision, noOp.revision + 1);
+    final saved = invalid.items.first;
+    expect((saved.invalid, saved.finalCorrect, saved.manualGrade),
+        (true, true, 2));
+    await expectMatchesReload(invalid);
     await expectNoWrites();
   });
 }
