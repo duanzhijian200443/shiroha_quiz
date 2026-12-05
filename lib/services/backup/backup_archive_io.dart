@@ -161,13 +161,12 @@ abstract final class BackupArchiveIo {
         throw const BackupException(BackupFailure.resourceLimitExceeded);
       }
 
-      final paths = <String>[];
+      final paths = <String>{};
       for (final header in headers) {
         _admitHeader(header);
-        if (paths.contains(header.filename)) {
+        if (!paths.add(header.filename)) {
           throw const BackupException(BackupFailure.duplicateArchiveEntry);
         }
-        paths.add(header.filename);
       }
       if (ArchivePathPolicy.hasCaseInsensitiveCollision(paths)) {
         throw const BackupException(BackupFailure.duplicateArchiveEntry);
@@ -189,19 +188,22 @@ abstract final class BackupArchiveIo {
       final manifest =
           BackupManifest.fromJsonString(utf8.decode(manifestBytes));
 
-      final expectedPaths = <String>{
-        BackupValues.manifestArchivePath,
-        BackupValues.databaseArchivePath,
-        ...manifest.managedFiles.map((file) => file.archivePath),
-        ...manifest.contentAssets.map((asset) => asset.archivePath),
+      final database = manifest.database;
+      final payloadsByPath = <String, ({int sizeBytes, String sha256})>{
+        database.archivePath: (
+          sizeBytes: database.sizeBytes,
+          sha256: database.sha256
+        ),
+        for (final file in manifest.managedFiles)
+          file.archivePath: (sizeBytes: file.sizeBytes, sha256: file.sha256),
+        for (final asset in manifest.contentAssets)
+          asset.archivePath: (sizeBytes: asset.sizeBytes, sha256: asset.sha256),
       };
-      if (expectedPaths.length != headers.length) {
+      // The manifest has its own ceiling and no size/hash entry for itself.
+      if (payloadsByPath.length + 1 != headers.length) {
         throw const BackupException(BackupFailure.invalidPackage);
       }
       for (final header in headers) {
-        if (!expectedPaths.contains(header.filename)) {
-          throw const BackupException(BackupFailure.invalidPackage);
-        }
         final declared = header.uncompressedSize ?? -1;
         if (header.filename == BackupValues.manifestArchivePath) {
           if (declared > BackupValues.manifestEntryMaxBytes) {
@@ -209,7 +211,10 @@ abstract final class BackupArchiveIo {
           }
           continue;
         }
-        final expected = _expectedSizeAndHash(manifest, header.filename);
+        final expected = payloadsByPath[header.filename];
+        if (expected == null) {
+          throw const BackupException(BackupFailure.invalidPackage);
+        }
         if (declared != expected.sizeBytes) {
           throw const BackupException(BackupFailure.manifestInvalid);
         }
@@ -232,13 +237,14 @@ abstract final class BackupArchiveIo {
           throw const BackupException(BackupFailure.invalidPackage);
         }
         final targetPath = p.join(stagingRoot, header.filename);
-        final declaredLimit = _declaredLimitFor(header, manifest);
-        final isManifest = header.filename == BackupValues.manifestArchivePath;
+        final expected = header.filename == BackupValues.manifestArchivePath
+            ? null
+            : payloadsByPath[header.filename]!;
         final actualBytes = await _extractEntryStreaming(
           zf,
           targetPath,
-          declaredLimit,
-          hardCeiling: isManifest
+          expected?.sizeBytes ?? BackupValues.manifestEntryMaxBytes,
+          hardCeiling: expected == null
               ? BackupValues.manifestEntryMaxBytes
               : BackupValues.packageMaxDeclaredUncompressedBytes,
         );
@@ -247,13 +253,12 @@ abstract final class BackupArchiveIo {
             BackupValues.packageMaxDeclaredUncompressedBytes) {
           throw const BackupException(BackupFailure.resourceLimitExceeded);
         }
-        if (isManifest) {
+        if (expected == null) {
           if (actualBytes > BackupValues.manifestEntryMaxBytes) {
             throw const BackupException(BackupFailure.resourceLimitExceeded);
           }
           continue;
         }
-        final expected = _expectedSizeAndHash(manifest, header.filename);
         if (actualBytes != expected.sizeBytes) {
           throw const BackupException(BackupFailure.integrityMismatch);
         }
@@ -288,45 +293,6 @@ abstract final class BackupArchiveIo {
         await temp.delete(recursive: true);
       }
     }
-  }
-
-  static ({int sizeBytes, String sha256}) _expectedSizeAndHash(
-    BackupManifest manifest,
-    String archivePath,
-  ) {
-    if (archivePath == BackupValues.databaseArchivePath) {
-      return (
-        sizeBytes: manifest.database.sizeBytes,
-        sha256: manifest.database.sha256,
-      );
-    }
-    for (final file in manifest.managedFiles) {
-      if (file.archivePath == archivePath) {
-        return (sizeBytes: file.sizeBytes, sha256: file.sha256);
-      }
-    }
-    final asset = manifest.contentAssets.firstWhere(
-      (entry) => entry.archivePath == archivePath,
-    );
-    return (sizeBytes: asset.sizeBytes, sha256: asset.sha256);
-  }
-
-  static int _declaredLimitFor(
-    ZipFileHeader header,
-    BackupManifest manifest,
-  ) {
-    if (header.filename == BackupValues.manifestArchivePath) {
-      return BackupValues.manifestEntryMaxBytes;
-    }
-    if (header.filename == BackupValues.databaseArchivePath) {
-      return manifest.database.sizeBytes;
-    }
-    for (final file in manifest.managedFiles) {
-      if (file.archivePath == header.filename) return file.sizeBytes;
-    }
-    return manifest.contentAssets
-        .firstWhere((asset) => asset.archivePath == header.filename)
-        .sizeBytes;
   }
 
   static void _admitHeader(ZipFileHeader header) {
