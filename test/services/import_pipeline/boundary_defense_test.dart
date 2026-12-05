@@ -21,6 +21,34 @@ import '../../support/unsupported_ai_engine_store.dart';
 
 void main() {
   group('Boundary Defense Tests - LocalQuestionAssembler', () {
+    test('行内解析引用的答案标签保留原文，题内独立答案仍有效', () {
+      const explanation = '示例中的写法是 答案：B 。这个答案用于比较。';
+      for (final hasAnswer in [false, true]) {
+        final text = [
+          '1. 请选择合适的单位。',
+          'A. 米',
+          'B. 秒',
+          if (hasAnswer) '答案：A',
+          '解析：$explanation',
+        ].join('\n');
+        final result = const LocalQuestionAssembler().assemble(
+          TextQuestionRegion(
+            number: 1,
+            rawText: text,
+            startOffset: 0,
+            endOffset: text.length,
+            kind: TextQuestionKind.choice,
+            health: RegionHealth.clean,
+          ),
+        );
+        expect(result.question['standard_answer'], hasAnswer ? 'A' : '');
+        expect(result.question['raw_explanation'], explanation);
+        expect(result.question['explanation'], isEmpty);
+        expect(result.question['content'], '请选择合适的单位。');
+        expect(result.question['options'], ['A. 米', 'B. 秒']);
+      }
+    });
+
     test('1. 选择题解析进入 raw provenance，最终 explanation 默认为空', () {
       const region = TextQuestionRegion(
         number: 1,
@@ -852,17 +880,21 @@ B. 选项 B
 C. 选项 C
 D. 选项 D
 
+2. 第二道题的题目
 参考答案
 1. B 解析：这个题目考察的是基本概念。
 2. C 解析：这道题需要注意细节。
 ''';
       const matcher = AnswerBlockMatcher();
-      final result = matcher.splitAnswerBlock(rawText);
+      final explanations = <int, String>{};
+      final result =
+          matcher.splitAnswerBlock(rawText, explanations: explanations);
 
       expect(result.answers[1], equals('B'));
       expect(result.answers[2], equals('C'));
       expect(result.answers[1], isNot(contains('解析')));
       expect(result.answers[2], isNot(contains('解析')));
+      expect(explanations, {1: '这个题目考察的是基本概念。', 2: '这道题需要注意细节。'});
     });
   });
 
@@ -1034,19 +1066,11 @@ B. 选项B
 2. 极大值 5，极小值 -3 解析：通过导数判断。
 ''';
       const matcher = AnswerBlockMatcher();
-      final result = matcher.splitAnswerBlock(rawText);
-
-      // 应提取到主观答案（不被 choice regex 匹配，走 subjective fallback）
-      expect(result.answers.isNotEmpty, isTrue);
-      // 主观答案应不包含"解析"正文
-      if (result.answers[1] != null) {
-        expect(result.answers[1], isNot(contains('解析')));
-        expect(result.answers[1], isNot(contains('移项')));
-      }
-      if (result.answers[2] != null) {
-        expect(result.answers[2], isNot(contains('解析')));
-        expect(result.answers[2], isNot(contains('导数')));
-      }
+      final explanations = <int, String>{};
+      final result =
+          matcher.splitAnswerBlock(rawText, explanations: explanations);
+      expect(result.answers, {1: 'x = 2', 2: '极大值 5，极小值 -3'});
+      expect(explanations, {1: '移项得 x = 3 - 1 = 2。', 2: '通过导数判断。'});
     });
   });
 

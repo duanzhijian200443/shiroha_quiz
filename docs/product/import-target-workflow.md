@@ -36,6 +36,30 @@ shows the path read-only and confirms into that target without a second bank
 name dialog. Historical tasks, photo capture, and other entries without a
 frozen document target keep the compatible save-location flow.
 
+## DOCX text-first answers and explanations
+
+The DOCX text-first route attaches a passage to a question by its source number
+or its position within that question. An answer in the question itself or in an
+independent answer key can supply the standard answer. A section headed
+`解析` supplies only explanations, even when it contains a result, an option
+letter, or a quotation such as `答案：B`. A separate answer heading outside the
+quotation can start a new answer key.
+
+In `答案与解析` and `答案及解析`, an explicit answer label or a distinct answer
+followed by an explanation marker identifies the answer. Without an answer
+label, only a choice, judgment or unambiguous numeric key can precede that
+marker. Thus `1. B 解析：理由` and `1. 答案：蓝色 解析：理由` supply both fields.
+`1. 蓝色 解析：理由`, a narrative sentence and an unmarked `1. B` remain
+explanation text for question 1. An independent answer section can supply
+the ordinary text answer `蓝色`. A missing answer stays empty for Review.
+Single-question structure repair must preserve these source-derived fields.
+New document imports retain explanations for every question type. Historical
+tasks apply their recorded retention policy to the source explanation.
+For rows produced by these DOCX rules, opening or resuming Review leaves a
+missing answer empty, including after a saved draft is reopened. Historical
+rows keep their recorded behavior. Users can edit an answer or request
+answer completion when eligible under the existing Review workflow.
+
 ## Optional perfect-result commit
 
 `autoCommitPerfectImports` defaults to false. When enabled, only a current
