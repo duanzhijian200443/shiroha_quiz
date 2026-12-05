@@ -651,13 +651,17 @@ final class BatchPracticeRepository
           throw _conflict;
         }
         return {};
-      }, afterAdvance: (current) => _savedDraft(current, itemId, payload));
+      },
+          afterAdvance: (current) => _advancedSession(current,
+              updateItem: (item) => item.id == itemId
+                  ? _updatedAnswer(item, payload: payload, ticket: item.ticket)
+                  : item));
 
-  // The source views and any sibling invalidations were read in the same
-  // transaction. Editing changes only the target payload and session revision
-  // in the projection returned to the caller.
-  BatchPracticeSession _savedDraft(
-          BatchPracticeSession current, String itemId, String? payload) =>
+  // The first read already reconciled the sources and their revision in this
+  // transaction. Project only the fields changed by the successful action.
+  BatchPracticeSession _advancedSession(BatchPracticeSession current,
+          {int? currentIndex,
+          BatchPracticeItem Function(BatchPracticeItem)? updateItem}) =>
       BatchPracticeSession(
           id: current.id,
           bank: current.bank,
@@ -666,31 +670,35 @@ final class BatchPracticeRepository
           filterType: current.filterType,
           revision: current.revision + 1,
           phase: current.phase,
-          currentIndex: current.currentIndex,
+          currentIndex: currentIndex ?? current.currentIndex,
           strategy: current.strategy,
           manualRating: current.manualRating,
-          items: List.unmodifiable([
-            for (final item in current.items)
-              if (item.id != itemId)
-                item
-              else
-                BatchPracticeItem(
-                    id: item.id,
-                    questionId: item.questionId,
-                    fingerprint: item.fingerprint,
-                    view: item.view,
-                    modality: item.modality,
-                    payload: payload,
-                    invalid: item.invalid,
-                    revealed: item.revealed,
-                    settled: item.settled,
-                    original: item.original,
-                    feedback: item.feedback,
-                    finalCorrect: item.finalCorrect,
-                    manualGrade: item.manualGrade,
-                    aiState: item.aiState,
-                    ticket: item.ticket)
-          ]));
+          items: updateItem == null
+              ? current.items
+              : List.unmodifiable(current.items.map(updateItem)));
+
+  BatchPracticeItem _updatedAnswer(BatchPracticeItem item,
+          {required String? payload,
+          required String? ticket,
+          bool? finalCorrect,
+          int? manualGrade,
+          BatchAiState? aiState}) =>
+      BatchPracticeItem(
+          id: item.id,
+          questionId: item.questionId,
+          fingerprint: item.fingerprint,
+          view: item.view,
+          modality: item.modality,
+          payload: payload,
+          invalid: item.invalid,
+          revealed: item.revealed,
+          settled: item.settled,
+          original: item.original,
+          feedback: item.feedback,
+          finalCorrect: finalCorrect ?? item.finalCorrect,
+          manualGrade: manualGrade ?? item.manualGrade,
+          aiState: aiState ?? item.aiState,
+          ticket: ticket);
 
   @override
   Future<BatchPracticeSession> move(BatchPracticeSession session, int index) =>
@@ -699,7 +707,9 @@ final class BatchPracticeRepository
           (txn, current) async {
         RangeError.checkValidIndex(index, current.items);
         return {'current_index': index};
-      });
+      },
+          afterAdvance: (current) =>
+              _advancedSession(current, currentIndex: index));
 
   @override
   Future<BatchPracticeSession> configure(BatchPracticeSession session,
@@ -764,6 +774,11 @@ final class BatchPracticeRepository
         _ => null
       };
 
+  BatchAiState _aiStateAfterDecision(BatchAiState state) => switch (state) {
+        BatchAiState.pending || BatchAiState.sending => BatchAiState.none,
+        _ => state,
+      };
+
   @override
   Future<BatchPracticeSession> decide(
           BatchPracticeSession session, String itemId, bool correct,
@@ -785,16 +800,26 @@ final class BatchPracticeRepository
             (!current.manualRating || manualGrade < 1 || manualGrade > 4)) {
           throw ArgumentError.value(manualGrade, 'manualGrade');
         }
-        final cancelsRequest = item.aiState == BatchAiState.pending ||
-            item.aiState == BatchAiState.sending;
-        await _updateItem(txn, item.id, {
+        final aiState = _aiStateAfterDecision(item.aiState);
+        final updated = await _updateItem(txn, item.id, {
           'final_correct': correct ? 1 : 0,
           if (manualGrade != null) 'manual_grade': manualGrade,
-          if (cancelsRequest) 'ai_state': BatchAiState.none.name,
+          if (aiState != item.aiState) 'ai_state': aiState.name,
           'ticket': null
         });
+        if (updated != 1) throw _conflict;
         return {};
-      });
+      },
+          afterAdvance: (current) =>
+              _advancedSession(current, updateItem: (item) {
+                if (item.id != itemId) return item;
+                return _updatedAnswer(item,
+                    payload: item.payload,
+                    ticket: null,
+                    finalCorrect: correct,
+                    manualGrade: manualGrade,
+                    aiState: _aiStateAfterDecision(item.aiState));
+              }));
 
   @override
   Future<BatchPracticeSession> claim(
