@@ -97,6 +97,99 @@ void _observePayloadQueries(void Function(_PayloadQuery) observe) {
 Matcher _failsWith(BackupFailure failure) => throwsA(
     isA<BackupException>().having((e) => e.failure, 'failure', failure));
 
+/// Observe real reads both on entries returned by Directory.list and on files
+/// reopened by their managed identity. Setup and archive inspection run outside
+/// this override so only export contributes to the counts.
+final class _AssetReads extends IOOverrides {
+  _AssetReads(this.root, {this.afterInventoryRead, this.beforeCopyRead});
+
+  final String root;
+  final void Function(File)? afterInventoryRead;
+  final void Function()? beforeCopyRead;
+  final reads = <String, int>{};
+  final listed = <String>[];
+  int rootLookups = 0;
+
+  String relative(String path) =>
+      p.split(p.relative(path, from: root)).join('/');
+
+  @override
+  Directory createDirectory(String path) {
+    final directory = super.createDirectory(path);
+    if (p.equals(root, path)) rootLookups++;
+    return p.equals(root, path) || p.isWithin(root, path)
+        ? _TrackedAssetDirectory(directory, this)
+        : directory;
+  }
+
+  @override
+  File createFile(String path) {
+    final file = super.createFile(path);
+    if (!p.isWithin(root, path)) return file;
+    beforeCopyRead?.call();
+    return _TrackedAssetFile(file, this);
+  }
+
+  void record(File file) =>
+      reads.update(relative(file.path), (n) => n + 1, ifAbsent: () => 1);
+}
+
+final class _TrackedAssetDirectory extends Fake implements Directory {
+  _TrackedAssetDirectory(this.directory, this.observer);
+
+  final Directory directory;
+  final _AssetReads observer;
+
+  @override
+  String get path => directory.path;
+  @override
+  Directory get parent => directory.parent;
+  @override
+  Future<bool> exists() => directory.exists();
+  @override
+  Stream<FileSystemEntity> list(
+      {bool recursive = false, bool followLinks = true}) {
+    observer.listed.add(observer.relative(path));
+    return directory.list(recursive: recursive, followLinks: followLinks).map(
+          (entry) => switch (entry) {
+            File() => _TrackedAssetFile(entry, observer),
+            Directory() => _TrackedAssetDirectory(entry, observer),
+            _ => entry,
+          },
+        );
+  }
+}
+
+final class _TrackedAssetFile extends Fake implements File {
+  _TrackedAssetFile(this.file, this.observer);
+
+  final File file;
+  final _AssetReads observer;
+
+  @override
+  String get path => file.path;
+  @override
+  Directory get parent => file.parent;
+  @override
+  bool existsSync() => file.existsSync();
+  @override
+  int lengthSync() => file.lengthSync();
+  @override
+  Future<Uint8List> readAsBytes() async {
+    final bytes = await file.readAsBytes();
+    observer.record(file);
+    observer.afterInventoryRead?.call(file);
+    return bytes;
+  }
+
+  @override
+  Uint8List readAsBytesSync() {
+    final bytes = file.readAsBytesSync();
+    observer.record(file);
+    return bytes;
+  }
+}
+
 final class _ArtifactOnlyRoot implements ParsedArtifactLifecyclePort {
   _ArtifactOnlyRoot(this.snapshot);
 
@@ -182,6 +275,240 @@ void main() {
       faultInjector: faults,
     );
   }
+
+  for (final referenced in [false, true]) {
+    test(
+        'export reads only physical images referenced by the snapshot (referenced=$referenced)',
+        () async {
+      const selected = 'source_001/asset_000001';
+      final db = await helper.database;
+      await _replacePayload(db,
+          referenced ? _imageDraftWithExtraInventory() : _mergedTableDraft());
+      for (final (sourceId, localAssetId) in [
+        ('source_001', 'asset_000002'),
+        ('source_002', 'asset_000001'),
+      ]) {
+        contentStore.storeBytesSync(
+          sourceId: sourceId,
+          localAssetId: localAssetId,
+          bytes: [..._tinyPngBytes(), 42],
+          mimeType: 'image/png',
+        );
+      }
+
+      final originals = {
+        'original-pdf': ('application/pdf', utf8.encode('%PDF-1.4\nsynthetic')),
+        'original-png': ('image/png', _tinyPngBytes()),
+      };
+      for (final entry in originals.entries) {
+        final (mime, bytes) = entry.value;
+        final key = fileStorage.allocateStorageKey(entry.key);
+        final file = fileStorage.resolveManagedFile(key);
+        await file.parent.create(recursive: true);
+        await file.writeAsBytes(bytes);
+        await db.insert('library_files', {
+          'file_id': entry.key,
+          'display_name': entry.key,
+          'mime_type': mime,
+          'size_bytes': bytes.length,
+          'sha256': sha256Hex(bytes),
+          'storage_key': key,
+          'created_at': 10,
+        });
+      }
+
+      final observer = _AssetReads(p.join(managedRoot.path, 'content_assets'));
+      final package = p.join(temp.path, 'selected-images.shiroha');
+      await IOOverrides.runWithIOOverrides(
+          () => buildRuntime().exportTo(package), observer);
+      if (referenced) {
+        expect(observer.listed, isNot(contains('source_002')));
+        expect(observer.reads, {selected: 2});
+      } else {
+        expect(observer.rootLookups, 0);
+        expect(observer.listed, isEmpty);
+        expect(observer.reads, isEmpty);
+      }
+      final extracted = await BackupArchiveIo.extractAndValidate(
+          packagePath: package, stagingRoot: p.join(temp.path, 'checked'));
+      expect(
+          extracted.manifest.contentAssets
+              .map((a) => '${a.sourceId}/${a.localAssetId}'),
+          [if (referenced) selected]);
+      if (referenced) {
+        expect(
+            await File(p.join(extracted.contentAssetsRoot, selected))
+                .readAsBytes(),
+            _tinyPngBytes());
+      }
+      expect(extracted.manifest.managedFiles.map((f) => f.fileId),
+          unorderedEquals(originals.keys));
+      for (final entry in originals.entries) {
+        expect(
+            await File(p.join(extracted.managedFilesRoot, entry.key))
+                .readAsBytes(),
+            entry.value.$2);
+      }
+
+      final fullInventory = _AssetReads(observer.root);
+      final records = await IOOverrides.runWithIOOverrides(
+          contentStore.listAssets, fullInventory);
+      expect(records, hasLength(3));
+      expect(fullInventory.reads, {
+        selected: 1,
+        'source_001/asset_000002': 1,
+        'source_002/asset_000001': 1,
+      });
+    });
+  }
+
+  test('export refuses a same-size replacement between inventory and copy',
+      () async {
+    final root = p.join(managedRoot.path, 'content_assets');
+    final original = [..._tinyPngBytes(), 1];
+    final replacement = [..._tinyPngBytes(), 2];
+    final file = File(p.join(root, 'source_001', 'asset_000001'));
+    await file.writeAsBytes(original);
+    final observer = _AssetReads(root, afterInventoryRead: (asset) {
+      asset.writeAsBytesSync(replacement, flush: true);
+    });
+    final package = p.join(temp.path, 'changed.shiroha');
+    await expectLater(
+        IOOverrides.runWithIOOverrides(
+            () => buildRuntime().exportTo(package), observer),
+        _failsWith(BackupFailure.integrityMismatch));
+    expect(observer.reads, {'source_001/asset_000001': 2});
+    expect(await file.readAsBytes(), replacement);
+    expect(File(package).existsSync(), isFalse);
+    expect(await Directory(p.join(restoreRoot.path, 'export')).list().isEmpty,
+        isTrue);
+  });
+
+  test('a changed staged image cannot replace the existing backup', () async {
+    final observer = _AssetReads(p.join(managedRoot.path, 'content_assets'));
+    final exportRoot = p.join(restoreRoot.path, 'export');
+    final suffix =
+        p.join('files', 'content_assets', 'source_001', 'asset_000001');
+    final output = File(p.join(temp.path, 'existing.shiroha'));
+    await output.writeAsString('previous backup');
+    var damagedCopy = false;
+    await expectLater(
+      IOOverrides.runZoned(
+        () => buildRuntime().exportTo(output.path),
+        createDirectory: observer.createDirectory,
+        createFile: (path) {
+          final file = observer.createFile(path);
+          if (!damagedCopy &&
+              p.isWithin(exportRoot, path) &&
+              path.endsWith(suffix) &&
+              file.existsSync()) {
+            final bytes = file.readAsBytesSync();
+            expect(bytes, _tinyPngBytes());
+            bytes[bytes.length - 1] ^= 1;
+            file.writeAsBytesSync(bytes, flush: true);
+            damagedCopy = true;
+          }
+          return file;
+        },
+      ),
+      _failsWith(BackupFailure.integrityMismatch),
+    );
+    expect(damagedCopy, isTrue);
+    expect(observer.reads, {'source_001/asset_000001': 2});
+    expect(await output.readAsString(), 'previous backup');
+    expect(await Directory(exportRoot).list().isEmpty, isTrue);
+  });
+
+  for (final beforeCopy in [false, true]) {
+    test(
+        'export refuses a linked source directory before ${beforeCopy ? 'copy' : 'inventory'}',
+        () async {
+      final root = p.join(managedRoot.path, 'content_assets');
+      final source = Directory(p.join(root, 'source_001'));
+      final moved = p.join(temp.path, 'original-images');
+      var linked = false;
+      void replaceSource() {
+        source.renameSync(moved);
+        if (Platform.isWindows) {
+          final result = Process.runSync('powershell', [
+            '-NoProfile',
+            '-NonInteractive',
+            '-Command',
+            r'New-Item -ItemType Junction -Path $env:B0_TEST_SOURCE '
+                r'-Target $env:B0_TEST_ORIGINAL | Out-Null',
+          ], environment: {
+            'B0_TEST_SOURCE': source.path,
+            'B0_TEST_ORIGINAL': moved
+          });
+          expect(result.exitCode, 0);
+        } else {
+          Link(source.path).createSync(moved);
+        }
+        linked = true;
+      }
+
+      try {
+        if (!beforeCopy) replaceSource();
+        final observer = _AssetReads(root,
+            beforeCopyRead: beforeCopy ? replaceSource : null);
+        final package = p.join(temp.path, 'linked.shiroha');
+        await expectLater(
+            IOOverrides.runWithIOOverrides(
+                () => buildRuntime().exportTo(package), observer),
+            _failsWith(BackupFailure.integrityMismatch));
+        expect(linked, isTrue);
+        expect(observer.reads, {if (beforeCopy) 'source_001/asset_000001': 1});
+        expect(File(package).existsSync(), isFalse);
+      } finally {
+        if (linked) Link(source.path).deleteSync();
+      }
+    });
+  }
+
+  test(
+      'export requires an exact source spelling even on a case-insensitive volume',
+      () async {
+    final db = await helper.database;
+    await _replacePayload(db, _imageDraft(sourceId: 'SOURCE_001'));
+    final observer = _AssetReads(p.join(managedRoot.path, 'content_assets'));
+    final package = p.join(temp.path, 'wrong-case.shiroha');
+    await expectLater(
+        IOOverrides.runWithIOOverrides(
+            () => buildRuntime().exportTo(package), observer),
+        _failsWith(BackupFailure.integrityMismatch));
+    expect(observer.reads, isEmpty);
+    expect(File(package).existsSync(), isFalse);
+  });
+
+  test('export rejects oversized selected images before reading their bytes',
+      () async {
+    final root = p.join(managedRoot.path, 'content_assets');
+    final file = File(p.join(root, 'source_001', 'asset_000001'))
+        .openSync(mode: FileMode.append);
+    try {
+      file.truncateSync(ManagedContentAssetStore.maxImageBytes + 1);
+    } finally {
+      file.closeSync();
+    }
+    final observer = _AssetReads(root);
+    final package = p.join(temp.path, 'oversized-image.shiroha');
+    await expectLater(
+        IOOverrides.runWithIOOverrides(
+            () => buildRuntime().exportTo(package), observer),
+        _failsWith(BackupFailure.integrityMismatch));
+    expect(observer.reads, isEmpty);
+    expect(File(package).existsSync(), isFalse);
+  });
+
+  test('export refuses a selected image with an invalid signature', () async {
+    final file = File(p.join(
+        managedRoot.path, 'content_assets', 'source_001', 'asset_000001'));
+    await file.writeAsBytes([1, 2, 3, 4]);
+    final package = p.join(temp.path, 'invalid-image.shiroha');
+    await expectLater(buildRuntime().exportTo(package),
+        _failsWith(BackupFailure.integrityMismatch));
+    expect(File(package).existsSync(), isFalse);
+  });
 
   Future<void> seedPagedQuestions(int count) async {
     const otherSource = 'source_002';
@@ -808,8 +1135,9 @@ void main() {
     );
     await asset.delete();
 
+    final package = p.join(temp.path, 'export', 'missing.shiroha');
     await expectLater(
-      buildRuntime().exportTo(p.join(temp.path, 'export', 'missing.shiroha')),
+      buildRuntime().exportTo(package),
       throwsA(
         isA<BackupException>().having(
           (error) => error.failure,
@@ -818,6 +1146,7 @@ void main() {
         ),
       ),
     );
+    expect(File(package).existsSync(), isFalse);
   });
 
   test('B0 includes table-cell, option, answer, and explanation images',

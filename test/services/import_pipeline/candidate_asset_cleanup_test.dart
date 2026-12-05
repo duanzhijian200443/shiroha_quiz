@@ -61,6 +61,7 @@ final class _ScriptedAssetStore implements ContentAssetStore {
   List<int>? readAssetBytes({
     required String sourceId,
     required String localAssetId,
+    bool requirePlainFile = false,
   }) =>
       null;
 
@@ -72,7 +73,9 @@ final class _ScriptedAssetStore implements ContentAssetStore {
       false;
 
   @override
-  Future<List<ContentAssetRecord>> listAssets() async => const [];
+  Future<List<ContentAssetRecord>> listAssets(
+          {Set<(String, String)>? identities}) async =>
+      const [];
 }
 
 const _cleanupSourceId = '15151515-1515-4151-8151-151515151515';

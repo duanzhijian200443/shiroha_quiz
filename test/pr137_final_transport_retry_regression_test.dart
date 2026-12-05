@@ -80,6 +80,7 @@ final class _FailingCandidateAssetStore implements ContentAssetStore {
   List<int>? readAssetBytes({
     required String sourceId,
     required String localAssetId,
+    bool requirePlainFile = false,
   }) =>
       null;
 
@@ -91,7 +92,9 @@ final class _FailingCandidateAssetStore implements ContentAssetStore {
       false;
 
   @override
-  Future<List<ContentAssetRecord>> listAssets() async => const [];
+  Future<List<ContentAssetRecord>> listAssets(
+          {Set<(String, String)>? identities}) async =>
+      const [];
 }
 
 const _profile = AiEngineProfile(

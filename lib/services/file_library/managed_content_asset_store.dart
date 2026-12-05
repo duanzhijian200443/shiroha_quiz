@@ -168,12 +168,15 @@ final class ManagedContentAssetStore
   List<int>? readAssetBytes({
     required String sourceId,
     required String localAssetId,
+    bool requirePlainFile = false,
   }) {
     try {
       final file = _resolveKey(
         storageKey(sourceId: sourceId, localAssetId: localAssetId),
       );
-      if (!file.existsSync()) return null;
+      if (requirePlainFile ? !_canReadBackupImage(file) : !file.existsSync()) {
+        return null;
+      }
       final bytes = file.readAsBytesSync();
       if (bytes.isEmpty ||
           bytes.length > maxImageBytes ||
@@ -236,20 +239,38 @@ final class ManagedContentAssetStore
   }
 
   @override
-  Future<List<ContentAssetRecord>> listAssets() async {
+  Future<List<ContentAssetRecord>> listAssets({
+    Set<(String, String)>? identities,
+  }) async {
+    if (identities != null && identities.isEmpty) return const [];
     final root = Directory(p.join(_managedRoot, 'content_assets'));
     if (!await root.exists()) return const <ContentAssetRecord>[];
 
+    final sources = identities?.map((id) => id.$1).toSet();
+    if (sources != null &&
+        (!_isPlainDirectory(_managedRoot) || !_isPlainDirectory(root.path))) {
+      return const [];
+    }
     final records = <ContentAssetRecord>[];
     await for (final sourceEntity in root.list(followLinks: false)) {
       if (sourceEntity is! Directory) continue;
       final sourceId = p.basename(sourceEntity.path);
       if (!_identityPattern.hasMatch(sourceId)) continue;
+      if (sources != null &&
+          (!sources.contains(sourceId) ||
+              !_isPlainDirectory(sourceEntity.path))) {
+        continue;
+      }
       await for (final assetEntity in sourceEntity.list(followLinks: false)) {
         if (assetEntity is! File) continue;
         final localAssetId = p.basename(assetEntity.path);
         if (!_identityPattern.hasMatch(localAssetId) ||
             localAssetId.startsWith('.tmp_')) {
+          continue;
+        }
+        if (identities != null &&
+            (!identities.contains((sourceId, localAssetId)) ||
+                !_canReadBackupImage(assetEntity))) {
           continue;
         }
         final key = storageKey(
@@ -492,6 +513,24 @@ final class ManagedContentAssetStore
     } catch (_) {
       return false;
     }
+  }
+
+  bool _isPlainDirectory(String path) =>
+      FileSystemEntity.typeSync(path, followLinks: false) ==
+          FileSystemEntityType.directory &&
+      _isPlainEntity(path);
+
+  bool _canReadBackupImage(File file) {
+    if (!_isPlainDirectory(_managedRoot) ||
+        !_isPlainDirectory(file.parent.parent.path) ||
+        !_isPlainDirectory(file.parent.path) ||
+        FileSystemEntity.typeSync(file.path, followLinks: false) !=
+            FileSystemEntityType.file ||
+        !_isPlainEntity(file.path)) {
+      return false;
+    }
+    final length = file.lengthSync();
+    return length > 0 && length <= maxImageBytes;
   }
 
   static bool _hasBasicImageEnvelope(List<int> bytes, String mime) {

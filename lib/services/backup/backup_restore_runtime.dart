@@ -168,9 +168,10 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
       if (referencedAssetIdentities.isNotEmpty && _contentAssets == null) {
         throw const BackupException(BackupFailure.integrityMismatch);
       }
-      final contentRecords = _contentAssets == null
+      final contentRecords = referencedAssetIdentities.isEmpty
           ? const <ContentAssetRecord>[]
-          : await _contentAssets.listAssets();
+          : await _contentAssets!
+              .listAssets(identities: referencedAssetIdentities);
       final recordsByIdentity = <(String, String), ContentAssetRecord>{
         for (final record in contentRecords)
           (record.sourceId, record.localAssetId): record,
@@ -189,8 +190,11 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
         final sourceBytes = store.readAssetBytes(
           sourceId: identity.$1,
           localAssetId: identity.$2,
+          requirePlainFile: true,
         );
-        if (sourceBytes == null || sourceBytes.isEmpty) {
+        if (sourceBytes == null ||
+            sourceBytes.isEmpty ||
+            sourceBytes.length != record.sizeBytes) {
           throw const BackupException(BackupFailure.integrityMismatch);
         }
         final targetPath = p.join(
@@ -200,10 +204,11 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
           identity.$1,
           identity.$2,
         );
-        await File(targetPath).parent.create(recursive: true);
-        await File(targetPath).writeAsBytes(sourceBytes, flush: true);
+        final target = File(targetPath);
+        await target.parent.create(recursive: true);
+        await target.writeAsBytes(sourceBytes, flush: true);
         final measured = (
-          sizeBytes: sourceBytes.length,
+          sizeBytes: await target.length(),
           sha256: BackupFilesystem.sha256File(targetPath),
         );
         if (measured.sizeBytes != record.sizeBytes ||

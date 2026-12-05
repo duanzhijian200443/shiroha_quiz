@@ -169,10 +169,12 @@ full bytes and hashes accepted files, filtering only by entity kind, identity
 shape, size and image magic bytes. It therefore skips empty, oversized,
 temporary, unknown-MIME and non-file entities, but it does **not** validate
 image content — a file with an intact modern signature and corrupt body is
-still listed. Its one production consumer is B0 package construction, which
-reports a loud integrity mismatch instead of deciding deletion. It is **not** a
-complete physical inventory for destructive classification. I2 provides a
-bounded inventory of raw physical entities and an explicit outcome for every
+still listed. B0 requests only identities reachable from packaged Questions,
+filtering by both source and local asset ID before reading any candidate bytes.
+An empty selection skips the listing. A missing or changed required image fails
+package construction. Callers that omit the selection retain the full healthy
+listing. Destructive classification uses I2's bounded inventory of raw
+physical entities, which records an explicit outcome for every
 encountered file, directory, link/reparse point, malformed name, unreadable
 entry, and transient write. Skipped or unclassified entities cannot be treated
 as absent. Inventory failure makes the scan incomplete and the destructive pass

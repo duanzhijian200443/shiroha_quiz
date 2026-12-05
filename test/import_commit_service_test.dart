@@ -159,6 +159,7 @@ final class _CandidateAssetStore implements ContentAssetStore {
   List<int>? readAssetBytes({
     required String sourceId,
     required String localAssetId,
+    bool requirePlainFile = false,
   }) {
     return identities.contains((sourceId, localAssetId)) ? const [1] : null;
   }
@@ -172,7 +173,9 @@ final class _CandidateAssetStore implements ContentAssetStore {
   }
 
   @override
-  Future<List<ContentAssetRecord>> listAssets() async => const [];
+  Future<List<ContentAssetRecord>> listAssets(
+          {Set<(String, String)>? identities}) async =>
+      const [];
 }
 
 const _typedQuestionId = '66666666-6666-4666-8666-666666666666';

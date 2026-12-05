@@ -358,6 +358,13 @@ from their respective private database copies, resuming after the last
 `question_id`. They return the set of distinct `(sourceId, localAssetId)`
 pairs only after every sidecar passes validation.
 
+Export skips the content asset inventory when this set is empty. Otherwise
+it matches the source ID and local asset ID before reading image bytes. Each
+selected image must be a regular file under plain managed directories. Export
+records its size and SHA-256, reopens it for copying and verifies the staged
+file against that record before publication. The snapshot's registered
+LibraryFile originals are copied independently of these Question references.
+
 ### Historical amendment: AI Config schema v24
 
 At that amendment's closure, runtime and current-runtime backup fixtures used
