@@ -4,6 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:shiroha_quiz/application/practice/batch_practice.dart';
 import 'package:shiroha_quiz/application/practice/immediate_practice.dart';
+import 'package:shiroha_quiz/application/practice/practice_origin.dart';
 import 'package:shiroha_quiz/core/database/database_helper.dart';
 import 'package:shiroha_quiz/data/models/persisted_question.dart';
 import 'package:shiroha_quiz/data/persistence/question_v2_persistence_mapper.dart';
@@ -63,7 +64,20 @@ void main() {
           bool manual = false}) =>
       repo.start('Bank', -1, batchPracticeCandidates(questions),
           (strategy: strategy, manualRating: manual));
+  Future<BatchPracticeSession> startImmediate(
+          List<PersistedQuestion> questions) =>
+      repo.startFormal(
+          PracticeOrigin.ordinary('Bank', 'mixed'),
+          'Bank',
+          batchPracticeCandidates(questions),
+          (strategy: PracticeStrategy.smart, manualRating: false),
+          PracticeMode.immediate);
   String textAnswer(String value) => AnswerAttemptPayload.text(text: value);
+
+  Future<int?> savedDuration(String id) async =>
+      (await db.query('batch_practice_items',
+              columns: ['duration_ms'], where: 'id=?', whereArgs: [id]))
+          .single['duration_ms'] as int?;
 
   Future<BatchPracticeRepository> observeSql(
       void Function(SqfliteLoggerSqlEvent) observe) async {
@@ -115,6 +129,15 @@ void main() {
         );
     expect(header(returned), header(reloaded));
     expect(returned.items.map(fields), reloaded.items.map(fields));
+  }
+
+  Future<void> expectRollback(
+      Future<BatchPracticeSession> Function() action, Matcher failure) async {
+    final headers = await db.query('batch_practice_sessions');
+    final items = await db.query('batch_practice_items', orderBy: 'position');
+    await expectLater(action(), failure);
+    expect(await db.query('batch_practice_sessions'), headers);
+    expect(await db.query('batch_practice_items', orderBy: 'position'), items);
   }
 
   Future<void> expectNoWrites() async {
@@ -660,7 +683,8 @@ void main() {
     (65, [64, 1]),
     (129, [64, 64, 1]),
   ]) {
-    test('move and decide read the $count-item round once', () async {
+    test('move, decide and immediate reveal read the $count-item round once',
+        () async {
       var itemReads = 0;
       final chunks = <int>[];
       final observed = await observeSql((event) {
@@ -673,16 +697,17 @@ void main() {
         }
       });
       void expectOneRead() {
-        expect(itemReads, 1);
+        expect(itemReads, 1, reason: 'Source JOIN chunks: $chunks');
         expect(chunks, expectedChunks);
         itemReads = 0;
         chunks.clear();
       }
 
-      var round = await start([
+      final questions = [
         for (var i = 0; i < count; i++)
           await seed('source-$i', content: 'Stem $i')
-      ], manual: true);
+      ];
+      var round = await start(questions, manual: true);
       final target = round.items.first.id;
       round = await repo.edit(round, target, textAnswer('wrong'));
       final moved = await observed.move(round, count - 1);
@@ -704,22 +729,25 @@ void main() {
       expectOneRead();
       expect(revised.items.first.manualGrade, 4);
       await expectMatchesReload(revised);
+
+      var immediate = await startImmediate(questions);
+      final id = immediate.items.last.id;
+      immediate = await repo.edit(immediate, id, textAnswer('2'));
+      final revealed = await observed.revealItem(
+          immediate, id, (verdict: PracticeVerdict.correct, feedback: ''),
+          durationMs: -1);
+      expectOneRead();
+      expect(revealed.revision, immediate.revision + 1);
+      expect(revealed.items.last.revealed, isTrue);
+      expect(revealed.items.last.finalCorrect, isTrue);
+      expect(await savedDuration(id), 0);
+      await expectMatchesReload(revealed);
       await expectNoWrites();
     });
   }
 
   test('move and decide reconcile siblings atomically and reject stale callers',
       () async {
-    Future<void> expectRollback(
-        Future<BatchPracticeSession> Function() action, Matcher failure) async {
-      final headers = await db.query('batch_practice_sessions');
-      final items = await db.query('batch_practice_items', orderBy: 'position');
-      await expectLater(action(), failure);
-      expect(await db.query('batch_practice_sessions'), headers);
-      expect(
-          await db.query('batch_practice_items', orderBy: 'position'), items);
-    }
-
     var caller = await start([
       for (final id in ['target', 'changed', 'deleted', 'blank'])
         await seed(id, type: 3)
@@ -786,6 +814,115 @@ void main() {
     expect((saved.invalid, saved.finalCorrect, saved.manualGrade),
         (true, true, 2));
     await expectMatchesReload(invalid);
+    await expectNoWrites();
+  });
+
+  test('immediate reveal rolls back failures and reconciles siblings once',
+      () async {
+    var caller = await startImmediate([
+      await seed('short', type: 3),
+      await seed('changed'),
+      await seed('blank'),
+    ]);
+    final id = caller.items.first.id;
+    final sibling = caller.items[1].id;
+    caller = await repo.edit(caller, id, textAnswer('student text'));
+    caller = await repo.edit(caller, sibling, textAnswer('saved sibling'));
+    // The stored item may already carry a decision. First reveal overwrites
+    // it even when the new judgement has no binary result.
+    await db.update('batch_practice_items', {'final_correct': 1},
+        where: 'id=?', whereArgs: [id]);
+    await db.update('questions', {'content': 'Changed source'},
+        where: 'id=?', whereArgs: ['changed']);
+    final reviewStates =
+        await db.query('review_states', orderBy: 'question_id');
+    final boundedFeedback = '${'🟢' * 2047}𠀋';
+    final failed =
+        (verdict: PracticeVerdict.failed, feedback: '${boundedFeedback}extra');
+    final conflict = throwsA(isA<BatchPracticeConflict>());
+    await db.update('questions', {'type': 'unreadable'},
+        where: 'id=?', whereArgs: ['blank']);
+    await expectRollback(
+        () => repo.revealItem(caller, id, failed), throwsFormatException);
+    await db.update('questions', {'type': 2},
+        where: 'id=?', whereArgs: ['blank']);
+    await expectRollback(
+        () => repo.revealItem(caller, caller.items.last.id, failed), conflict);
+    await expectRollback(
+        () => repo.revealItem(caller, sibling, failed), conflict);
+    await db.execute('CREATE TRIGGER abort_reveal BEFORE UPDATE OF revision '
+        'ON batch_practice_sessions WHEN NEW.revision=${caller.revision + 2} '
+        "BEGIN SELECT RAISE(ABORT, 'synthetic reveal failure'); END");
+    await expectRollback(() => repo.revealItem(caller, id, failed),
+        throwsA(isA<DatabaseException>()));
+    await db.execute('DROP TRIGGER abort_reveal');
+    await db.execute('CREATE TRIGGER ignore_reveal BEFORE UPDATE OF revealed '
+        'ON batch_practice_items BEGIN SELECT RAISE(IGNORE); END');
+    await expectRollback(() => repo.revealItem(caller, id, failed), conflict);
+    await db.execute('DROP TRIGGER ignore_reveal');
+
+    final revealed =
+        await repo.revealItem(caller, id, failed, durationMs: 86400001);
+    expect(revealed.revision, caller.revision + 2);
+    final answer = revealed.items.first;
+    expect(
+        (answer.revealed, answer.settled, answer.original, answer.finalCorrect),
+        (true, false, PracticeVerdict.failed, null));
+    expect(answer.feedback, boundedFeedback);
+    final changed = revealed.items[1];
+    expect((changed.invalid, changed.view, changed.payload),
+        (true, null, textAnswer('saved sibling')));
+    await expectMatchesReload(revealed);
+    await expectRollback(() => repo.revealItem(caller, id, failed), conflict);
+
+    expect(await savedDuration(id), 86400000);
+    final retried = await repo.revealItem(
+        revealed, id, (verdict: PracticeVerdict.partial, feedback: 'partial'),
+        durationMs: 42);
+    expect(retried.revision, revealed.revision + 1);
+    expect(retried.items.first.original, PracticeVerdict.partial);
+    expect(retried.items.first.finalCorrect, isNull);
+    expect(await savedDuration(id), 86400000);
+    await expectMatchesReload(retried);
+    await expectRollback(() => repo.revealItem(retried, id, failed), conflict);
+    expect(
+        await db.query('review_states', orderBy: 'question_id'), reviewStates);
+    await expectNoWrites();
+  });
+
+  test('immediate text AI checks the saved revision before sending', () async {
+    var caller = await startImmediate([await seed('short', type: 3)]);
+    final id = caller.items.single.id;
+    caller = await repo.edit(caller, id, textAnswer('first input'));
+    final latest = await repo.edit(caller, id, textAnswer('latest input'));
+    final inputs = <String>[];
+    final command = BatchPracticeCommand(
+      store: repo,
+      preferences: () async =>
+          (strategy: PracticeStrategy.smart, manualRating: false),
+      ticketFactory: () => throw UnimplementedError(),
+      selectQuestions: (_, __) => throw UnimplementedError(),
+      judgeBatch: (_) => throw UnimplementedError(),
+      judgeText: (_, __, input) async {
+        inputs.add(input);
+        return (verdict: PracticeVerdict.incorrect, feedback: 'feedback\uD800');
+      },
+    );
+    await expectRollback(() => command.revealItem(caller, id, requestAi: true),
+        throwsA(isA<BatchPracticeConflict>()));
+    expect(inputs, isEmpty);
+    final reference = await command.revealItem(latest, id);
+    expect(reference.items.single.original, PracticeVerdict.none);
+    expect(inputs, isEmpty);
+    final saved = await command.revealItem(reference, id,
+        requestAi: true, durationMs: 42);
+    expect(inputs, ['latest input']);
+    expect(saved.items.single.finalCorrect, isFalse);
+    expect(await savedDuration(id), isNull);
+    await expectMatchesReload(saved);
+    await expectRollback(() => command.revealItem(saved, id, requestAi: true),
+        throwsA(isA<BatchPracticeConflict>()));
+    expect(inputs, ['latest input']);
     await expectNoWrites();
   });
 }
