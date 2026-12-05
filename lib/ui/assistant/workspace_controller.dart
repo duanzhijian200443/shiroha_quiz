@@ -177,6 +177,10 @@ class FileLibraryController extends ChangeNotifier {
   bool isArtifactBusy = false;
   bool isLoading = false;
   String query = '';
+  String? listErrorMessage;
+  String? detailErrorMessage;
+
+  /// Feedback for file and folder actions.
   String? errorMessage;
   bool _disposed = false;
   final Map<String, Future<bool>> _pendingFileDeletions =
@@ -207,6 +211,7 @@ class FileLibraryController extends ChangeNotifier {
     final requestedView = view;
     final folderId = selectedFolderId;
     isLoading = true;
+    listErrorMessage = null;
     errorMessage = null;
     notifyListeners();
     if (!_isCurrentLoad(request)) return;
@@ -226,7 +231,7 @@ class FileLibraryController extends ChangeNotifier {
       _snapshotView = requestedView;
     } catch (_) {
       if (!_isCurrentLoad(request)) return;
-      errorMessage = '暂时无法读取文件库，请稍后重试';
+      listErrorMessage = '暂时无法读取文件库，请稍后重试';
     }
     isLoading = false;
     notifyListeners();
@@ -371,14 +376,14 @@ class FileLibraryController extends ChangeNotifier {
       final detail = await facade.getLibraryFileDetail(fileId);
       if (!isCurrentSelection(request)) return request;
       selectedDetail = detail;
-      errorMessage = detail == null ? '文件已不存在' : null;
+      detailErrorMessage = detail == null ? '文件已不存在' : null;
       if (detail != null) {
         await loadArtifactStatus(fileId);
         return request;
       }
     } catch (_) {
       if (!isCurrentSelection(request)) return request;
-      errorMessage = '暂时无法读取文件详情，请稍后重试';
+      detailErrorMessage = '暂时无法读取文件详情，请稍后重试';
     }
     notifyListeners();
     return request;
@@ -395,7 +400,7 @@ class FileLibraryController extends ChangeNotifier {
       ++_detailRequest;
       artifactState = null;
       artifactActionFailure = null;
-      errorMessage = '文件已不存在';
+      detailErrorMessage = '文件已不存在';
     }
     notifyListeners();
   }

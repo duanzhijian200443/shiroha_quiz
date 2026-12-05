@@ -256,6 +256,8 @@ class _FileLibraryContentState extends State<_FileLibraryContent> {
   Widget build(BuildContext context) {
     final visibleFiles =
         controller.hasSnapshotForSelection ? controller.visibleFiles : null;
+    final listError = controller.listErrorMessage;
+    final error = listError ?? controller.errorMessage;
     return Column(
       children: [
         Padding(
@@ -302,14 +304,16 @@ class _FileLibraryContentState extends State<_FileLibraryContent> {
             ],
           ),
         ),
-        if (controller.errorMessage case final error?)
+        if (error != null)
           ListTile(
             leading: const Icon(Icons.error_outline),
             title: Text(error),
-            trailing: IconButton(
-              onPressed: controller.load,
-              icon: const Icon(Icons.refresh),
-            ),
+            trailing: listError == null
+                ? null
+                : IconButton(
+                    onPressed: controller.load,
+                    icon: const Icon(Icons.refresh),
+                  ),
           ),
         if (controller.isLoading &&
             (visibleFiles == null || controller.files.isEmpty))
@@ -473,7 +477,7 @@ class _FileDetailScreen extends StatelessWidget {
           builder: (context, _) {
             final detail = controller.selectedDetail;
             if (detail == null || detail.file.fileId != fileId) {
-              final error = controller.errorMessage;
+              final error = controller.detailErrorMessage;
               if (error != null) {
                 return WorkspaceErrorState(
                   message: error,

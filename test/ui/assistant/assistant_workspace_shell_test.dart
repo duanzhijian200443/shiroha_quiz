@@ -209,15 +209,17 @@ ConversationService _conversationService({ConversationRepositoryPort? repo}) =>
       clock: () => DateTime.fromMillisecondsSinceEpoch(1, isUtc: true),
     );
 
-final class _PendingListRead<T> {
+final class _PendingRead<T> {
   final started = Completer<void>();
-  final result = Completer<List<T>>();
+  final result = Completer<T>();
 
-  Future<List<T>> read() {
+  Future<T> read() {
     started.complete();
     return result.future;
   }
 }
+
+typedef _PendingListRead<T> = _PendingRead<List<T>>;
 
 final class _CountingFileLibraryController extends FileLibraryController {
   _CountingFileLibraryController(super.facade);
@@ -234,6 +236,7 @@ final class _CountingFileLibraryController extends FileLibraryController {
 final class _Files implements LibraryFileRepositoryPort {
   bool failReads = false;
   Completer<void>? listGate;
+  _PendingRead<LibraryFile?>? pendingFile;
   int allReads = 0;
   final Map<String, LibraryFile> values = <String, LibraryFile>{};
 
@@ -247,6 +250,7 @@ final class _Files implements LibraryFileRepositoryPort {
 
   @override
   Future<LibraryFile?> findById(String fileId) async {
+    if (pendingFile case final pending?) return pending.read();
     if (failReads) throw StateError('file read failure');
     return values[fileId];
   }
@@ -1326,7 +1330,7 @@ void main() {
         expect(notifications, 0);
         expect(projects.listReads, spaceReads);
         expect(library.isLoading, isTrue);
-        expect(library.errorMessage, isNull);
+        expect(library.listErrorMessage, isNull);
 
         newSpaces.result.complete([]);
         await newer;
@@ -1369,7 +1373,7 @@ void main() {
         expect(library.selectedFolderId, 'folder-papers');
         expect(library.files.single.fileId, 'file-notes');
         expect(library.spaces.single.projectId, 'project-deep');
-        expect(library.errorMessage, isNull);
+        expect(library.listErrorMessage, isNull);
         expect(library.isLoading, isFalse);
         expect(notifications, 0);
         expect(library.isCurrentSelection(detail), isTrue);
@@ -1395,7 +1399,7 @@ void main() {
         expect(results(), initial);
         expect(library.selectedFolderId, isNull);
         expect(library.view, FileLibraryView.all);
-        expect(library.errorMessage, isNull);
+        expect(library.listErrorMessage, isNull);
       });
     }
 
@@ -1405,7 +1409,7 @@ void main() {
       projects.failReads = true;
       await library.load(nextView: FileLibraryView.unclassified);
       expect(results(), original);
-      expect(library.errorMessage, '暂时无法读取文件库，请稍后重试');
+      expect(library.listErrorMessage, '暂时无法读取文件库，请稍后重试');
       expect(library.isLoading, isFalse);
     });
 
@@ -1481,12 +1485,111 @@ void main() {
       });
     }
 
+    for (final detailFails in [false, true]) {
+      testWidgets(
+          'late file detail preserves the list retry (failure=$detailFails)',
+          (tester) async {
+        await library.load();
+        await tester.pumpWidget(MaterialApp(
+          home: FileLibraryWorkspace(controller: library),
+        ));
+        if (detailFails) {
+          await tester.tap(find.byKey(const ValueKey('u1-file-layout-grid')));
+          await tester.pumpAndSettle();
+        }
+        final row = find.byKey(const ValueKey('u1-ux01-file-file-notes'));
+        final move = find.byKey(const ValueKey('f0-1-move-file-file-notes'));
+        final detail = files.pendingFile = _PendingRead<LibraryFile?>();
+        await tester.tap(row);
+        await tester.pump();
+        expect(detail.started.isCompleted, isTrue);
+
+        final target = find.byKey(const ValueKey('f0-1-view-unclassified'));
+        projects.failReads = true;
+        await tester.tap(target);
+        await tester.pumpAndSettle();
+        final error = find.text('暂时无法读取文件库，请稍后重试');
+        final retry = find.byIcon(Icons.refresh);
+        expect(error, findsOneWidget);
+        expect(retry.hitTestable(), findsOneWidget);
+        expect(row, findsNothing);
+        expect(move, findsNothing);
+
+        projects.failReads = false;
+        files.pendingFile = null;
+        if (detailFails) {
+          detail.result.completeError(StateError('file detail read failed'));
+        } else {
+          detail.result.complete(files.values['file-notes']);
+        }
+        await tester.pumpAndSettle();
+        expect(library.selectedDetail?.file.fileId,
+            detailFails ? null : 'file-notes');
+        expect(library.detailErrorMessage,
+            detailFails ? '暂时无法读取文件详情，请稍后重试' : null);
+        expect(find.text('文件详情'), findsNothing);
+        expect(error, findsOneWidget);
+        expect(retry.hitTestable(), findsOneWidget);
+        expect(row, findsNothing);
+        expect(move, findsNothing);
+        expect(find.text('没有未分类文件'), findsNothing);
+
+        await tester.tap(retry);
+        await tester.pumpAndSettle();
+        expect(tester.widget<ListTile>(target).selected, isTrue);
+        expect(find.text('没有未分类文件'), findsOneWidget);
+        expect(error, findsNothing);
+        expect(retry, findsNothing);
+        expect(row, findsNothing);
+        expect(move, findsNothing);
+      });
+    }
+
+    testWidgets('list refresh failure preserves the open detail retry',
+        (tester) async {
+      await library.load();
+      await tester.pumpWidget(MaterialApp(
+        home: FileLibraryWorkspace(controller: library),
+      ));
+      final refresh = projects.pendingProjects = _PendingListRead<Project>();
+      await tester.tap(find.byKey(const ValueKey('f0-1-view-all')));
+      await tester.pump();
+      expect(refresh.started.isCompleted, isTrue);
+      projects.pendingProjects = null;
+      files.failReads = true;
+      await tester.tap(find.byKey(const ValueKey('u1-ux01-file-file-notes')));
+      await tester.pumpAndSettle();
+      final detailError = find.text('暂时无法读取文件详情，请稍后重试');
+      final listError = find.text('暂时无法读取文件库，请稍后重试');
+      expect(detailError, findsOneWidget);
+
+      refresh.result.completeError(StateError('list refresh failed'));
+      await tester.pumpAndSettle();
+      expect(detailError, findsOneWidget);
+      expect(listError, findsNothing);
+      files.failReads = false;
+      await tester.tap(find.byKey(const ValueKey('u1-ux0-error-retry')));
+      await tester.pumpAndSettle();
+      expect(find.text('notes.md'), findsOneWidget);
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      expect(listError, findsOneWidget);
+      expect(find.byIcon(Icons.refresh).hitTestable(), findsOneWidget);
+    });
+
     testWidgets('same-target refresh keeps matching files available',
         (tester) async {
       await library.load();
       await tester.pumpWidget(MaterialApp(
         home: FileLibraryWorkspace(controller: library),
       ));
+      final invalidName = find.text('文件夹名称无效');
+      final retry = find.byIcon(Icons.refresh);
+      expect(await library.createFolder(''), isNull);
+      await tester.pump();
+      expect(invalidName, findsOneWidget);
+      expect(retry, findsNothing);
+
       final spaces = projects.pendingProjects = _PendingListRead<Project>();
       await tester.tap(find.byKey(const ValueKey('f0-1-view-all')));
       await tester.pump();
@@ -1497,7 +1600,11 @@ void main() {
       projects.pendingProjects = null;
       spaces.result.completeError(StateError('refresh failed'));
       await tester.pumpAndSettle();
+      expect(await library.createFolder(''), isNull);
+      await tester.pump();
+      expect(invalidName, findsNothing);
       expect(find.text('暂时无法读取文件库，请稍后重试'), findsOneWidget);
+      expect(retry.hitTestable(), findsOneWidget);
       expect(move.hitTestable(), findsOneWidget);
     });
   });
