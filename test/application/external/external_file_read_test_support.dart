@@ -34,6 +34,7 @@ export 'durable_stage_test_support.dart';
 final class FileGeneration implements ParsedArtifactGenerationPort {
   int calls = 0;
   bool longFormula = false;
+  String? firstParagraph;
   @override
   Future<ParsedArtifactGenerationPlan> resolvePlan(
           {required LibraryFile file,
@@ -55,7 +56,9 @@ final class FileGeneration implements ParsedArtifactGenerationPort {
       for (var i = 0; i < 10; i++)
         SourceContentPart(
             sourceRef: ref(i),
-            content: text(i == 0 ? 'needle ${file.fileId}' : 'paragraph $i'),
+            content: text(i == 0
+                ? firstParagraph ?? 'needle ${file.fileId}'
+                : 'paragraph $i'),
             role: SourceContentRole.paragraph),
       SourceContentPart(
           sourceRef: ref(10),
@@ -270,6 +273,7 @@ final class FileReadHarness {
 
   void compose(
       {ExternalStudyReadPort? study,
+      RetrievalIndexPort? fileIndex,
       int maxHandles = 256,
       int maxBytes = 32768,
       ExternalRuntimeAdmission? admission,
@@ -288,7 +292,7 @@ final class FileReadHarness {
                 SqliteExternalFileReadRepository(databaseHelper: s.h.helper),
             source: ExternalVerifiedArtifactSource(
                 lifecycle: observed, metadata: metadata),
-            index: index,
+            index: fileIndex ?? index,
             chunker: const DeterministicSourceChunker()),
         maxActiveHandles: maxHandles,
         maxResponseBytes: maxBytes,

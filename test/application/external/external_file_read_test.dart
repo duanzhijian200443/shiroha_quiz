@@ -9,6 +9,7 @@ import 'package:shiroha_quiz/application/external/external_authorization.dart';
 import 'package:shiroha_quiz/application/external/external_file_read.dart';
 import 'package:shiroha_quiz/application/external/external_read_context.dart';
 import 'package:shiroha_quiz/application/external/external_runtime_admission.dart';
+import 'package:shiroha_quiz/data/repositories/retrieval_index_repository.dart';
 import 'external_file_read_test_support.dart';
 
 Matcher fileFailure(ExternalReadFailure failure) =>
@@ -43,6 +44,23 @@ void main() {
     await h.open();
   });
   tearDown(() => h.close());
+
+  test(
+      'P6 keeps strict Chinese MATCH even with the retry-capable production index',
+      () async {
+    const id = 'file-weather';
+    h.generation.firstParagraph = '清晨叶片上的水珠来自水汽凝结。';
+    await h.seed(id);
+    await h.grant(scopes: [h.bank, h.file(id)]);
+    h.compose(
+        fileIndex:
+            SqliteRetrievalIndexRepository(databaseHelper: h.s.h.helper));
+    final selected = await h.approved();
+    expect((await h.search(selected, query: '叶片')).items, hasLength(1));
+    final miss = await h.search(selected, query: '为什么清晨的叶片上会有水珠？');
+    expect(miss.items, isEmpty);
+    expect(miss.executionEvidence!.derivedCacheWritten, isFalse);
+  });
 
   test(
       'all-content file discovery pages beyond 64, skips unparsed pages, and binds cursors to their context',
