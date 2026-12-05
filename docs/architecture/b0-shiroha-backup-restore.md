@@ -353,6 +353,10 @@ corrupt payload, or a payload the codec structurally rejects fails the export
 before package publication, and a declared inventory that does not cover the
 reachable images does the same. Fail-fast export admission and this validation
 closure are both implemented; the successor document records the evidence.
+Export, restore preview and recovery inspection read sidecars in bounded pages
+from their respective private database copies, resuming after the last
+`question_id`. They return the set of distinct `(sourceId, localAssetId)`
+pairs only after every sidecar passes validation.
 
 ### Historical amendment: AI Config schema v24
 
