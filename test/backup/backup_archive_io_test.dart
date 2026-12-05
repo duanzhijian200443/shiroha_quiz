@@ -109,26 +109,143 @@ void main() {
     );
   });
 
-  test('case-insensitive entry collision is rejected', () async {
-    final package = p.join(temp.path, 'case.shiroha');
-    final archive = Archive()
-      ..addFile(ArchiveFile.string('manifest.json', '{}'))
-      ..addFile(ArchiveFile.string('Manifest.JSON', '{}'));
+  Future<ExtractedPackage> extractEntries(List<ArchiveFile> entries) {
+    final package = p.join(temp.path, 'entries.shiroha');
     final output = OutputFileStream(package);
-    ZipEncoder().encode(archive, output: output);
+    // Write each header directly so an exact duplicate survives in the ZIP.
+    final encoder = ZipEncoder()..startEncode(output);
+    for (final entry in entries) {
+      encoder.addFile(entry);
+    }
+    encoder.endEncode();
     output.closeSync();
-
-    await expectLater(
-      BackupArchiveIo.extractAndValidate(
-        packagePath: package,
-        stagingRoot: p.join(temp.path, 'staging'),
-      ),
-      throwsA(isA<BackupException>().having(
-        (e) => e.failure,
-        'failure',
-        BackupFailure.duplicateArchiveEntry,
-      )),
+    return BackupArchiveIo.extractAndValidate(
+      packagePath: package,
+      stagingRoot: p.join(temp.path, 'staging'),
     );
+  }
+
+  Matcher failsWith(BackupFailure failure) => throwsA(
+        isA<BackupException>().having((e) => e.failure, 'failure', failure),
+      );
+
+  test('case-insensitive entry collision is rejected', () async {
+    await expectLater(
+      extractEntries([
+        ArchiveFile.string('manifest.json', '{}'),
+        ArchiveFile.string('Manifest.JSON', '{}'),
+      ]),
+      failsWith(BackupFailure.duplicateArchiveEntry),
+    );
+  });
+
+  for (final exactDuplicate in [false, true]) {
+    test('header admission order with exactDuplicate=$exactDuplicate',
+        () async {
+      await expectLater(
+        extractEntries([
+          ArchiveFile.string('payload', ''),
+          ArchiveFile.string(exactDuplicate ? 'payload' : 'Payload', ''),
+          ArchiveFile.string('invalid name', ''),
+        ]),
+        failsWith(exactDuplicate
+            ? BackupFailure.duplicateArchiveEntry
+            : BackupFailure.unsafeArchivePath),
+      );
+    });
+  }
+
+  List<ArchiveFile> mixedEntries({String lastContent = 'aa'}) {
+    BackupContentAssetEntry asset(String source, String content) {
+      const localId = 'shared';
+      return BackupContentAssetEntry(
+        sourceId: source,
+        localAssetId: localId,
+        storageKey: 'content_assets/$source/$localId',
+        archivePath: BackupValues.contentAssetArchivePath(
+          sourceId: source,
+          localAssetId: localId,
+        ),
+        sizeBytes: content.length,
+        sha256: sha256Hex(content.codeUnits),
+      );
+    }
+
+    final first = asset('first', 'aa');
+    final second = asset('second', 'b');
+    final managed = BackupManagedFileEntry(
+      fileId: 'shared',
+      storageKey: 'library/shared',
+      archivePath: BackupValues.managedArchivePath('shared'),
+      sizeBytes: 3,
+      sha256: sha256Hex('lib'.codeUnits),
+    );
+    final manifest = BackupManifest(
+      packageVersion: BackupValues.contentAssetPackageVersion,
+      schemaVersion: BackupValues.currentSchemaVersion,
+      createdAtUtc: DateTime.utc(2026),
+      database: BackupDatabaseEntry(
+        archivePath: BackupValues.databaseArchivePath,
+        sizeBytes: 2,
+        sha256: sha256Hex('db'.codeUnits),
+      ),
+      managedFiles: [managed],
+      contentAssets: [first, second],
+    );
+    return [
+      ArchiveFile.string(second.archivePath, 'b'),
+      ArchiveFile.string(managed.archivePath, 'lib'),
+      ArchiveFile.string(BackupValues.manifestArchivePath, manifest.encode()),
+      ArchiveFile.string(manifest.database.archivePath, 'db'),
+      ArchiveFile.string(first.archivePath, lastContent),
+    ];
+  }
+
+  test('mixed v2 entries resolve by full path regardless of ZIP order',
+      () async {
+    final extracted = await extractEntries(mixedEntries());
+    expect(File(extracted.databasePath).readAsStringSync(), 'db');
+    expect(
+        File(p.join(extracted.managedFilesRoot, 'shared')).readAsStringSync(),
+        'lib');
+    for (final entry in {'first': 'aa', 'second': 'b'}.entries) {
+      final path = p.join(extracted.contentAssetsRoot, entry.key, 'shared');
+      expect(File(path).readAsStringSync(), entry.value);
+    }
+  });
+
+  test('same-size corruption of last source-qualified entry fails its digest',
+      () async {
+    await expectLater(extractEntries(mixedEntries(lastContent: 'xx')),
+        failsWith(BackupFailure.integrityMismatch));
+  });
+
+  for (final unknownFirst in [false, true]) {
+    test(
+        'payload header failure follows ZIP order with unknownFirst=$unknownFirst',
+        () async {
+      final entries = mixedEntries();
+      final wrongSize = ArchiveFile.string(entries.first.name, 'longer');
+      final unknown = ArchiveFile.string('files/library/other', 'lib');
+      entries[0] = unknownFirst ? unknown : wrongSize;
+      entries[1] = unknownFirst ? wrongSize : unknown;
+      await expectLater(
+        extractEntries(entries),
+        failsWith(unknownFirst
+            ? BackupFailure.invalidPackage
+            : BackupFailure.manifestInvalid),
+      );
+      expect(Directory(p.join(temp.path, 'staging')).listSync(), isEmpty);
+    });
+  }
+
+  test('missing payload takes precedence over a declared size mismatch',
+      () async {
+    final entries = mixedEntries()..removeLast();
+    entries[0] = ArchiveFile.string(entries.first.name, 'longer');
+    await expectLater(
+        extractEntries(entries), failsWith(BackupFailure.invalidPackage));
+    expect(Directory(p.join(temp.path, 'staging')).listSync(), isEmpty);
   });
 
   test('DB zip declared size must equal manifest sizeBytes', () async {
