@@ -8,6 +8,9 @@ R1–R8 core refactor and P5 typed manual answer repair are complete. The histor
 
 ## Current stage status snapshot
 
+The runtime database uses SQLite schema **v40**. `DatabaseHelper` opens it at
+`formalPracticeSchemaVersion`. [DatabaseHelper](../../lib/core/database/database_helper.dart) · [Schema version](../../lib/core/database/formal_practice_v40_schema.dart)
+
 Current product availability amendment: **P6 file supplemental answering is
 SHELVED**. Ordinary Answer Completion exposes queue/set detail and
 single-question P7 AI generation/review/commit only; supplemental file
@@ -108,7 +111,6 @@ B0-I0 Whole Restore + Rollback — COMPLETE
 B0-U0 Minimal UI — COMPLETE
 B0-V0 Round-trip / corruption acceptance — COMPLETE
 B0-CL Closure — COMPLETE
-Current runtime schema — v28
 B0 .shiroha Backup / Restore — CLOSED / FROZEN
 ```
 
@@ -964,13 +966,13 @@ context, but they do not change implementation status by themselves.
 | **ANSWER-COMP-P0** | COMPLETE / FROZEN | Docs-only design authority is frozen in `docs/architecture/answer-completion-question-sets.md`. It defines durable ImportedQuestionSet identity, strict document_v4 seed metadata, QuestionRepository-owned atomic membership commit, consistent Answer Completion queries, full-set P6 ExplicitQuestionScope activation, single-question P7 reuse, and the “补充答案 → 待补答案” secondary UI. Production implementation continued through the ANSWER-ENTRY-GUARD, D0, and D1 stages below. |
 | **ANSWER-ENTRY-GUARD** | COMPLETE | Typed questions can no longer enter the legacy `answerSingleQuestion` AI path: the old-editor entry is gated by an Application typed-aware route decision on the real persisted `storageId`, with the defensive editor check retained; the valid legacy AI answer/explanation path remains usable. Merged as PR #182. |
 | **ANSWER-COMP-D0** | COMPLETE | Domain/Application contracts plus the strict document seed codec are frozen: `ImportedQuestionSet` / `ImportedQuestionSetItem` value contracts, the reserved `_questionSetCaptureV1` exact-key envelope with a non-normalizing decoder, and safe fixed failures. No schema, runtime seed persistence, dispatch, or UI. Merged as PR #184. |
-| **ANSWER-COMP-D1** | COMPLETE | Additive v28 schema implements the frozen durable relation: `imported_question_sets` / `imported_question_set_items`, composite primary key, both unique shapes, position CHECK, cascade foreign keys, bank lookup index, and the required cross-bank, bank-move detach, empty-set cleanup, and bank-immutability triggers, with a strict schema validator and an additive v27 → v28 migration that never backfills. Current runtime schema is v28; D1 itself adds no QuestionSet writer, query, dispatch, or UI. Later stages are recorded below. |
+| **ANSWER-COMP-D1** | COMPLETE | Additive v28 schema implements the frozen durable relation: `imported_question_sets` / `imported_question_set_items`, composite primary key, both unique shapes, position CHECK, cascade foreign keys, bank lookup index, and the required cross-bank, bank-move detach, empty-set cleanup, and bank-immutability triggers, with a strict schema validator and an additive v27 → v28 migration that never backfills. D1 itself added no QuestionSet writer, query, dispatch, or UI. Later stages are recorded below. |
 | **ANSWER-COMP-B0** | COMPLETE | Whole backup/restore preserves set identity, ordered membership and soft provenance, validates the v28 schema/relationship constraints, and rejects invalid relations. Standing contract coverage includes `test/backup/answer_completion_backup_test.dart`. |
 | **ANSWER-COMP-I0a / I0b / I0c** | COMPLETE | New document intake captures strict `document_v4` metadata through diagnostics, Review and retry; historical v3 remains ungrouped. QuestionRepository owns typed/legacy atomic Question + set/member + task completion writes. Top-level documents dispatch independently; multi-file intake requires an existing bank, single-file proposed banks remain compatible, ZIP stays one task, and image/clipboard entries create no seed. Q0/U0/P6/P7 activation is recorded in the rows below. |
 | **ANSWER-COMP-Q0 / U0** | COMPLETE | Merged as PR #190. One Application read projection answers the Answer Completion queue and imported-set detail: per-set pending/unsupported/completed category with total/answered/missing counts, ungrouped questions kept separate, and eligibility distinguishing missing/answered/legacy/corrupt members. All of it is read in one short transaction, and Presentation consumes only that projection. No schema change. |
 | **ANSWER-COMP-P6 / P7** | COMPLETE | Merged as PR #190. A selected complete set activates the existing P6 authority through a full-set `ExplicitQuestionScope` whose membership is revalidated when the supplemental session binds; a single typed question reuses the existing P7 generation/review/commit boundary through a transient review surface. No second answer write path, no persisted candidate state, no new provider call site. ANSWER-COMP-V0 and ANSWER-COMP-CL are COMPLETE. |
 | **ANSWER-COMP-V0** | COMPLETE | Focused deterministic acceptance covers import rollback, seed lifecycle, B0 validation, committed-set lifecycle, coherent query races, full-set P6 and single-question P7/legacy entry boundaries. Authoritative tests and the requirement map live in `test/answer_completion_v0_acceptance.md`; core suites run as standing PR contracts. |
-| **ANSWER-COMP-CL** | COMPLETE | Answer Completion v0 — CLOSED / FROZEN. Current runtime is v28; the focused contract and repository architecture agree on durable grouping, import ownership, query consistency and existing P6/P7 activation. No typed-admission R1, stable bank ID, batch AI or RAG-2 activation. |
+| **ANSWER-COMP-CL** | COMPLETE | Answer Completion v0 — CLOSED / FROZEN. At closure the runtime used v28, and the focused contract and repository architecture agreed on durable grouping, import ownership, query consistency and the original P6/P7 activation. No typed-admission R1, stable bank ID, batch AI or RAG-2 activation. |
 | **TYPED-ADMISSION-R1** | PLANNED / HARDENING | `OcrTypedCandidateGate` remains batch-wide all-or-nothing. A future bounded refactor may reduce one question's structural-admission failure blast radius without weakening fail-closed semantics. |
 | **HOME-TRAINING-V3** | PARTIAL | Frozen contract `SHIROHA-HOME-TRAINING-IPF-V3` lives at `docs/product/home-training-v3.md`. P0–P4b and B1–B4 are merged; accepted AR-R5A advances the global runtime to v32 without changing the v31 ImportTask event contract. PR #230 (B2), #232 (B3/I1) and #234 (B4/I2) are historical merged deliveries. B5 implements P10a/P10b/I3: facade-backed TaskCenter UI, shared production query/command/retry injection, safe Home badge and exact-target review/file-selection bridges. CP3 composition is implemented; acceptance requires final-head/current-target CI and independent Reviewer evidence. B6 removes PlanConfigScreen and its default route from the bank-scoped compatibility card. CP4, including real-device visual acceptance, remains pending. No persistent task-package completion markers are required. Normal delegated handoffs stay in active context; explicit Automation may keep non-authoritative PR-body resume state. Exact execution history is Git/PR/CI/Reviewer. StudyPlan remains the single global ActiveStudyPlan, independent of TrainingContent. |
 | **RAG-2** | OFFLINE CORE | Explicit semantic search over current F1 chunks with an injected encoder. Product retrieval defaults to RAG-1. A real encoder and persistent semantic index are deferred. |
@@ -1019,7 +1021,7 @@ The goal is expansion around the typed core, not another repository-wide refacto
 | **J0-P0** | Bank identity decision | Decide `bank_name` compatibility vs additive stable `bankId` registry | decision only unless separately approved |
 | **J0** | Project v0 | Optional Project plus file/bank references; no file duplication | additive migration candidate |
 | **U1** | Information-architecture migration | Replace the primary Subject-library navigation role with Project-aware UI while retaining compatibility surfaces | normally unchanged beyond F0/J0 |
-| **B0** | Whole backup/restore foundation | Versioned ZIP-compatible `.shiroha` package: sanitized DB snapshot + managed LibraryFile bytes; B0 v0 CLOSED / FROZEN | unchanged (B0 itself adds no schema migration; current runtime is now v28 due to later additive migrations) |
+| **B0** | Whole backup/restore foundation | Versioned ZIP-compatible `.shiroha` package: sanitized DB snapshot + managed LibraryFile bytes; B0 v0 CLOSED / FROZEN | unchanged (B0 introduced no schema migration) |
 | **C0** | Conversation foundation | Persistent Conversation/User Message history and Conversation-level File context | additive v19 |
 | **T0** | Application Tool Layer | Reusable query/service facade shared by UI, Agent and MCP | unchanged |
 | **M0** | MCP v0 | Implement the existing exactly-six-tool `READ_ONLY` contract | unchanged |
@@ -1118,8 +1120,8 @@ B0-P0 Contract Freeze -> B0-D0 Package / Manifest Core -> B0-E0 Export
   -> B0-V0 Round-trip / corruption acceptance -> B0-CL Closure
 ```
 
-B0 adds no second migration authority. B0 itself adds no schema migration;
-current runtime is now v28 due to later additive migrations.
+B0 v0 closed on SQLite schema v23. Restore upgrades staged databases through
+the existing `DatabaseHelper` migration chain.
 
 ### T0 — Application Tool Layer
 
@@ -1330,9 +1332,8 @@ materialization, replacement/stop CAS, advisory states, and frozen
 Agent/MCP/schema catalogs — on synthetic SQLite with zero production code
 changes) is COMPLETE. SPL-1-CL (canonical closure / freeze of the SPL-1 v0
 contract and capability, docs-only) is COMPLETE. SPL-1 StudyPlan Agent Tool
-v0 is CLOSED / FROZEN; its durable persistence stage used schema v22, while
-the current runtime schema is v28. SPL-1 follow-up roadmap items do not
-auto-start.
+v0 is CLOSED / FROZEN. Its durable persistence stage used schema v22.
+SPL-1 follow-up roadmap items do not auto-start.
 
 The frozen capability chain is:
 
@@ -1411,10 +1412,18 @@ Until separately authorized:
 
 ## Current Today Presentation amendment
 
-`docs/product/today-home-refresh-freeze.md` supersedes only the historical
-three-mode Today layout. Today now presents one scrolling dashboard with
-bank-scoped summaries, independent new/due normal Practice starts, one active
-plan and its lightweight detail, learning activity and a standalone MockCenter
-route. Existing singleton StudyPlan selection/adoption/stop, import/task,
-Assistant/Profile, normal grading/FSRS and typed authority are retained.
+The Today refresh replaced the historical three-mode layout with a scrolling
+dashboard and a detail screen for the single active StudyPlan.
+[Today refresh](../product/today-home-refresh-freeze.md)
+
+Today offers separate Practice actions for new questions from the current
+TrainingContent and due reviews in the selected Category. The Home calendar,
+weekly activity chart and study-duration summary are retired. Shiroha V1
+retired the user-visible MockExam entry, including the Home route to
+`MockCenterScreen`. [Home Training V3 §1.6](../product/home-training-v3.md#16-今日首页-ui-范围修订2026-10-06)
+
+StudyActivity still records time and supports weekly aggregation. The internal
+MockExam implementation, exam history, grading data and persistence are retained,
+as are singleton StudyPlan selection/adoption/stop, import/task, Assistant/Profile,
+normal grading/FSRS and typed authority.
 New statistics, multi-plan previews and full plan management remain deferred.
