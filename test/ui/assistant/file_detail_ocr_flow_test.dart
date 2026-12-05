@@ -21,6 +21,8 @@ import 'package:shiroha_quiz/domain/source/source_document.dart';
 import 'package:shiroha_quiz/ui/assistant/workspace_controller.dart';
 import 'package:shiroha_quiz/ui/assistant/workspace_pages.dart';
 
+import '../../support/in_memory_recent_library_files.dart';
+
 const _sha = 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad';
 
 LibraryFile _pdfFile(String id) => LibraryFile(
@@ -33,12 +35,12 @@ LibraryFile _pdfFile(String id) => LibraryFile(
       createdAt: DateTime.utc(2026, 8, 14),
     );
 
-final class _Files implements LibraryFileRepositoryPort {
+final class _Files with InMemoryRecentLibraryFiles {
   final readGates = <String, Completer<void>>{};
   final Map<String, LibraryFile> values = <String, LibraryFile>{};
 
   @override
-  Future<List<LibraryFile>> findAll() async => values.values.toList();
+  Future<List<LibraryFile>> readFixtureFiles() async => values.values.toList();
 
   @override
   Future<LibraryFile?> findById(String fileId) async {

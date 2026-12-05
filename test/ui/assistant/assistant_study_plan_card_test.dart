@@ -31,6 +31,8 @@ import 'package:shiroha_quiz/ui/assistant/assistant_screen.dart';
 import 'package:shiroha_quiz/ui/assistant/conversation_controller.dart';
 import 'package:shiroha_quiz/ui/assistant/workspace_controller.dart';
 
+import '../../support/in_memory_recent_library_files.dart';
+
 final class _MemoryConversations extends Fake
     implements ConversationRepositoryPort {
   final List<Conversation> conversations = <Conversation>[];
@@ -226,9 +228,9 @@ final class _Projects extends Fake implements ProjectRepository {
       <String>[];
 }
 
-final class _Files implements LibraryFileRepositoryPort {
+final class _Files with InMemoryRecentLibraryFiles {
   @override
-  Future<List<LibraryFile>> findAll() async => <LibraryFile>[];
+  Future<List<LibraryFile>> readFixtureFiles() async => <LibraryFile>[];
   @override
   Future<LibraryFile?> findById(String fileId) async => null;
   @override

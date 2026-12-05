@@ -195,6 +195,12 @@ File Library
 = the global asset entry for all LibraryFile values
 ```
 
+File Library opens on All. Recent shows up to 20 files, ordered by creation
+time descending and then file ID ascending. SQLite returns only those rows
+for projection. Name search filters the files in the selected view. All,
+Unclassified, individual folders and the Learning Space file picker retain
+their complete candidate sets.
+
 The future Folder contract is bounded to:
 
 ```text

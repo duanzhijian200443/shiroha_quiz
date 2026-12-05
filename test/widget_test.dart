@@ -86,9 +86,11 @@ import 'package:shiroha_quiz/ui/theme/shiroha_theme_tokens.dart';
 
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
-final class _EmptyFiles extends Fake implements LibraryFileRepositoryPort {
+import 'support/in_memory_recent_library_files.dart';
+
+final class _EmptyFiles extends Fake with InMemoryRecentLibraryFiles {
   @override
-  Future<List<LibraryFile>> findAll() async => const <LibraryFile>[];
+  Future<List<LibraryFile>> readFixtureFiles() async => const <LibraryFile>[];
 }
 
 final class _EmptyIngestion extends Fake implements FileIngestionPort {}

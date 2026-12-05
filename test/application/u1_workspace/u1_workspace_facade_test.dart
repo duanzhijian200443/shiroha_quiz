@@ -1,3 +1,5 @@
+import 'dart:collection';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shiroha_quiz/application/file_library/file_library_ports.dart';
 import 'package:shiroha_quiz/application/file_library/library_file_deletion.dart';
@@ -11,12 +13,19 @@ import 'package:shiroha_quiz/application/study_query/study_query_ports.dart';
 import 'package:shiroha_quiz/application/study_query/study_query_service.dart';
 import 'package:shiroha_quiz/application/u1_workspace/u1_workspace_dtos.dart';
 import 'package:shiroha_quiz/application/u1_workspace/u1_workspace_facade.dart';
+import 'package:shiroha_quiz/core/database/database_helper.dart';
+import 'package:shiroha_quiz/data/repositories/library_file_repository.dart';
 import 'package:shiroha_quiz/domain/assets/library_file.dart';
 import 'package:shiroha_quiz/domain/assets/library_folder.dart';
 import 'package:shiroha_quiz/domain/assets/parsed_artifact.dart';
 import 'package:shiroha_quiz/domain/projects/project.dart';
 import 'package:shiroha_quiz/domain/source/source_document.dart';
 import 'package:shiroha_quiz/ui/assistant/workspace_controller.dart';
+// ignore: depend_on_referenced_packages
+import 'package:sqflite_common/sqflite_logger.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+
+import '../../support/in_memory_recent_library_files.dart';
 
 const _sha = 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad';
 
@@ -30,17 +39,40 @@ LibraryFile _file(String id, int hour) => LibraryFile(
       createdAt: DateTime.utc(2026, 8, 9, hour),
     );
 
-final class _Files implements LibraryFileRepositoryPort {
+final class _Files with InMemoryRecentLibraryFiles {
   final Map<String, LibraryFile> values = <String, LibraryFile>{};
 
   @override
-  Future<List<LibraryFile>> findAll() async => values.values.toList();
+  Future<List<LibraryFile>> readFixtureFiles() async => values.values.toList();
 
   @override
   Future<LibraryFile?> findById(String fileId) async => values[fileId];
 
   @override
   Future<void> save(LibraryFile file) async => values[file.fileId] = file;
+}
+
+final class _ObservedFileRepository extends LibraryFileRepository {
+  int allReads = 0;
+  int projectionReads = 0;
+
+  @override
+  Future<List<LibraryFile>> findAll() async {
+    allReads++;
+    return _observe(await super.findAll());
+  }
+
+  @override
+  Future<List<LibraryFile>> findRecent({required int limit}) async =>
+      _observe(await super.findRecent(limit: limit));
+
+  // Count the metadata consumed by the Facade when it projects its summaries.
+  List<LibraryFile> _observe(List<LibraryFile> files) {
+    return UnmodifiableListView(files.map((file) {
+      projectionReads++;
+      return file;
+    }));
+  }
 }
 
 final class _Deletion implements LibraryFileDeletionPort {
@@ -336,6 +368,8 @@ final class _FakeParsedArtifactLifecycle
 }
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
   late _Files files;
   late _Ingestion ingestion;
   late _Projects projects;
@@ -344,19 +378,13 @@ void main() {
   late _Deletion deletion;
   late U1WorkspaceFacade facade;
 
-  setUp(() {
-    files = _Files();
-    ingestion = _Ingestion(files);
-    projects = _Projects();
-    folders = _Folders(files);
-    lifecycle = _FakeParsedArtifactLifecycle();
-    deletion = _Deletion();
-    facade = U1WorkspaceFacade(
+  U1WorkspaceFacade buildFacade(LibraryFileRepositoryPort repository) {
+    return U1WorkspaceFacade(
       projectService: ProjectService(
         repository: projects,
         projectIdFactory: () => 'project-new',
       ),
-      fileRepository: files,
+      fileRepository: repository,
       fileIngestion: ingestion,
       folderService: LibraryFolderService(
         repository: folders,
@@ -383,20 +411,125 @@ void main() {
         toolNames: const <String>['list_question_banks'],
       ),
     );
+  }
+
+  setUp(() {
+    files = _Files();
+    ingestion = _Ingestion(files);
+    projects = _Projects();
+    folders = _Folders(files);
+    lifecycle = _FakeParsedArtifactLifecycle();
+    deletion = _Deletion();
+    facade = buildFacade(files);
   });
 
-  test('lists newest files and caps the recent view at twenty', () async {
-    for (var hour = 0; hour < 21; hour++) {
-      final id = 'file-${hour.toString().padLeft(2, '0')}';
-      files.values[id] = _file(id, hour);
+  test('recent reads and projects only the legacy top twenty on SQLite',
+      () async {
+    sqfliteFfiInit();
+    await DatabaseHelper.resetRuntimeProfileForTesting();
+    final queries = <({String sql, int rows})>[];
+    var capture = false;
+    // ignore: experimental_member_use
+    databaseFactory = SqfliteDatabaseFactoryLogger(databaseFactoryFfiNoIsolate,
+        options: SqfliteLoggerOptions(log: (event) {
+      if (capture &&
+          event is SqfliteLoggerSqlEvent<List<Map<String, Object?>>>) {
+        queries.add((sql: event.sql, rows: event.result!.length));
+      }
+    }));
+    addTearDown(() async {
+      await DatabaseHelper.resetRuntimeProfileForTesting();
+      databaseFactory = databaseFactoryFfi;
+    });
+    await DatabaseHelper.instance.database;
+    final repository = _ObservedFileRepository();
+    final sqliteFacade = buildFacade(repository);
+    final seeded = <LibraryFile>[];
+    for (final count in [0, 19, 20, 21, 1024]) {
+      while (seeded.length < count) {
+        final i = seeded.length;
+        final prefix = i % 3 == 0 ? 'File' : 'file';
+        // Reversed IDs and repeated timestamps put ties across the cutoff.
+        final id = '$prefix-${(1024 - i).toString().padLeft(4, '0')}';
+        final file = _file(id, i % 8);
+        await repository.save(file);
+        seeded.add(file);
+      }
+      final legacyOrder = List.of(seeded)
+        ..sort((left, right) {
+          final created = right.createdAt.compareTo(left.createdAt);
+          return created != 0 ? created : left.fileId.compareTo(right.fileId);
+        });
+      final expected = legacyOrder.take(20);
+      queries.clear();
+      repository.allReads = 0;
+      repository.projectionReads = 0;
+      capture = true;
+      final all = await sqliteFacade.listLibraryFiles();
+      capture = false;
+      expect(queries.single.rows, count);
+      expect(repository.allReads, 1);
+      expect(repository.projectionReads, count);
+      expect(all.map((f) => f.fileId), legacyOrder.map((f) => f.fileId));
+
+      queries.clear();
+      repository.allReads = 0;
+      repository.projectionReads = 0;
+      capture = true;
+      final recent =
+          await sqliteFacade.listLibraryFiles(view: FileLibraryView.recent);
+      capture = false;
+
+      expect(queries.single.sql, contains('LIMIT 20'), reason: 'rows=$count');
+      expect(queries.single.rows, expected.length, reason: 'rows=$count');
+      expect(repository.allReads, isZero, reason: 'Recent must avoid findAll');
+      expect(repository.projectionReads, expected.length,
+          reason: 'rows=$count');
+      expect(
+          recent.map((f) =>
+              (f.fileId, f.displayName, f.mimeType, f.sizeBytes, f.createdAt)),
+          expected.map((f) =>
+              (f.fileId, f.displayName, f.mimeType, f.sizeBytes, f.createdAt)),
+          reason: 'rows=$count');
+      expect(recent.clear, throwsUnsupportedError);
     }
+  });
 
-    final all = await facade.listLibraryFiles();
-    final recent = await facade.listLibraryFiles(view: FileLibraryView.recent);
+  test('search stays within recent and other file sources stay complete',
+      () async {
+    final folder = await facade.createLibraryFolder('Synthetic');
+    final space = await facade.createLearningSpace('Synthetic');
+    final ids = <String>[];
+    for (var i = 0; i < 48; i++) {
+      final id = 'file-${i.toString().padLeft(2, '0')}';
+      await files.save(_file(id, i));
+      ids.add(id);
+      if (i.isEven) {
+        await facade.moveLibraryFileToFolder(
+            fileId: id, folderId: folder.folderId);
+      }
+    }
+    projects.files[space.projectId] = {ids.last};
+    final controller = FileLibraryController(facade);
+    addTearDown(controller.dispose);
+    await controller.load();
+    expect(controller.view, FileLibraryView.all);
+    expect(controller.files.map((file) => file.fileId), ids.reversed);
+    controller.setQuery('FILE-00');
+    expect(controller.visibleFiles.single.fileId, ids.first);
+    await controller.load(nextView: FileLibraryView.recent);
+    expect(controller.files.map((file) => file.fileId), ids.reversed.take(20));
+    expect(controller.visibleFiles, isEmpty);
 
-    expect(all.first.fileId, 'file-20');
-    expect(recent, hasLength(20));
-    expect(recent.last.fileId, 'file-01');
+    final inFolder = await facade.listFilesInLibraryFolder(folder.folderId);
+    expect(inFolder.map((file) => file.fileId),
+        [for (var i = 46; i >= 0; i -= 2) ids[i]]);
+    final unclassified =
+        await facade.listLibraryFiles(view: FileLibraryView.unclassified);
+    expect(unclassified.map((file) => file.fileId),
+        [for (var i = 47; i >= 0; i -= 2) ids[i]]);
+    final attachable = await facade.listAttachableLibraryFiles(space.projectId);
+    expect(attachable!.map((file) => file.fileId), ids.reversed.skip(1));
   });
 
   test('projects aggregate counts and preserve dangling bank references',

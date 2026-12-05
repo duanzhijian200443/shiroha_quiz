@@ -119,28 +119,18 @@ final class U1WorkspaceFacade {
   Future<List<LibraryFileSummary>> listLibraryFiles({
     FileLibraryView view = FileLibraryView.all,
   }) async {
-    if (view == FileLibraryView.unclassified) {
-      final unclassified = <LibraryFileSummary>[
-        for (final file in await _folderService.listUnclassifiedFiles())
-          _fileSummary(file),
-      ]..sort(_newestFileFirst);
-      return List<LibraryFileSummary>.unmodifiable(unclassified);
-    }
-
-    final files = <LibraryFileSummary>[
-      for (final file in await _fileRepository.findAll()) _fileSummary(file),
-    ]..sort(_newestFileFirst);
-
+    final List<LibraryFile> files;
     switch (view) {
       case FileLibraryView.all:
-        return List<LibraryFileSummary>.unmodifiable(files);
+        files = await _fileRepository.findAll();
       case FileLibraryView.recent:
-        return List<LibraryFileSummary>.unmodifiable(
-          files.take(recentFileLimit),
-        );
+        final recent = await _fileRepository.findRecent(limit: recentFileLimit);
+        return List<LibraryFileSummary>.unmodifiable(recent.map(_fileSummary));
       case FileLibraryView.unclassified:
-        throw StateError('Unreachable File Library view.');
+        files = await _folderService.listUnclassifiedFiles();
     }
+    final summaries = files.map(_fileSummary).toList()..sort(_newestFileFirst);
+    return List<LibraryFileSummary>.unmodifiable(summaries);
   }
 
   /// Returns null if the target space disappeared while reading its candidates.

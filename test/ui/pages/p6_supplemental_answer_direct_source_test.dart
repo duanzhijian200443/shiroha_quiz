@@ -30,6 +30,8 @@ import 'package:shiroha_quiz/domain/source/source_ref.dart';
 import 'package:shiroha_quiz/ui/pages/supplemental_answer_review_screen.dart';
 import 'package:shiroha_quiz/ui/pages/supplemental_answer_source_picker_sheet.dart';
 
+import '../../support/in_memory_recent_library_files.dart';
+
 const _bankName = 'p6_direct_ui_bank';
 const _fileId = 'p6_direct_ui_file';
 const _artifactId = 'p6_direct_ui_artifact';
@@ -522,7 +524,7 @@ class _FakeIngestionPort implements FileIngestionPort {
   }
 }
 
-class _FakeFileCatalog implements LibraryFileRepositoryPort {
+class _FakeFileCatalog with InMemoryRecentLibraryFiles {
   _FakeFileCatalog(this.files);
 
   final List<LibraryFile> files;
@@ -541,7 +543,7 @@ class _FakeFileCatalog implements LibraryFileRepositoryPort {
   }
 
   @override
-  Future<List<LibraryFile>> findAll() async => files;
+  Future<List<LibraryFile>> readFixtureFiles() async => files;
 }
 
 class _FakeArtifactPort implements ParsedArtifactLifecyclePort {

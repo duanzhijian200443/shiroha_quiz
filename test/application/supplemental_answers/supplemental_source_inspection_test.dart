@@ -1,10 +1,11 @@
 import 'package:flutter_test/flutter_test.dart';
-import 'package:shiroha_quiz/application/file_library/file_library_ports.dart';
 import 'package:shiroha_quiz/application/parsed_artifacts/parsed_artifact_lifecycle.dart';
 import 'package:shiroha_quiz/application/supplemental_answers/supplemental_source_inspection.dart';
 import 'package:shiroha_quiz/domain/assets/library_file.dart';
 import 'package:shiroha_quiz/domain/assets/parsed_artifact.dart';
 import 'package:shiroha_quiz/domain/source/source_document.dart';
+
+import '../../support/in_memory_recent_library_files.dart';
 
 const _abcSha256 =
     'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad';
@@ -267,7 +268,7 @@ ParsedArtifactSnapshot _snapshot({
   );
 }
 
-final class _FileCatalog extends Fake implements LibraryFileRepositoryPort {
+final class _FileCatalog extends Fake with InMemoryRecentLibraryFiles {
   _FileCatalog(this.responses, this.events);
 
   final List<LibraryFile?> responses;
@@ -289,7 +290,7 @@ final class _FileCatalog extends Fake implements LibraryFileRepositoryPort {
   }
 
   @override
-  Future<List<LibraryFile>> findAll() async {
+  Future<List<LibraryFile>> readFixtureFiles() async {
     writeCalls++;
     throw StateError('Unexpected metadata list call.');
   }
