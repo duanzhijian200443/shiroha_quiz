@@ -10,6 +10,7 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:image/image.dart' as img;
 import 'package:shiroha_quiz/ui/widgets/shiroha_icons.dart';
 
 import 'package:shiroha_quiz/application/agent/agent_config.dart';
@@ -33,6 +34,7 @@ import 'package:shiroha_quiz/application/projects/project_service.dart';
 import 'package:shiroha_quiz/application/practice/practice_session_mutation_command.dart';
 import 'package:shiroha_quiz/application/practice/record_answer_attempt_command.dart';
 import 'package:shiroha_quiz/application/questions/question_mutation_command.dart';
+import 'package:shiroha_quiz/application/questions/question_presentation_read.dart';
 import 'package:shiroha_quiz/application/questions/question_write_mutation_command.dart';
 import 'package:shiroha_quiz/application/study_query/study_query_dtos.dart';
 import 'package:shiroha_quiz/application/study_query/study_query_ports.dart';
@@ -48,6 +50,12 @@ import 'package:shiroha_quiz/data/repositories/answer_attempt_repository.dart';
 import 'package:shiroha_quiz/data/repositories/question_repository.dart';
 import 'package:shiroha_quiz/data/persistence/question_v2_persistence_mapper.dart';
 import 'package:shiroha_quiz/domain/answers/answer_candidate.dart';
+import 'package:shiroha_quiz/domain/assets/asset_ref.dart';
+import 'package:shiroha_quiz/domain/assets/sourced_asset_ref.dart';
+import 'package:shiroha_quiz/domain/content/content_node.dart';
+import 'package:shiroha_quiz/domain/content/rich_content.dart';
+import 'package:shiroha_quiz/domain/question/question_draft_v2.dart';
+import 'package:shiroha_quiz/domain/source/source_ref.dart';
 import 'package:shiroha_quiz/services/file_library/managed_content_asset_store.dart';
 
 import 'support/memory_engine_credential_store.dart';
@@ -67,6 +75,9 @@ import 'package:shiroha_quiz/services/task_manager.dart';
 import 'package:shiroha_quiz/ui/dependencies/ai_dependencies_scope.dart';
 import 'package:shiroha_quiz/ui/dependencies/practice_command_dependencies.dart';
 import 'package:shiroha_quiz/ui/pages/main_screen.dart';
+import 'package:shiroha_quiz/ui/pages/typed_answer_repair_screen.dart';
+import 'package:shiroha_quiz/ui/pages/wrong_book_page.dart';
+import 'package:shiroha_quiz/ui/widgets/persisted_question_card.dart';
 import 'package:shiroha_quiz/ui/pages/home_page.dart';
 import 'package:shiroha_quiz/ui/pages/agent_settings_screen.dart';
 import 'package:shiroha_quiz/ui/pages/ai_settings_screen.dart';
@@ -1176,6 +1187,144 @@ void main() {
       expectProfileAiServiceRow: true,
     );
     await drainBackgroundWork(tester);
+  });
+
+  testWidgets(
+      'Profile wrong-book route saves an answer with its managed '
+      'stem image and refuses a later save when the image is missing',
+      (tester) async {
+    final previousFactory = databaseFactory;
+    final temp = Directory.systemTemp.createTempSync('profile_wrong_book_');
+    addTearDown(() async {
+      await DatabaseHelper.resetRuntimeProfileForTesting();
+      databaseFactory = previousFactory;
+      await temp.delete(recursive: true);
+    });
+    tester.view.physicalSize = const Size(800, 1200);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+
+    const sourceId = 'wrong_book_source';
+    const assetId = 'figure';
+    const storageId = 'a3f9c2e4-5b6d-4e7f-8a9b-0c1d2e3f4a01';
+    final assets = ManagedContentAssetStore(managedRoot: temp);
+    final mapper = QuestionV2PersistenceMapper(contentAssetAuthority: assets);
+    final repository = QuestionRepository(
+      databaseHelper: DatabaseHelper.instance,
+      mapper: mapper,
+    );
+    final initial = QuestionDraftV2(
+      questionId: 'figure_question',
+      kind: QuestionKind.shortAnswer,
+      stem: RichContent(nodes: [
+        const TextNode('Synthetic diagram'),
+        ImageNode(sourceId: sourceId, localAssetId: assetId),
+      ]),
+      sourceRefs: [SourceRef.document(sourceId: sourceId)],
+      assetRefs: [
+        SourcedAssetRef(
+          sourceId: sourceId,
+          asset: AssetRef(assetId: assetId, kind: AssetKind.image),
+        ),
+      ],
+      answer: ContentAnswer(
+          content: RichContent(nodes: const [TextNode('Initial answer')])),
+    );
+    late Database db;
+    await tester.runAsync(() async {
+      databaseFactory = databaseFactoryFfiNoIsolate;
+      await DatabaseHelper.resetRuntimeProfileForTesting();
+      DatabaseHelper.configureRuntimeProfile(
+          DatabaseRuntimeProfile.explicitFile,
+          databasePath: temp.path);
+      db = await DatabaseHelper.instance.database;
+      assets.storeBytesSync(
+          sourceId: sourceId,
+          localAssetId: assetId,
+          bytes: img.encodePng(img.Image(width: 2, height: 2)),
+          mimeType: 'image/png');
+      final frozen = mapper.freezeForWrite(
+        storageId: storageId,
+        bankName: 'image_bank',
+        createdAt: 1,
+        draft: initial,
+      );
+      await db.insert('questions', frozen.questionRow);
+      await db.insert('question_v2_payloads', frozen.payloadRow);
+      await db.insert('answer_attempts', {
+        'attempt_id': 'failed_attempt',
+        'question_id': storageId,
+        'session_kind': 'normal',
+        'modality': 'text',
+        'answer_payload_json': '{}',
+        'correctness': 0,
+        'answered_at': 1,
+      });
+    });
+    await tester.pumpWidget(_buildTestApp(
+        questionRepository: repository, contentAssetResolver: assets));
+    await tester.tap(find.descendant(
+        of: find.byType(BottomNavigationBar), matching: find.text('我的')));
+    final entry = find.text('错题记录');
+    await pumpUntilFound(tester, entry);
+    await tester.ensureVisible(entry);
+    await tester.tap(entry);
+    final card = find.byType(PersistedQuestionCard);
+    await pumpUntilFound(
+        tester, find.descendant(of: card, matching: find.byType(Image)));
+    expect(
+        tester
+            .widget<WrongBookPage>(find.byType(WrongBookPage))
+            .questionListQuery,
+        same(repository));
+    expect(find.text('Initial answer'), findsOneWidget);
+    expect(find.textContaining('错误次数：'), findsNothing);
+
+    Future<void> editAnswer(String text, {bool removeImage = false}) async {
+      await tester.pumpAndSettle();
+      final edit = find.descendant(of: card, matching: find.text('修正答案'));
+      await tester.ensureVisible(edit);
+      expect(edit.hitTestable(), findsOneWidget);
+      await tester.tap(edit);
+      await tester.pumpAndSettle();
+      final editor = find.byType(TypedAnswerRepairScreen);
+      await tester.enterText(
+          find.descendant(of: editor, matching: find.byType(TextField)), text);
+      if (removeImage) {
+        final key =
+            assets.storageKey(sourceId: sourceId, localAssetId: assetId);
+        File.fromUri(temp.uri.resolve(key)).deleteSync();
+      }
+      final save = find.widgetWithText(FilledButton, '保存');
+      await tester.ensureVisible(save);
+      await tester.tap(save);
+    }
+
+    await editAnswer('Saved answer');
+    await pumpUntilFound(
+        tester, find.descendant(of: card, matching: find.text('Saved answer')));
+    final saved = (await tester.runAsync(() async =>
+        (await repository.listQuestionsForBank('🔥 全局错题本')).single
+            as TypedQuestionPresentationRead))!;
+    expect(saved.draft.stem, initial.stem);
+    expect(saved.draft.assetRefs, initial.assetRefs);
+    expect(
+        saved.draft.answer,
+        ContentAnswer(
+            content: RichContent(nodes: const [TextNode('Saved answer')])));
+
+    Future<List<Map<String, Object?>>> storedAnswer() => db.rawQuery(
+        'SELECT q.standard_answer, p.payload_json FROM questions q '
+        'JOIN question_v2_payloads p ON p.question_id = q.id WHERE q.id = ?',
+        [storageId]);
+    final before = (await tester.runAsync(storedAnswer))!;
+    await editAnswer('Refused answer', removeImage: true);
+    await pumpUntilFound(tester, find.text('保存失败，请稍后重试'));
+    expect(find.byType(TypedAnswerRepairScreen), findsOneWidget);
+    expect(await tester.runAsync(storedAnswer), before);
+    await tester.pumpWidget(const SizedBox());
+    await drainBackgroundWork(tester);
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets(
