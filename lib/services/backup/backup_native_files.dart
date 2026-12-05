@@ -21,11 +21,10 @@ abstract final class BackupNativeFiles {
     if (Platform.isWindows) {
       final handle = _Windows.open(path,
           access: 0x80000000, share: exclusive ? 0 : 1, create: true);
-      return _NativeLock(Pointer<Void>.fromAddress(handle)).release;
+      return _NativeHandle(Pointer<Void>.fromAddress(handle)).release;
     }
     _Posix.requireSupported();
     final fd = _Posix.openChild(path, _Posix.noFollow | 0x40 | 0x800);
-    final Pointer<Void> stream;
     try {
       if ((FileStat.statSync('/proc/self/fd/$fd').mode & 0xf000) != 0x8000) {
         throw _unavailable;
@@ -35,15 +34,11 @@ abstract final class BackupNativeFiles {
       if (_Posix.flock(fd, (exclusive ? 2 : 1) | 4) != 0) {
         throw errno.value == 11 ? _busy : _unavailable;
       }
-      // fdopen transfers the same locked open description into a FILE* so
-      // the VM finalizer and explicit release use the identical close token.
-      stream = _utf8('r', (mode) => _Posix.fdOpen(fd, mode));
-      if (stream == nullptr) throw _unavailable;
     } catch (_) {
       _Posix.close(fd);
       rethrow;
     }
-    return _NativeLock(stream).release;
+    return _NativeHandle.takePosixFd(fd).release;
   }
 
   /// No recursive removal, and no lookup through the original parent path
@@ -66,7 +61,7 @@ abstract final class BackupNativeFiles {
 }
 
 /// One sweep owns the private transfer namespace until receipt inspection
-/// and deletion finish. A process exit releases its directory lock.
+/// and deletion finish. Engine-group teardown also releases its directory lock.
 final class BackupPreviewCleanup {
   BackupPreviewCleanup._(this.root, this._rootFd);
   final Directory root;
@@ -97,25 +92,40 @@ final class BackupPreviewCleanup {
     final rootFd = _rootFd!;
     final relative = p.relative(path, from: root.absolute.path);
     final parent = _Posix.walk(rootFd, p.split(p.dirname(relative)));
+    final owner = _NativeHandle.takePosixFd(parent);
     try {
       await _PosixCleanup.remove(
           rootFd, parent, relative, directory, afterBinding, afterClaim);
     } finally {
-      _Posix.close(parent);
+      owner.release();
     }
   }
 }
 
 /// A normal Flutter engine/isolate-group teardown can precede OS process
-/// exit. The VM closes otherwise unclaimed leases during group shutdown.
-final class _NativeLock implements Finalizable {
-  _NativeLock(this._token) {
+/// exit. The VM closes otherwise unclaimed handles during group shutdown.
+final class _NativeHandle implements Finalizable {
+  _NativeHandle(this._token) {
     try {
       _finalizer.attach(this, _token, detach: this);
     } catch (_) {
       _close(_token);
       rethrow;
     }
+  }
+
+  // fdopen takes the original open description, including its flock and
+  // O_PATH binding. The stream is only a close token; it never performs I/O.
+  factory _NativeHandle.takePosixFd(int fd) {
+    final Pointer<Void> stream;
+    try {
+      stream = _utf8('r', (mode) => _Posix.fdOpen(fd, mode));
+      if (stream == nullptr) throw _unavailable;
+    } catch (_) {
+      _Posix.close(fd);
+      rethrow;
+    }
+    return _NativeHandle(stream);
   }
 
   final Pointer<Void> _token;

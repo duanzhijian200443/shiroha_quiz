@@ -1881,29 +1881,96 @@ void main() {
     }, skip: !posix);
   }
 
-  test(
-      'POSIX startup returns an interrupted transfer before reclaiming its preview',
-      () async {
-    final owner = runtime();
-    await owner.prepareRestore(await exportPackage());
-    final stage = previewDirectory();
-    final database = File(p.join(stage.path, BackupValues.databaseArchivePath));
-    await owner.simulatePreviewProcessExitForTesting();
-    final child = await previewProcess('--exit-after-posix-claim');
-    final errors = child.stderr.transform(utf8.decoder).join();
-    expect(await child.exitCode.timeout(const Duration(seconds: 30)), 0);
-    expect(await errors, isEmpty);
-    expect(database.existsSync(), isFalse);
-    expect(
-        restoreRoot.listSync().where((entry) => entry.path.endsWith('.held')),
-        hasLength(1));
-    final result = await runtime().recoverStartupIfNeeded();
-    expect(result.blocked, isFalse);
-    expect(result.failure, isNull);
-    expect(await previewParent().list().isEmpty, isTrue);
-    expect(restoreRoot.listSync().whereType<Link>(), isEmpty);
-    await expectLiveRestored();
-  }, skip: !posix);
+  for (final transfer in ['file', 'directory', 'published file']) {
+    test(
+        'POSIX startup returns an interrupted $transfer before reclaiming its preview',
+        () async {
+      final owner = runtime();
+      await owner.prepareRestore(await exportPackage());
+      final stage = previewDirectory();
+      final database =
+          File(p.join(stage.path, BackupValues.databaseArchivePath));
+      final digest = BackupFilesystem.sha256File(database.path);
+      await owner.simulatePreviewProcessExitForTesting();
+      final isDirectory = transfer == 'directory';
+      final child = await previewProcess(isDirectory
+          ? '--exit-after-directory-claim'
+          : '--exit-after-posix-claim');
+      final errors = child.stderr.transform(utf8.decoder).join();
+      expect(await child.exitCode.timeout(const Duration(seconds: 30)), 0);
+      expect(await errors, isEmpty);
+      expect(database.existsSync(), isFalse);
+      expect(
+          restoreRoot.listSync().where((entry) => entry.path.endsWith('.held')),
+          hasLength(1));
+      final original = isDirectory ? database.parent : database;
+      final relative = p.relative(original.path, from: restoreRoot.path);
+      final claim = original.parent
+          .listSync(followLinks: false)
+          .whereType<Directory>()
+          .singleWhere(
+              (d) => p.basename(d.path).startsWith('.preview-transfer-'));
+      final captured = p.join(claim.path, 'entry');
+      Future<Set<String>> handback() => BackupNativeFiles.withPreviewCleanup(
+          restoreRoot, (cleanup) => cleanup.restorePending());
+      if (isDirectory) {
+        // Even an empty arriving directory must survive a no-replace return.
+        await database.parent.create();
+        expect(await handback(), {relative});
+        expect(await database.parent.list().isEmpty, isTrue);
+        expect(
+            BackupFilesystem.sha256File(
+                p.join(captured, p.basename(database.path))),
+            digest);
+        await database.parent.delete();
+      } else if (transfer == 'published file') {
+        // A link to the same target is still a different directory entry.
+        final other = await Link(original.path).create(captured);
+        expect(await handback(), {relative});
+        expect(await other.target(), captured);
+        await other.delete();
+        // Exact durable state after the old linkat return and before unlinkat.
+        expect(
+            (await Process.run('ln', [captured, original.path])).exitCode, 0);
+        expect(FileSystemEntity.identicalSync(captured, original.path), isTrue);
+      }
+      if (transfer != 'file') {
+        expect(await handback(), isEmpty);
+        expect(BackupFilesystem.sha256File(database.path), digest);
+        expect(claim.existsSync(), isFalse);
+      }
+      final result = await runtime().recoverStartupIfNeeded();
+      expect(result.blocked, isFalse);
+      expect(result.failure, isNull);
+      expect(await previewParent().list().isEmpty, isTrue);
+      expect(restoreRoot.listSync().whereType<Link>(), isEmpty);
+      await expectLiveRestored();
+    }, skip: !posix);
+  }
+
+  for (final phase in ['scan', 'sweep']) {
+    test(
+        'POSIX engine group exit releases an active $phase while its host lives',
+        () async {
+      final owner = runtime();
+      await owner.prepareRestore(await exportPackage());
+      await owner.simulatePreviewProcessExitForTesting();
+      final peer = await admissionProcess();
+      expect(await peer('hold-engine-$phase'), 'sweeping');
+      final competing = await runtime().recoverStartupIfNeeded();
+      expect(competing.blocked, isFalse);
+      expect(competing.failure, BackupFailure.storageUnavailable);
+      expect(restoreRoot.listSync().whereType<Link>(),
+          hasLength(phase == 'scan' ? 0 : 1));
+      expect(await peer('end-sweep'), 'ok');
+      final next = await runtime().recoverStartupIfNeeded();
+      expect(next.failure, isNull);
+      expect(await previewParent().list().isEmpty, isTrue);
+      expect(restoreRoot.listSync().whereType<Link>(), isEmpty);
+      expect(await peer('try-writer'), 'ok');
+      await expectLiveRestored();
+    }, skip: !posix);
+  }
 
   test('a different OS process retains its preview until it exits', () async {
     final child = await previewProcess(await exportPackage());

@@ -11,15 +11,25 @@ abstract final class _PosixCleanup {
   static final _mkdirAt = _libc.lookupFunction<
       Int32 Function(Int32, Pointer<Uint8>, Uint32),
       int Function(int, Pointer<Uint8>, int)>('mkdirat');
-  static final _renameAt = _libc.lookupFunction<
-      Int32 Function(Int32, Pointer<Uint8>, Int32, Pointer<Uint8>),
-      int Function(int, Pointer<Uint8>, int, Pointer<Uint8>)>('renameat');
-  static final _renameAt2 = _libc.providesSymbol('renameat2')
-      ? _libc.lookupFunction<
-          Int32 Function(Int32, Pointer<Uint8>, Int32, Pointer<Uint8>, Uint32),
-          int Function(
-              int, Pointer<Uint8>, int, Pointer<Uint8>, int)>('renameat2')
-      : null;
+  // Android 10 allows the kernel operation but has no libc renameat2 symbol.
+  // Use the same Linux UAPI on both platforms, including the Linux test host.
+  static final _renameAt2Number = switch (Abi.current()) {
+    Abi.androidArm || Abi.linuxArm => 382,
+    Abi.androidIA32 || Abi.linuxIA32 => 353,
+    Abi.androidX64 || Abi.linuxX64 => 316,
+    Abi.androidArm64 ||
+    Abi.linuxArm64 ||
+    Abi.androidRiscv64 ||
+    Abi.linuxRiscv32 ||
+    Abi.linuxRiscv64 =>
+      276,
+    _ => null,
+  };
+  static final _syscall = _libc.lookupFunction<
+      Long Function(Long,
+          VarArgs<(Long, Pointer<Uint8>, Long, Pointer<Uint8>, UnsignedLong)>),
+      int Function(
+          int, int, Pointer<Uint8>, int, Pointer<Uint8>, int)>('syscall');
   static final _linkAt = _libc.lookupFunction<
       Int32 Function(Int32, Pointer<Uint8>, Int32, Pointer<Uint8>, Int32),
       int Function(int, Pointer<Uint8>, int, Pointer<Uint8>, int)>('linkat');
@@ -31,11 +41,12 @@ abstract final class _PosixCleanup {
   static Future<T> withRoot<T>(
       Directory root, Future<T> Function(int) action) async {
     final fd = _Posix.openChild(root.path, _Posix._directory);
+    final owner = _NativeHandle.takePosixFd(fd);
     try {
       if (_Posix.flock(fd, 2 | 4) != 0) throw _unavailable;
       return await action(fd);
     } finally {
-      _Posix.close(fd);
+      owner.release();
     }
   }
 
@@ -46,22 +57,49 @@ abstract final class _PosixCleanup {
     }
   }
 
-  /// Both forms refuse to replace the public destination. On older Android
-  /// libc, linkat with flags 0 returns a file or the link itself.
-  static bool _returnEntry(int claim, int parent, String name) {
+  static int _renameNoReplace(
+      int source, String oldName, int parent, String name) {
+    final number = _renameAt2Number;
+    if (number == null) return 38; // ENOSYS
     return _utf8(
+        oldName,
+        (from) => _utf8(name, (to) {
+              final errno = _Posix.errno();
+              const noReplace = 1;
+              return _syscall(number, source, from, parent, to, noReplace) == 0
+                  ? 0
+                  : errno.value;
+            }));
+  }
+
+  static bool _returnEntry(int claim, int parent, String name) {
+    final moveError = _renameNoReplace(claim, 'entry', parent, name);
+    if (moveError == 0) return true;
+    if (!const {17, 22, 38, 95}.contains(moveError)) return false;
+    // Resume the earlier hard-link return when the destination exists or
+    // the filesystem lacks RENAME_NOREPLACE. Flags 0 preserve a symlink.
+    final error = _utf8(
         'entry',
         (from) => _utf8(name, (to) {
-              final rename = _renameAt2;
-              if (rename != null) {
-                final errno = _Posix.errno();
-                if (rename(claim, from, parent, to, 1) == 0) return true;
-                if (!const {22, 38, 95}.contains(errno.value)) return false;
-              }
-              if (_linkAt(claim, from, parent, to, 0) != 0) return false;
-              _unlink(claim, 'entry', directory: false);
-              return true;
+              final errno = _Posix.errno();
+              return _linkAt(claim, from, parent, to, 0) == 0 ? 0 : errno.value;
             }));
+    if (error == 17) {
+      // EEXIST can be a prior linkat that published this return before unlink.
+      // identicalSync compares device/inode without following a final link.
+      try {
+        if (!FileSystemEntity.identicalSync(
+            '${_fd(claim)}/entry', '${_fd(parent)}/$name')) {
+          return false;
+        }
+      } on FileSystemException {
+        return false;
+      }
+    } else if (error != 0) {
+      return false;
+    }
+    _unlink(claim, 'entry', directory: false);
+    return true;
   }
 
   static Set<String> _names(int fd) => Directory(_fd(fd))
@@ -124,6 +162,7 @@ abstract final class _PosixCleanup {
       Future<void> Function()? afterClaim) async {
     final name = p.basename(relative);
     final leaf = _Posix._open(parent, name, _Posix._path | _Posix.noFollow);
+    final leafOwner = _NativeHandle.takePosixFd(leaf);
     try {
       final type = FileStat.statSync(_fd(leaf)).mode & 0xf000;
       if (type != (directory ? 0x4000 : 0x8000)) throw _unavailable;
@@ -142,16 +181,14 @@ abstract final class _PosixCleanup {
         throw _unavailable;
       }
       final claim = _Posix._open(parent, token, _Posix._directory);
+      final claimOwner = _NativeHandle.takePosixFd(claim);
       try {
         if (!directory) _witness(leaf, claim);
         receipt = receipt.renameSync('$slot.held');
         await afterBinding?.call();
-        // The destination is empty, private, and created by this lock holder.
-        if (_utf8(
-                name,
-                (from) => _utf8(
-                    'entry', (to) => _renameAt(parent, from, claim, to))) !=
-            0) {
+        // Capture only when the filesystem supports the same no-overwrite
+        // move needed to return any entry, including a replacement directory.
+        if (_renameNoReplace(parent, name, claim, 'entry') != 0) {
           throw _unavailable;
         }
         try {
@@ -166,15 +203,15 @@ abstract final class _PosixCleanup {
         try {
           _finish(parent, token, claim, receipt, slot);
         } finally {
-          _Posix.close(claim);
+          claimOwner.release();
         }
       }
     } finally {
-      _Posix.close(leaf);
+      leafOwner.release();
     }
   }
 
-  static Future<Set<String>> restorePending(int root) async {
+  static Set<String> restorePending(int root) {
     final retained = <String>{};
     for (final name in _names(root)) {
       final match = _claimName.firstMatch(name);
