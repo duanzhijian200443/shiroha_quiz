@@ -7,10 +7,12 @@ import 'package:shiroha_quiz/application/agent/agent_retrieval_tool.dart';
 import 'package:shiroha_quiz/application/conversations/conversation_service.dart';
 import 'package:shiroha_quiz/application/parsed_artifacts/parsed_artifact_lifecycle.dart';
 import 'package:shiroha_quiz/application/retrieval/retrieval.dart';
+import 'package:shiroha_quiz/application/retrieval/retrieval_ports.dart';
 import 'package:shiroha_quiz/application/retrieval/retrieval_scope_resolver.dart';
 import 'package:shiroha_quiz/application/retrieval/retrieval_service.dart';
 import 'package:shiroha_quiz/application/retrieval/semantic_retrieval_service.dart';
 import 'package:shiroha_quiz/core/database/database_helper.dart';
+import 'package:shiroha_quiz/core/database/retrieval_v21_schema.dart';
 import 'package:shiroha_quiz/data/repositories/conversation_repository.dart';
 import 'package:shiroha_quiz/data/repositories/library_file_repository.dart';
 import 'package:shiroha_quiz/data/repositories/parsed_artifact_repository.dart';
@@ -307,8 +309,8 @@ void main() {
   }
 
   test(
-      'first retrieve provisions revision 1 from managed TXT bytes and the '
-      'second retrieve reuses the same generation', () async {
+      'ordinary retrieval provisions TXT once, reuses it and repairs drifted lexical terms',
+      () async {
     await _ingestTxt(
       tempDir: tempDir,
       storage: originalStorage,
@@ -349,7 +351,111 @@ void main() {
     expect(after.artifactId, metadata.artifactId);
     expect(after.revision, 1);
     expect(await artifactRepository.readRevisionHead('file-1'), 1);
+
+    final db = await DatabaseHelper.instance.database;
+    await db.update('retrieval_chunks', {'body': 'spurious'},
+        where: 'chunk_id = ?', whereArgs: [first.rankedHits.first.chunkId]);
+    expect(
+        await db.rawQuery(
+            'SELECT rowid FROM retrieval_chunks_fts WHERE retrieval_chunks_fts MATCH ?',
+            ['"59271"']),
+        isEmpty);
+    final evidence = RetrievalExecutionEvidence();
+    final repaired = await retrievalService.retrieve(
+        scope: RetrievalFilesScope(['file-1']),
+        query: '59271',
+        executionEvidence: evidence);
+    expect(evidence.derivedCacheWritten, isTrue);
+    expect(repaired.perFileIssues, isEmpty);
+    expect(repaired.rankedHits.single.chunkId, first.rankedHits.single.chunkId);
+    expect(await artifactRepository.findCurrentByFileId('file-1'), metadata);
   });
+
+  const orphanWithMissingInsert =
+      'orphan indexed row with insert trigger absent';
+  for (final fault in [
+    'missing indexed row',
+    'delete trigger absent',
+    'insert trigger absent',
+    orphanWithMissingInsert,
+  ]) {
+    test('ordinary retrieval excludes only the failed file for $fault',
+        () async {
+      const failedFile = 'book';
+      final healthyFile =
+          fault == orphanWithMissingInsert ? 'appendix' : 'notes';
+      for (final id in [failedFile, healthyFile]) {
+        await ingestMarkdown(id, 'quadratic lesson');
+      }
+      final scope = RetrievalFilesScope([failedFile, healthyFile]);
+      final first =
+          await retrievalService.retrieve(scope: scope, query: 'quadratic');
+      expect(first.perFileIssues, isEmpty);
+      final chunkId =
+          first.rankedHits.singleWhere((h) => h.fileId == failedFile).chunkId;
+      final file = (await libraryRepository.findById(failedFile))!;
+      final original = originalStorage.resolveManagedFile(file.storageKey);
+      final originalBytes = await original.readAsBytes();
+      final artifact =
+          (await artifactRepository.findCurrentByFileId(failedFile))!;
+      final sidecar = File(p.join(tempDir.path, artifact.storageKey));
+      final artifactBytes = await sidecar.readAsBytes();
+      final db = await DatabaseHelper.instance.database;
+      if (fault == 'missing indexed row') {
+        await db.execute('''
+          INSERT INTO retrieval_chunks_fts(retrieval_chunks_fts, rowid, heading, body)
+          SELECT 'delete', rowid, heading, body FROM retrieval_chunks WHERE chunk_id = ?
+        ''', [chunkId]);
+        // External-content reads still expose both rows after the index entry is gone.
+        expect(await db.query('retrieval_chunks_fts', columns: ['rowid']),
+            hasLength(2));
+        expect(await db.query('retrieval_chunks_fts_docsize'), hasLength(1));
+      } else if (fault == orphanWithMissingInsert) {
+        // The healthy file sorts first. The target's missing content leaves
+        // its FTS row at the next rowid SQLite would assign to a chunk.
+        await db.execute('DROP TRIGGER retrieval_chunks_ad');
+        await db.delete('retrieval_chunks',
+            where: 'chunk_id = ?', whereArgs: [chunkId]);
+        await db.execute(retrievalDeleteTriggerDdl);
+        await db.execute('DROP TRIGGER retrieval_chunks_ai');
+      } else {
+        await db.update('retrieval_chunks', {'body': 'spurious'},
+            where: 'chunk_id = ?', whereArgs: [chunkId]);
+        await db.execute(fault == 'delete trigger absent'
+            ? 'DROP TRIGGER retrieval_chunks_ad'
+            : 'DROP TRIGGER retrieval_chunks_ai');
+      }
+      Future<List<Object?>> cacheState() async => [
+            await db.query('retrieval_index_heads', orderBy: 'file_id'),
+            await db.query('retrieval_index_builds', orderBy: 'build_id'),
+            await db.query('retrieval_chunks', orderBy: 'chunk_id'),
+            await db.rawQuery(
+                'SELECT id, hex(sz) AS size FROM retrieval_chunks_fts_docsize ORDER BY id'),
+            await db.rawQuery(
+                'SELECT rowid, bm25(retrieval_chunks_fts) AS rank FROM retrieval_chunks_fts WHERE retrieval_chunks_fts MATCH ? ORDER BY rowid',
+                ['"quadratic" OR "spurious"']),
+          ];
+      final before = await cacheState();
+      final evidence = RetrievalExecutionEvidence();
+      final result = await retrievalService.retrieve(
+          scope: scope, query: 'quadratic', executionEvidence: evidence);
+      expect(result.perFileIssues.map((issue) => (issue.fileId, issue.code)),
+          [(failedFile, RetrievalFileIssueCode.indexBuildFailed)]);
+      expect(
+          result.frozenScopeSnapshot.files.map((f) => f.fileId), [healthyFile]);
+      expect(result.rankedHits.map((h) => h.fileId), [healthyFile]);
+      expect(evidence.derivedCacheWritten, isFalse);
+      expect(evidence.effectKnown, isFalse);
+      expect(await cacheState(), before);
+      expect(await libraryRepository.findById(failedFile), file);
+      expect(await original.readAsBytes(), originalBytes);
+      expect(
+          await artifactRepository.findCurrentByFileId(failedFile), artifact);
+      expect(await artifactRepository.readRevisionHead(failedFile),
+          artifact.revision);
+      expect(await sidecar.readAsBytes(), artifactBytes);
+    });
+  }
 
   test('agent path without approval never provisions body retrieval', () async {
     await _ingestTxt(
