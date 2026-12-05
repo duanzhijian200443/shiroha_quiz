@@ -6,6 +6,9 @@ import '../../application/appearance/appearance_settings_service.dart';
 import '../../application/backup/backup_restore_coordinator.dart';
 import '../../application/practice/immediate_practice.dart';
 import '../../application/profile/profile_study_stats_query.dart';
+import '../../application/questions/question_list_query_port.dart';
+import '../../application/questions/question_mutation_command.dart';
+import '../../application/safe_write/typed_answer_command.dart';
 import 'practice_settings_page.dart';
 import '../../main.dart';
 import 'backup/backup_restore_screen.dart';
@@ -29,6 +32,9 @@ class ProfileScreen extends StatefulWidget {
     this.onOpenFileLibrary,
     required this.appearanceSettings,
     this.practiceSettings,
+    this.questionListQuery,
+    this.questionMutationPersistence,
+    this.typedAnswerPersistence,
   });
 
   final AiConfigPresentationService aiConfigService;
@@ -40,6 +46,9 @@ class ProfileScreen extends StatefulWidget {
   final VoidCallback? onOpenFileLibrary;
   final AppearanceSettingsService appearanceSettings;
   final ImmediatePracticeCommand? practiceSettings;
+  final QuestionListQueryPort? questionListQuery;
+  final QuestionMutationPersistencePort? questionMutationPersistence;
+  final TypedAnswerPersistencePort? typedAnswerPersistence;
 
   @override
   State<ProfileScreen> createState() => _ProfileScreenState();
@@ -388,7 +397,13 @@ class _ProfileScreenState extends State<ProfileScreen> {
                       icon: Icons.assignment_late_outlined,
                       title: '错题记录',
                       subtitle: '集中查看练习与考试中的错题',
-                      onTap: () => _push(const WrongBookPage()),
+                      onTap: () => WrongBookPage.open(
+                        context,
+                        questionListQuery: widget.questionListQuery,
+                        questionMutationPersistence:
+                            widget.questionMutationPersistence,
+                        typedAnswerPersistence: widget.typedAnswerPersistence,
+                      ),
                     ),
                   ],
                 ),

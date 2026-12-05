@@ -1,5 +1,8 @@
 import 'package:flutter/material.dart';
 
+import 'package:shiroha_quiz/application/questions/question_list_query_port.dart';
+import 'package:shiroha_quiz/application/questions/question_mutation_command.dart';
+import 'package:shiroha_quiz/application/safe_write/typed_answer_command.dart';
 import 'package:shiroha_quiz/ui/pages/ai_settings_screen.dart';
 import 'package:shiroha_quiz/ui/pages/data_center_screen.dart';
 import 'package:shiroha_quiz/ui/dependencies/ai_dependencies_scope.dart';
@@ -13,7 +16,14 @@ class ProfilePage extends StatelessWidget {
     super.key,
     this.clearAllDataAction,
     this.avatarImage,
+    this.questionListQuery,
+    this.questionMutationPersistence,
+    this.typedAnswerPersistence,
   });
+
+  final QuestionListQueryPort? questionListQuery;
+  final QuestionMutationPersistencePort? questionMutationPersistence;
+  final TypedAnswerPersistencePort? typedAnswerPersistence;
 
   @visibleForTesting
   final Future<void> Function()? clearAllDataAction;
@@ -110,11 +120,12 @@ class ProfilePage extends StatelessWidget {
             iconBg: const Color(0xFFFFEDEC),
             title: '错题本',
             subtitle: '按掌握程度沉淀错题，集中复习',
-            onTap: () {
-              Navigator.of(context).push(
-                MaterialPageRoute(builder: (_) => const WrongBookPage()),
-              );
-            },
+            onTap: () => WrongBookPage.open(
+              context,
+              questionListQuery: questionListQuery,
+              questionMutationPersistence: questionMutationPersistence,
+              typedAnswerPersistence: typedAnswerPersistence,
+            ),
           ),
           const Divider(height: 1, indent: 60),
           _buildTile(

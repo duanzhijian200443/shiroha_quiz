@@ -18,6 +18,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:shiroha_quiz/application/questions/question_list_query_port.dart';
+import 'package:shiroha_quiz/application/questions/question_presentation_read.dart';
+import 'package:shiroha_quiz/application/safe_write/typed_answer_command.dart';
 import 'package:shiroha_quiz/core/database/database_helper.dart';
 import 'package:shiroha_quiz/core/review_engine_service.dart';
 import 'package:shiroha_quiz/data/models/persisted_question.dart';
@@ -108,11 +110,19 @@ class _CountingQuestionRepository extends QuestionRepository {
   }
 
   @override
-  Future<List<PersistedQuestion>> getPersistedWrongQuestions() async {
+  Future<List<QuestionPresentationRead>> listQuestionsForBank(
+      String bankName) async {
+    expect(bankName, '🔥 全局错题本');
     wrongReadCalls++;
-    return super.getPersistedWrongQuestions();
+    return super.listQuestionsForBank(bankName);
   }
 }
+
+WrongBookPage _wrongBook(QuestionRepository repository) => WrongBookPage(
+      questionListQuery: repository,
+      questionMutationCommand: QuestionMutationCommand(repository),
+      typedAnswerCommand: TypedAnswerCommand(repository),
+    );
 
 RichContent _text(String text) {
   return RichContent(nodes: <ContentNode>[TextNode(text)]);
@@ -457,7 +467,7 @@ void main() {
   });
 
   testWidgets(
-      'B: wrong book shows only lapsed rows with sidecar authority, '
+      'B: wrong book includes mistakes or lapses across banks with sidecar authority, '
       'metrics, and last_lapse_time DESC order', (tester) async {
     _setTallViewport(tester);
     final path = p.join(tempDir.path, 'case_b.db');
@@ -498,17 +508,39 @@ void main() {
         lastLapseTime: 100,
       );
       await _insertReviewState(db, 'legacy_control', lapses: 0);
+      for (final id in ['attempt_a', 'attempt_z']) {
+        await _insertLegacy(db, id: id, bank: 'second_bank', content: id);
+      }
+      await _insertReviewState(db, 'attempt_a', lapses: 0);
+      for (final id in ['attempt_a', 'attempt_z', 'legacy_control']) {
+        await db.insert('answer_attempts', {
+          'attempt_id': 'try_$id',
+          'question_id': id,
+          'session_kind': 'normal',
+          'modality': 'text',
+          'answer_payload_json': '{}',
+          'correctness': id == 'legacy_control' ? 1 : 0,
+          'answered_at': 1,
+        });
+      }
       await _plantDecoy(db, _typedStorageIdB);
       await _assertV18(db);
     });
 
     await _pumpScreen(
       tester,
-      WrongBookPage(questionRepository: repository),
+      _wrongBook(repository),
     );
 
     expect(repository.wrongReadCalls, 1);
-    expect(find.byType(PersistedQuestionCard), findsNWidgets(2));
+    final cards = tester
+        .widgetList<PersistedQuestionCard>(find.byType(PersistedQuestionCard));
+    expect(cards.map((card) => card.question.storageId),
+        [_typedStorageIdB, _legacyStorageId, 'attempt_z', 'attempt_a']);
+    expect(cards.elementAt(2).question.reviewMetrics, isNull);
+    expect(cards.last.question.reviewMetrics?.lapses, 0);
+    expect(find.text('错误次数：0'), findsOneWidget);
+    expect(find.textContaining('错误次数：'), findsNWidgets(3));
     expect(find.text('Typed sidecar stem.'), findsOneWidget);
     expect(find.text('Legacy lapsed content.'), findsOneWidget);
     expect(find.text('Non-lapsed control marker.'), findsNothing);
@@ -523,6 +555,48 @@ void main() {
     expect(typedY, lessThan(legacyY));
     expect(tester.takeException(), isNull);
     await _dbChunk(tester, helper.close);
+  });
+
+  testWidgets(
+      'wrong-book corruption past the first 50 suppresses the whole '
+      'list until retry reads a repaired sidecar', (tester) async {
+    final helper =
+        _FileDatabaseHelper(p.join(tempDir.path, 'case_b_corrupt.db'));
+    addTearDown(helper.close);
+    final repository = _CountingQuestionRepository(databaseHelper: helper);
+    late Database db;
+    late String payload;
+    Future<void> setPayload(String value) =>
+        db.update('question_v2_payloads', {'payload_json': value},
+            where: 'question_id = ?', whereArgs: [_typedStorageIdB]);
+    await _dbChunk(tester, () async {
+      db = await helper.database;
+      for (var i = 0; i < QuestionListPage.size; i++) {
+        await _insertLegacy(db, id: 'legacy_$i');
+        await _insertReviewState(db, 'legacy_$i', lapses: 1, lastLapseTime: 2);
+      }
+      await _insertTyped(db, _choiceDraft(questionId: 'corrupt_tail'),
+          storageId: _typedStorageIdB);
+      await _insertReviewState(db, _typedStorageIdB,
+          lapses: 1, lastLapseTime: 1);
+      await _plantDecoy(db, _typedStorageIdB);
+      payload =
+          (await db.query('question_v2_payloads', columns: ['payload_json']))
+              .single['payload_json']! as String;
+      await setPayload('{');
+    });
+    await _pumpScreen(tester, _wrongBook(repository));
+    expect(find.text('错题本中存在无法安全读取的题目，请重试或修复数据'), findsOneWidget);
+    expect(find.byType(PersistedQuestionCard), findsNothing);
+    expect(find.textContaining('V1_DECOY'), findsNothing);
+    await _dbChunk(tester, () => setPayload(payload));
+    await tester.tap(find.text('重试'));
+    await _spinForDatabase(tester);
+    final list = tester.widget<ListView>(find.byType(ListView));
+    expect(
+        list.childrenDelegate.estimatedChildCount, QuestionListPage.size + 1);
+    expect(repository.wrongReadCalls, 2);
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets(
@@ -702,6 +776,10 @@ void main() {
       reason: 'Retired read surface referenced by a consumer:\n'
           '${violations.join('\n')}',
     );
+    final wrongBookSource =
+        File('lib/ui/pages/wrong_book_page.dart').readAsStringSync();
+    expect(wrongBookSource, isNot(contains('data/repositories/')));
+    expect(wrongBookSource, isNot(contains('QuestionRepository')));
 
     // QuestionList: counting repository over a real file DB; the injected
     // DatabaseHelper spy proves no legacy raw-map read is ever attempted.
@@ -762,7 +840,7 @@ void main() {
     });
     await _pumpScreen(
       tester,
-      WrongBookPage(questionRepository: wrongRepository),
+      _wrongBook(wrongRepository),
     );
     expect(wrongRepository.wrongReadCalls, 1);
     expect(wrongSpy.legacyQuestionReadCalls, 0);
@@ -877,7 +955,7 @@ void main() {
     );
     await _pumpScreen(
       tester,
-      WrongBookPage(questionRepository: wrongRepository),
+      _wrongBook(wrongRepository),
     );
     expect(find.text('Historical legacy row A.'), findsOneWidget);
     expect(find.text('Historical legacy row B.'), findsNothing);

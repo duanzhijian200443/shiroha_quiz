@@ -1,13 +1,15 @@
-// R8B WrongBookPage V2-first acceptance (fake repository, synthetic
+// R8B WrongBookPage V2-first acceptance (Application ports, synthetic
 // fixtures; no real database, OCR, Provider, or network).
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:shiroha_quiz/data/models/persisted_question.dart';
-import 'package:shiroha_quiz/data/models/question.dart';
-import 'package:shiroha_quiz/data/repositories/question_repository.dart';
+import 'package:shiroha_quiz/application/questions/question_list_query_port.dart';
+import 'package:shiroha_quiz/application/questions/question_mutation_command.dart';
+import 'package:shiroha_quiz/application/questions/question_presentation_read.dart';
+import 'package:shiroha_quiz/application/safe_write/typed_answer_command.dart';
 import 'package:shiroha_quiz/domain/content/content_node.dart';
 import 'package:shiroha_quiz/domain/content/rich_content.dart';
 import 'package:shiroha_quiz/domain/question/question_draft_v2.dart';
+import 'package:shiroha_quiz/ui/pages/profile_page.dart';
 import 'package:shiroha_quiz/ui/pages/question_edit_screen.dart';
 import 'package:shiroha_quiz/ui/pages/typed_answer_repair_screen.dart';
 import 'package:shiroha_quiz/ui/pages/wrong_book_page.dart';
@@ -18,13 +20,13 @@ RichContent _text(String text) {
   return RichContent(nodes: <ContentNode>[TextNode(text)]);
 }
 
-PersistedQuestionReviewMetrics _metrics({
+QuestionPresentationReviewMetrics _metrics({
   int lapses = 1,
   double difficulty = 5.0,
   double stability = 1.0,
   int lastLapseTime = 100,
 }) {
-  return PersistedQuestionReviewMetrics(
+  return QuestionPresentationReviewMetrics(
     lapses: lapses,
     difficulty: difficulty,
     stability: stability,
@@ -32,30 +34,28 @@ PersistedQuestionReviewMetrics _metrics({
   );
 }
 
-class _FakeQuestionRepository extends Fake implements QuestionRepository {
-  _FakeQuestionRepository({required List<PersistedQuestion> allQuestions})
-      : allQuestions = List<PersistedQuestion>.from(allQuestions);
+class _WrongBookPorts extends Fake
+    implements
+        QuestionListQueryPort,
+        QuestionMutationPersistencePort,
+        TypedAnswerPersistencePort {
+  _WrongBookPorts({required List<QuestionPresentationRead> rows})
+      : rows = List<QuestionPresentationRead>.from(rows);
 
-  /// Full store, including non-lapsed controls. The fake mirrors the frozen
-  /// SQL contract: `lapses > 0` filter + `last_lapse_time DESC` ordering.
-  final List<PersistedQuestion> allQuestions;
+  /// Rows already selected and ordered by the query. R8 tests cover the SQL.
+  final List<QuestionPresentationRead> rows;
   final List<String> deletedIds = <String>[];
   int wrongReadCalls = 0;
   bool failLoad = false;
   bool failDelete = false;
 
   @override
-  Future<List<PersistedQuestion>> getPersistedWrongQuestions() async {
+  Future<List<QuestionPresentationRead>> listQuestionsForBank(
+      String bankName) async {
+    expect(bankName, '🔥 全局错题本');
     wrongReadCalls++;
     if (failLoad) throw StateError('synthetic load failure');
-    final lapsed = allQuestions
-        .where((question) => (question.reviewMetrics?.lapses ?? 0) > 0)
-        .toList()
-      ..sort(
-        (a, b) => (b.reviewMetrics?.lastLapseTime ?? 0)
-            .compareTo(a.reviewMetrics?.lastLapseTime ?? 0),
-      );
-    return lapsed;
+    return rows;
   }
 
   @override
@@ -64,16 +64,26 @@ class _FakeQuestionRepository extends Fake implements QuestionRepository {
     if (failDelete) throw StateError('synthetic delete failure');
     // FK-cascade analog: the sidecar-backed typed row disappears with its
     // parent row.
-    allQuestions.removeWhere((question) => question.storageId == id);
+    rows.removeWhere((question) => question.storageId == id);
+  }
+
+  @override
+  Future<void> updateQuestion(Map<String, dynamic> question) async {
+    final id = question['id'] as String;
+    final index = rows.indexWhere((row) => row.storageId == id);
+    final row = rows[index] as LegacyQuestionPresentationRead;
+    rows[index] = _legacyRow(id,
+        content: question['content'] as String,
+        reviewMetrics: row.reviewMetrics);
   }
 }
 
-TypedPersistedQuestion _typedRow(
+TypedQuestionPresentationRead _typedRow(
   String storageId, {
   RichContent? stem,
-  PersistedQuestionReviewMetrics? reviewMetrics,
+  QuestionPresentationReviewMetrics? reviewMetrics,
 }) {
-  return TypedPersistedQuestion(
+  return TypedQuestionPresentationRead(
     storageId: storageId,
     bankName: 'synthetic_bank',
     createdAt: 2,
@@ -82,50 +92,74 @@ TypedPersistedQuestion _typedRow(
       kind: QuestionKind.singleChoice,
       stem: stem ?? _text('Typed wrong stem.'),
     ),
-    // Wrong-book rows always carry review metrics (the read joins
-    // review_states); null in the fixture means "not lapsed" to the fake.
-    reviewMetrics: reviewMetrics ?? _metrics(),
+    reviewMetrics: reviewMetrics,
   );
 }
 
-LegacyPersistedQuestion _legacyRow(
+LegacyQuestionPresentationRead _legacyRow(
   String storageId, {
   String content = 'Legacy wrong content.',
-  PersistedQuestionReviewMetrics? reviewMetrics,
+  QuestionPresentationReviewMetrics? reviewMetrics,
 }) {
-  return LegacyPersistedQuestion(
-    question: Question(
-      id: storageId,
-      type: 0,
-      content: content,
-      options: '["A. legacy option body"]',
-      answer: 'A',
-      createdAt: 1,
-      bankName: 'synthetic_bank',
-      explanation: 'Legacy explanation.',
-    ),
-    reviewMetrics: reviewMetrics ?? _metrics(),
+  return LegacyQuestionPresentationRead(
+    storageId: storageId,
+    type: 0,
+    content: content,
+    options: '["A. legacy option body"]',
+    answer: 'A',
+    createdAt: 1,
+    bankName: 'synthetic_bank',
+    explanation: 'Legacy explanation.',
+    rawExplanation: null,
+    reviewMetrics: reviewMetrics,
   );
 }
 
 Future<void> _pumpPage(
   WidgetTester tester,
-  _FakeQuestionRepository repository,
+  _WrongBookPorts repository,
 ) async {
   await tester.pumpWidget(
     MaterialApp(
-      home: WrongBookPage(questionRepository: repository),
+      home: WrongBookPage(
+        questionListQuery: repository,
+        questionMutationCommand: QuestionMutationCommand(repository),
+        typedAnswerCommand: TypedAnswerCommand(repository),
+      ),
     ),
   );
   await tester.pumpAndSettle();
 }
 
 void main() {
+  testWidgets('the historical Profile entry forwards its configured ports',
+      (tester) async {
+    final ports = _WrongBookPorts(rows: [_legacyRow('attempt_only')]);
+    await tester.pumpWidget(MaterialApp(
+        home: ProfilePage(
+      questionListQuery: ports,
+      questionMutationPersistence: ports,
+      typedAnswerPersistence: ports,
+    )));
+    await tester.tap(find.text('错题本'));
+    await tester.pumpAndSettle();
+    expect(find.text('Legacy wrong content.'), findsOneWidget);
+    expect(ports.wrongReadCalls, 1);
+  });
+
+  testWidgets('an empty query result displays an empty wrong book',
+      (tester) async {
+    final ports = _WrongBookPorts(rows: []);
+    await _pumpPage(tester, ports);
+    expect(ports.wrongReadCalls, 1);
+    expect(find.text('错题本还是空的'), findsOneWidget);
+  });
+
   testWidgets(
-    '81: mixed bank renders only wrong rows via the union read',
+    '81: renders every returned member, including one without review state',
     (tester) async {
-      final repository = _FakeQuestionRepository(
-        allQuestions: <PersistedQuestion>[
+      final repository = _WrongBookPorts(
+        rows: <QuestionPresentationRead>[
           _typedRow(
             'typed_lapsed',
             stem: _text('Typed sidecar stem.'),
@@ -134,12 +168,6 @@ void main() {
           _legacyRow(
             'legacy_lapsed',
             content: 'Legacy lapsed content.',
-            reviewMetrics: _metrics(lapses: 1),
-          ),
-          _legacyRow(
-            'control_not_lapsed',
-            content: 'Non-lapsed control marker.',
-            reviewMetrics: _metrics(lapses: 0, lastLapseTime: 500),
           ),
         ],
       );
@@ -149,7 +177,7 @@ void main() {
       expect(find.byType(PersistedQuestionCard), findsNWidgets(2));
       expect(find.text('Typed sidecar stem.'), findsOneWidget);
       expect(find.text('Legacy lapsed content.'), findsOneWidget);
-      expect(find.text('Non-lapsed control marker.'), findsNothing);
+      expect(find.textContaining('错误次数：'), findsOneWidget);
       expect(tester.takeException(), isNull);
     },
   );
@@ -157,8 +185,8 @@ void main() {
   testWidgets(
     '82: typed rows render sidecar authority with no V1 decoy',
     (tester) async {
-      final repository = _FakeQuestionRepository(
-        allQuestions: <PersistedQuestion>[
+      final repository = _WrongBookPorts(
+        rows: <QuestionPresentationRead>[
           _typedRow('typed_lapsed', stem: _text('Typed sidecar stem.')),
         ],
       );
@@ -180,19 +208,19 @@ void main() {
   );
 
   testWidgets(
-    '83: list order follows the repository last_lapse_time DESC order',
+    '83: keeps the query order including rows with the same lapse time',
     (tester) async {
-      final repository = _FakeQuestionRepository(
-        allQuestions: <PersistedQuestion>[
+      final repository = _WrongBookPorts(
+        rows: <QuestionPresentationRead>[
+          _typedRow(
+            'newer',
+            stem: _text('Newer lapse.'),
+            reviewMetrics: _metrics(lastLapseTime: 100),
+          ),
           _legacyRow(
             'older',
             content: 'Older lapse.',
             reviewMetrics: _metrics(lastLapseTime: 100),
-          ),
-          _typedRow(
-            'newer',
-            stem: _text('Newer lapse.'),
-            reviewMetrics: _metrics(lastLapseTime: 300),
           ),
         ],
       );
@@ -208,8 +236,8 @@ void main() {
   testWidgets(
     '84: typed explicit empty stem never falls back to a decoy',
     (tester) async {
-      final repository = _FakeQuestionRepository(
-        allQuestions: <PersistedQuestion>[
+      final repository = _WrongBookPorts(
+        rows: <QuestionPresentationRead>[
           _typedRow(
             'typed_empty',
             stem: RichContent(nodes: const <ContentNode>[]),
@@ -229,8 +257,8 @@ void main() {
   testWidgets(
     '85: review metrics render from reviewMetrics for typed and legacy rows',
     (tester) async {
-      final repository = _FakeQuestionRepository(
-        allQuestions: <PersistedQuestion>[
+      final repository = _WrongBookPorts(
+        rows: <QuestionPresentationRead>[
           _typedRow(
             'typed_lapsed',
             stem: _text('Typed metrics stem.'),
@@ -258,8 +286,8 @@ void main() {
   testWidgets(
     '86: typed rows cannot open the legacy editor',
     (tester) async {
-      final repository = _FakeQuestionRepository(
-        allQuestions: <PersistedQuestion>[
+      final repository = _WrongBookPorts(
+        rows: <QuestionPresentationRead>[
           _typedRow('typed_lapsed', stem: _text('Typed stem.')),
         ],
       );
@@ -280,8 +308,8 @@ void main() {
   testWidgets(
     '86b: typed rows open the typed repair screen from the empty prompt',
     (tester) async {
-      final repository = _FakeQuestionRepository(
-        allQuestions: <PersistedQuestion>[
+      final repository = _WrongBookPorts(
+        rows: <QuestionPresentationRead>[
           _typedRow('typed_lapsed', stem: _text('Typed stem.')),
         ],
       );
@@ -299,8 +327,8 @@ void main() {
   testWidgets(
     '87: legacy rows keep the legacy editor and reload on success',
     (tester) async {
-      final repository = _FakeQuestionRepository(
-        allQuestions: <PersistedQuestion>[
+      final repository = _WrongBookPorts(
+        rows: <QuestionPresentationRead>[
           _legacyRow('legacy_lapsed', content: 'Legacy content.'),
         ],
       );
@@ -311,22 +339,25 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byType(QuestionEditScreen), findsOneWidget);
 
-      final navigator = tester.state<NavigatorState>(
-        find.byType(Navigator).first,
-      );
-      navigator.pop(true);
+      await tester.tap(find.text('Legacy content.'));
+      await tester.pump();
+      final field = find.byWidgetPredicate(
+          (w) => w is TextField && w.controller?.text == 'Legacy content.');
+      await tester.enterText(field, 'Edited legacy content.');
+      await tester.tap(find.widgetWithText(TextButton, '保存'));
       await tester.pumpAndSettle();
 
       expect(find.byType(QuestionEditScreen), findsNothing);
       expect(repository.wrongReadCalls, 2);
+      expect(find.text('Edited legacy content.'), findsOneWidget);
     },
   );
 
   testWidgets(
     '88: typed delete passes the storage id and reloads (sidecar cascade)',
     (tester) async {
-      final repository = _FakeQuestionRepository(
-        allQuestions: <PersistedQuestion>[
+      final repository = _WrongBookPorts(
+        rows: <QuestionPresentationRead>[
           _typedRow('typed_delete', stem: _text('Delete me.')),
           _legacyRow('legacy_keep', content: 'Keep me.'),
         ],
@@ -360,8 +391,8 @@ void main() {
   testWidgets(
     '89: delete failure shows the fixed message only',
     (tester) async {
-      final repository = _FakeQuestionRepository(
-        allQuestions: <PersistedQuestion>[
+      final repository = _WrongBookPorts(
+        rows: <QuestionPresentationRead>[
           _typedRow('typed_fail', stem: _text('Stem.')),
         ],
       )..failDelete = true;
@@ -381,8 +412,8 @@ void main() {
   testWidgets(
     '90/91: load failure shows the fixed error page and retry reloads',
     (tester) async {
-      final repository = _FakeQuestionRepository(
-        allQuestions: <PersistedQuestion>[
+      final repository = _WrongBookPorts(
+        rows: <QuestionPresentationRead>[
           _legacyRow('legacy_lapsed'),
         ],
       )..failLoad = true;

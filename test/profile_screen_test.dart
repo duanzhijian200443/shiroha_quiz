@@ -116,6 +116,16 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('an unconfigured wrong-book entry reports its unavailability',
+      (tester) async {
+    await pumpProfile(tester);
+    await tester.tap(find.text('错题记录'));
+    await tester.pumpAndSettle();
+    expect(find.text('错题记录暂不可用'), findsOneWidget);
+    expect(find.text('错题本还是空的'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('AI service aggregates the three existing provider routes', (
     tester,
   ) async {

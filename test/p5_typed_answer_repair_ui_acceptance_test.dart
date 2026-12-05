@@ -10,6 +10,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_math_fork/flutter_math.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
+import 'package:shiroha_quiz/application/questions/question_mutation_command.dart';
+import 'package:shiroha_quiz/application/safe_write/typed_answer_command.dart';
 import 'package:shiroha_quiz/core/database/database_helper.dart';
 import 'package:shiroha_quiz/data/models/persisted_question.dart';
 import 'package:shiroha_quiz/data/persistence/question_v2_persistence_mapper.dart';
@@ -428,7 +430,11 @@ void main() {
 
     await tester.pumpWidget(
       MaterialApp(
-        home: WrongBookPage(questionRepository: repository),
+        home: WrongBookPage(
+          questionListQuery: repository,
+          questionMutationCommand: QuestionMutationCommand(repository),
+          typedAnswerCommand: TypedAnswerCommand(repository),
+        ),
       ),
     );
     await _pumpUntilFound(

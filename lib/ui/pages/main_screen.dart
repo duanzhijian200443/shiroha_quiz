@@ -225,6 +225,9 @@ class _MainScreenState extends State<MainScreen> {
       ProfileScreen(
         isActive: _currentIndex == 2,
         studyStatsQuery: widget.profileStudyStatsQuery,
+        questionListQuery: widget.questionListQuery,
+        questionMutationPersistence: widget.questionMutationPersistence,
+        typedAnswerPersistence: widget.typedAnswerPersistence,
         appearanceSettings: widget.appearanceSettings,
         aiConfigService: dependencies.aiConfigService,
         practiceSettings: widget.practiceCommands?.immediate,

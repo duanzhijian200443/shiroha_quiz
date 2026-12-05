@@ -1,18 +1,48 @@
 import 'package:flutter/material.dart';
 
+import '../../application/questions/question_list_query_port.dart';
 import '../../application/questions/question_mutation_command.dart';
 import '../../application/safe_write/typed_answer_command.dart';
-import '../../data/repositories/question_repository.dart';
 import '../models/persisted_question_view.dart';
 import '../widgets/persisted_question_card.dart';
 import 'question_edit_screen.dart';
 import 'typed_answer_repair_screen.dart';
 
 class WrongBookPage extends StatefulWidget {
-  const WrongBookPage({super.key, this.questionRepository});
+  const WrongBookPage({
+    super.key,
+    required this.questionListQuery,
+    required this.questionMutationCommand,
+    required this.typedAnswerCommand,
+  });
 
-  /// Injectable for widget tests; defaults to the shared repository.
-  final QuestionRepository? questionRepository;
+  final QuestionListQueryPort questionListQuery;
+  final QuestionMutationCommand questionMutationCommand;
+  final TypedAnswerCommand typedAnswerCommand;
+
+  static void open(
+    BuildContext context, {
+    required QuestionListQueryPort? questionListQuery,
+    required QuestionMutationPersistencePort? questionMutationPersistence,
+    required TypedAnswerPersistencePort? typedAnswerPersistence,
+  }) {
+    if (questionListQuery == null ||
+        questionMutationPersistence == null ||
+        typedAnswerPersistence == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('错题记录暂不可用')),
+      );
+      return;
+    }
+    Navigator.of(context).push(MaterialPageRoute<void>(
+      builder: (_) => WrongBookPage(
+        questionListQuery: questionListQuery,
+        questionMutationCommand:
+            QuestionMutationCommand(questionMutationPersistence),
+        typedAnswerCommand: TypedAnswerCommand(typedAnswerPersistence),
+      ),
+    ));
+  }
 
   @override
   State<WrongBookPage> createState() => _WrongBookPageState();
@@ -26,32 +56,24 @@ class _WrongBookPageState extends State<WrongBookPage> {
   bool _isLoading = true;
   bool _hasLoadError = false;
 
-  QuestionRepository get _questionRepository =>
-      widget.questionRepository ?? QuestionRepository.instance;
-
-  QuestionMutationCommand get _questionMutation =>
-      QuestionMutationCommand(_questionRepository);
-
   @override
   void initState() {
     super.initState();
     _loadQuestions();
   }
 
-  /// The only wrong-book read: the repository returns lapsed rows from every
-  /// bank (SQL filter `lapses > 0`, `last_lapse_time DESC`) as typed union
-  /// rows with review metrics. The page never touches raw maps or SQLite.
   Future<void> _loadQuestions() async {
     setState(() {
       _isLoading = true;
       _hasLoadError = false;
     });
     try {
-      final persisted = await _questionRepository.getPersistedWrongQuestions();
+      final questions =
+          await widget.questionListQuery.listQuestionsForBank('🔥 全局错题本');
       if (!mounted) return;
       setState(() {
         _questions = List<PersistedQuestionView>.unmodifiable(
-          persisted.map(PersistedQuestionViewAdapter.fromPersisted),
+          questions.map(PersistedQuestionViewAdapter.fromApplication),
         );
         _isLoading = false;
       });
@@ -99,8 +121,8 @@ class _WrongBookPageState extends State<WrongBookPage> {
     try {
       // Typed rows rely on the v15 FK `ON DELETE CASCADE` to remove the
       // sidecar; clearing review-only state is untouched by this page.
-      await _questionMutation.deleteQuestion(question.storageId);
-      await _loadQuestions();
+      await widget.questionMutationCommand.deleteQuestion(question.storageId);
+      if (mounted) await _loadQuestions();
     } catch (_) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -117,7 +139,7 @@ class _WrongBookPageState extends State<WrongBookPage> {
       MaterialPageRoute<bool>(
         builder: (_) => QuestionEditScreen(
           question: payload,
-          mutationCommand: _questionMutation,
+          mutationCommand: widget.questionMutationCommand,
         ),
       ),
     ).then((modified) {
@@ -134,7 +156,7 @@ class _WrongBookPageState extends State<WrongBookPage> {
         builder: (_) => TypedAnswerRepairScreen(
           question: question,
           draft: draft,
-          command: TypedAnswerCommand(_questionRepository),
+          command: widget.typedAnswerCommand,
         ),
       ),
     ).then((modified) {
