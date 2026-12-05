@@ -16,6 +16,8 @@ import '../file_library/managed_file_storage.dart';
 import 'backup_archive_io.dart';
 import 'backup_disk_space.dart';
 import 'backup_filesystem.dart';
+import 'backup_preview_staging.dart';
+import 'backup_profile_access.dart';
 import 'backup_journal_store.dart';
 import 'backup_rollback_files.dart';
 
@@ -42,6 +44,7 @@ class BackupFaultInjector {
   Future<void> beforePostSwapValidation() async {}
   Future<void> beforeReopenProduction() async {}
   Future<void> beforeCommittedCleanup() async {}
+  Future<void> beforeAbandonedPreviewEntryDelete() async {}
   Future<void> beforeRollbackDbRestore() async {}
   Future<void> beforeRollbackFilesRestore() async {}
   Future<void> failRollbackPermanently() async {}
@@ -57,6 +60,7 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
     ContentAssetStore? contentAssetStore,
     required Directory restoreRoot,
     required Directory managedFilesRoot,
+    bool admitLiveOnStartup = false,
     BackupDiskSpaceProbe diskSpaceProbe = const PlatformDiskSpaceProbe(),
     BackupFaultInjector faultInjector = const BackupFaultInjector(),
     String Function()? operationIdFactory,
@@ -65,6 +69,8 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
         _managedFiles = managedFileStorage,
         _contentAssets = contentAssetStore,
         _restoreRoot = restoreRoot,
+        _access = BackupProfileAccess(restoreRoot),
+        _admitLiveOnStartup = admitLiveOnStartup,
         _managedFilesRoot = managedFilesRoot,
         _diskSpaceProbe = diskSpaceProbe,
         _faultInjector = faultInjector,
@@ -77,12 +83,15 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
   final ManagedFileStorage _managedFiles;
   final ContentAssetStore? _contentAssets;
   final Directory _restoreRoot;
+  final BackupProfileAccess _access;
+  final bool _admitLiveOnStartup;
   final Directory _managedFilesRoot;
   final BackupDiskSpaceProbe _diskSpaceProbe;
   final BackupFaultInjector _faultInjector;
   final String Function() _operationIdFactory;
 
   StagedRestore? _staged;
+  BackupPreviewStaging? _previewOwner;
   String? _stagedPackagePath;
   BackupJournalStore? _journalStore;
 
@@ -351,7 +360,7 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
     if (_staged != null) {
       throw const BackupException(BackupFailure.restoreBusy);
     }
-    await _ensureNoPendingJournal();
+    await _access.withJournal(_ensureNoPendingJournal);
     final manifest = await BackupArchiveIo.readManifestOnly(packagePath);
     if (manifest.packageVersion > BackupValues.currentPackageVersion) {
       throw const BackupException(BackupFailure.unsupportedPackageVersion);
@@ -367,10 +376,8 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
     );
 
     final operationId = _operationIdFactory();
-    final stagingRoot = Directory(
-      p.join(_restoreRoot.path, 'staging', operationId),
-    );
-    await stagingRoot.create(recursive: true);
+    final stagingRoot =
+        await BackupPreviewStaging.createDirectory(_restoreRoot, operationId);
     try {
       final extracted = await BackupArchiveIo.extractAndValidate(
         packagePath: packagePath,
@@ -389,6 +396,8 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
       );
       await _verifyStagedLibraryFiles(staged);
       await _verifyStagedContentAssets(staged);
+      _previewOwner =
+          await BackupPreviewStaging.hold(stagingRoot, staged.manifest);
       _staged = staged;
       _stagedPackagePath = packagePath;
       return BackupRestorePreview(
@@ -405,7 +414,10 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
   }
 
   @override
-  Future<void> cancelPreparedRestore() async {
+  Future<void> cancelPreparedRestore() =>
+      _access.withJournal(_cancelPreparedRestore);
+
+  Future<void> _cancelPreparedRestore() async {
     final journal = await _journalStoreOrCreate.read();
     if (journal != null && journal.state != RestoreJournalState.prepared) {
       throw const BackupException(BackupFailure.restoreBusy);
@@ -414,7 +426,13 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
     _staged = null;
     _stagedPackagePath = null;
     if (staged != null) {
-      await _deleteIfExists(Directory(staged.stagingPath));
+      var deleted = false;
+      try {
+        await _deleteIfExists(Directory(staged.stagingPath));
+        deleted = true;
+      } finally {
+        await _releasePreviewOwner(forget: deleted);
+      }
     }
     if (journal != null) {
       await _deleteKey(journal.stagingKey);
@@ -424,10 +442,29 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
     }
   }
 
+  Future<void> _releasePreviewOwner({required bool forget}) async {
+    await _previewOwner?.release(forget: forget);
+    _previewOwner = null;
+  }
+
+  /// Simulates losing only the process's volatile preview and open descriptor.
+  /// The next runtime sees the exact durable bytes left by a pre-commit exit.
+  Future<void> simulatePreviewProcessExitForTesting() async {
+    _staged = null;
+    _stagedPackagePath = null;
+    await _releasePreviewOwner(forget: false);
+    _access.releaseLive();
+  }
+
   @override
   Future<BackupRestoreSuccess> commitPreparedRestore({
     Future<void> Function()? beforeCommitted,
-  }) async {
+  }) =>
+      _access.withJournal(() => _access
+          .withExclusiveLive(() => _commitPreparedRestore(beforeCommitted)));
+
+  Future<BackupRestoreSuccess> _commitPreparedRestore(
+      Future<void> Function()? beforeCommitted) async {
     final staged = _staged;
     if (staged == null) {
       throw const BackupException(BackupFailure.invalidPackage);
@@ -482,6 +519,7 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
       await _faultInjector.beforePreparedJournalWrite();
       await journalStore.write(journal);
       phase = _RestoreCommitPhase.prepared;
+      await _releasePreviewOwner(forget: true);
       await _faultInjector.afterJournalPrepared();
 
       journal = journal.copyWithState(RestoreJournalState.swapping);
@@ -793,29 +831,78 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
 
   @override
   Future<BackupStartupRecovery> recoverStartupIfNeeded() async {
-    final journalStore = _journalStoreOrCreate;
-    final RestoreJournal journal;
+    final store = _journalStoreOrCreate;
     try {
-      final value = await journalStore.read();
-      if (value == null) {
-        return BackupStartupRecovery(
-          blocked: false,
-          diagnosticId: _diagnosticId(),
-        );
-      }
-      journal = value;
+      final clean = await _access
+          .withJournal(() => _checkReleasedPreviews(store), exclusive: false);
+      if (clean != null) return clean;
+      return await _access.withJournal(() async {
+        // Another startup may have recovered, or consumed a clear marker,
+        // between the shared probe and this exclusive journal acquisition.
+        var journal = await store.read();
+        if (journal == null) {
+          final clean = await _checkReleasedPreviews(store);
+          if (clean != null) return clean;
+          journal = await store.read();
+        }
+        if (journal == null) {
+          throw const BackupException(BackupFailure.journalInvalid);
+        }
+        final current = journal;
+        final result = await _access
+            .withExclusiveLive(() => _recoverJournal(store, current));
+        if (!result.blocked && _admitLiveOnStartup) _access.admitLive();
+        return result;
+      });
+    } on BackupCrashSimulation {
+      rethrow;
     } catch (error) {
       return BackupStartupRecovery(
-        blocked: true,
-        diagnosticId: error is BackupException
-            ? error.diagnosticId ?? _diagnosticId()
-            : _diagnosticId(),
-        failure: error is BackupException
-            ? error.failure
-            : BackupFailure.journalInvalid,
-        recoveredJournalState: RestoreJournalState.rollbackFailed,
-      );
+          blocked: true,
+          diagnosticId: error is BackupException
+              ? error.diagnosticId ?? _diagnosticId()
+              : _diagnosticId(),
+          failure: error is BackupException
+              ? error.failure
+              : BackupFailure.journalInvalid);
     }
+  }
+
+  Future<BackupStartupRecovery?> _checkReleasedPreviews(
+      BackupJournalStore store) async {
+    if (await store.hasDurableEvidence()) return null;
+    BackupFailure? deferred;
+    try {
+      if (_staged == null) {
+        await BackupPreviewStaging.reclaim(_restoreRoot,
+            beforeDelete: _faultInjector.beforeAbandonedPreviewEntryDelete);
+      }
+    } catch (error) {
+      deferred = error is BackupException &&
+              error.failure == BackupFailure.journalInvalid
+          ? BackupFailure.journalInvalid
+          : BackupFailure.storageUnavailable;
+    }
+    // Re-establish journal authority after successful and deferred cleanup.
+    if (await store.hasDurableEvidence()) return null;
+    if (deferred == BackupFailure.journalInvalid) {
+      throw const BackupException(BackupFailure.journalInvalid);
+    }
+    try {
+      await store.requireAbsent();
+    } on BackupException catch (error) {
+      if (error.failure != BackupFailure.storageUnavailable) rethrow;
+      deferred = error.failure;
+    }
+    // Production holds shared LIVE access from here through first database
+    // open and normal use. The journal lock still excludes a publisher.
+    if (_admitLiveOnStartup) _access.admitLive();
+    return BackupStartupRecovery(
+        blocked: false, diagnosticId: _diagnosticId(), failure: deferred);
+  }
+
+  Future<BackupStartupRecovery> _recoverJournal(
+      BackupJournalStore journalStore, RestoreJournal journal) async {
     try {
       final liveDbPath = await _database.productionDatabasePath();
       final liveManaged = _managedFilesRoot;

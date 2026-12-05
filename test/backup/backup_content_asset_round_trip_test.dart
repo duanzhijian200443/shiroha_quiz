@@ -146,6 +146,36 @@ void main() {
     );
   }
 
+  test(
+      'orphan cleanup removes the staged image and retains its LIVE typed owner',
+      () async {
+    final owner = buildRuntime();
+    final package = p.join(temp.path, 'content.shiroha');
+    await owner.exportTo(package);
+    await owner.prepareRestore(package);
+    final staging = Directory(p.join(restoreRoot.path, 'staging'));
+    final stage =
+        staging.listSync(followLinks: false).whereType<Directory>().single;
+    final image = File(p.join(
+        stage.path, 'files', 'content_assets', 'source_001', 'asset_000001'));
+    expect(await image.readAsBytes(), _tinyPngBytes());
+    final db = await helper.database;
+    final payload = await db.query('question_v2_payloads');
+    await helper.close();
+    await owner.simulatePreviewProcessExitForTesting();
+    final result = await buildRuntime().recoverStartupIfNeeded();
+    expect(result.blocked, isFalse);
+    expect(result.failure, isNull);
+    expect(result.recoveredJournalState, isNull);
+    expect(await staging.list().isEmpty, isTrue);
+    expect(
+        contentStore.readAssetBytes(
+            sourceId: 'source_001', localAssetId: 'asset_000001'),
+        _tinyPngBytes());
+    expect(
+        await (await helper.database).query('question_v2_payloads'), payload);
+  });
+
   test('same-size rollback image damage preserves the live referenced image',
       () async {
     final runtime = buildRuntime(faults: const _RetainCommittedCopy());

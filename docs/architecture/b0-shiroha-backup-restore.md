@@ -1111,7 +1111,67 @@ before normal Application composition enters service. It is forbidden to open
 the live DB and enter normal operation while an unfinished restore journal
 exists.
 
-No journal -> normal startup.
+When the journal is absent, startup checks the current environment's private
+`restore/staging` before admitting work. A successful preview keeps a locked
+local ownership receipt bound to its fresh directory and validated manifest.
+Commit transfers ownership to the durable `PREPARED` journal. Cancellation
+releases the receipt after attempting to remove the preview.
+
+Startup readers share OS journal access for this environment. A publisher or
+journal recovery needs exclusive journal access and exclusive LIVE access.
+Normal production startup acquires shared LIVE access before releasing journal
+access and retains it through database open and normal use. Multiple admitted
+processes can coexist. Restore in an admitted process temporarily releases its
+own shared access under the journal lock. Another admitted process prevents the
+restore from starting. The original shared admission is restored before the
+journal lock is released, including after a refused upgrade or recomposition.
+Normal engine-group teardown releases its admission even if the OS process
+continues. Process exit releases any remaining handles. A process that cannot establish journal or
+LIVE access stays in maintenance. These private locks stay outside swapped roots.
+
+Startup may discard a released, unjournaled preview without opening LIVE.
+It verifies that the stage has exactly one receipt, takes its lock, checks for
+journal evidence again, and validates the manifest digest. Competing receipts,
+including entries with uncertain types, leave the stage intact. Startup checks
+the journal again after both successful and deferred cleanup. A newly observed
+journal requires exclusive recovery or blocks LIVE admission.
+
+The primary, backup and clear marker are looked up by fixed OS pathname with
+no-follow type checks. An occupied slot with an invalid type blocks startup.
+Only a missing primary allows fallback to the backup. Ordinary scratch files
+defer orphan cleanup. A scratch directory cannot establish journal absence.
+An obstructed cleanup of an already valid committed journal remains retryable.
+
+Only listed staged files and their directories may be removed. Windows opens
+the child relative to its verified physical parent and requests disposition on
+that child handle. Linux and Android traverse known ancestors with search-only,
+no-follow descriptors. They serialize orphan sweeps on the environment's
+private restore directory. Normal engine-group teardown closes the sweep lock
+and all native descriptors held across asynchronous entry removal, including
+when the host process continues. The sweeper binds the candidate, then uses
+the kernel's no-replace rename to move the public entry into a fresh owner-only
+directory beside it. This requires the same filesystem operation for capture
+and return, including on Android 10 where libc lacks the wrapper. For a regular
+file it compares the captured entry with a private hard link to the bound file.
+For a directory it compares the captured directory with its open descriptor.
+Only the matched private entry may be unlinked. A replacement is returned
+without overwriting its public name. If that name is occupied again, the
+new arrival and the captured object both survive. A private record ties the
+transfer directory to its environment-relative source. After interruption a
+sweep returns any pending entry to its original physical parent before
+rechecking preview ownership. When an earlier hard-link return left two names
+for one inode, recovery checks their identity without following either leaf
+and removes the redundant private name. Unresolved transfers retain the affected
+preview.
+A platform or filesystem that cannot establish the binding leaves the entry
+for retry. Filesystem links, Windows reparse points, unexpected entries and unmarked
+legacy directories are retained. The composition root resolves OS aliases at
+the application-support boundary. Exports, rollback copies, other environments
+and external packages are outside the cleanup scope. The manifest and receipt
+survive partial cleanup so startup can retry remaining files. An ordinary
+cleanup I/O failure leaves LIVE available once journal absence is established.
+Uncertain journal identity blocks startup. A successful no-journal check
+records no recovered journal state or formal restore success.
 
 Valid journal:
 
@@ -1484,7 +1544,20 @@ The B0-V0 acceptance suite must cover:
 38. archive size admission distinguishes `manifest.json` (bounded only by
     `manifestEntryMaxBytes`, declared and streamed) from
     `database/shiroha.db` / `files/library/<fileId>` (ZIP declared size and
-    streamed actual size must each equal manifest `sizeBytes`).
+    streamed actual size must each equal manifest `sizeBytes`);
+39. startup after a completed preview and pre-commit exit reclaims only the
+    released preview, preserves active, unowned and journal-dependent material,
+    retries partial cleanup, and leaves LIVE DB, originals and content assets intact.
+    This includes concurrent startup readers, publication during successful or
+    deferred cleanup, a refused LIVE upgrade and its handback, occupied primary
+    slots with an older backup, duplicate stage receipts and a namespace change
+    after the OS deletion handle or directory descriptor has been bound.
+    Linux exercises search-only ancestors under an unprivileged UID, a
+    replacement leaf link, an occupied return name, and process exit while a file
+    or directory is held. It covers a previously published hard-link return, a
+    distinct symbolic link to the captured file, an occupied empty directory,
+    and engine-group exit during the receipt scan or entry transfer while its
+    host process remains alive.
 
 ## 20. Contract authorities
 

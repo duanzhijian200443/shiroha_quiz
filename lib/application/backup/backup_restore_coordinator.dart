@@ -284,7 +284,13 @@ final class BackupRestoreCoordinator {
             module: 'Backup',
             data: <String, Object?>{
               'stage': 'startup_recovery',
-              'status': result.blocked ? 'blocked' : 'recovered',
+              'status': result.blocked
+                  ? 'blocked'
+                  : result.failure != null
+                      ? 'deferred'
+                      : result.recoveredJournalState == null
+                          ? 'checked'
+                          : 'recovered',
               'failureCode': result.failure?.name,
             },
           );
