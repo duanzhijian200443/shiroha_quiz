@@ -283,8 +283,11 @@ void main() {
       }
     });
 
-    test('DOCX round-trips through DocxDocumentAdapter', () async {
-      await seedManagedFile(bytes: _buildMinimalDocxBytes());
+    test('DOCX with a long media name round-trips through DocxDocumentAdapter',
+        () async {
+      await seedManagedFile(
+        bytes: _buildMinimalDocxBytes(mediaName: '${'a' * 251}.png'),
+      );
       final file = libraryFile(displayName: 'doc.docx');
 
       final plan =
@@ -301,6 +304,9 @@ void main() {
         'formal docx paragraph',
       );
       expect(document.parts[1], isA<SourceTablePart>());
+      expect((document.parts.last as SourceAssetPart).asset.assetId,
+          'asset_000001');
+      expect(document.issues, isEmpty);
       final strings = _publicStrings(document);
       expect(
         strings.any((value) => value.contains('shiroha_docx_')),
@@ -308,43 +314,35 @@ void main() {
       );
     });
 
-    test('DOCX generation leaves no producer temp dirs behind', () async {
-      final before = Directory.systemTemp
-          .listSync()
-          .whereType<Directory>()
-          .map((dir) => dir.path)
-          .toSet();
+    test('DOCX projection failure releases the extracted images', () async {
+      final imageRoot =
+          await Directory(p.join(tempDir.path, 'images')).create();
       await seedManagedFile(bytes: _buildMinimalDocxBytes());
       final file = libraryFile(displayName: 'doc.docx');
 
       final plan =
           await resolvePlan(file, ParsedArtifactRouteSelection.docxText);
-      final document = await adapter.generate(
-        file: file,
-        artifactId: 'artifact-docx',
-        plan: plan,
+      await expectLater(
+        IOOverrides.runZoned(
+          () => adapter.generate(file: file, artifactId: '', plan: plan),
+          getSystemTempDirectory: () => imageRoot,
+        ),
+        throwsA(isA<ParsedArtifactGenerationException>().having(
+          (error) => error.failure,
+          'failure',
+          ParsedArtifactGenerationFailure.parseFailed,
+        )),
       );
-      expect(document.documentRef.sourceId, 'artifact-docx');
-
-      final after = Directory.systemTemp
-          .listSync()
-          .whereType<Directory>()
-          .map((dir) => dir.path)
-          .toSet();
-      final newProducerDirs = after
-          .difference(before)
-          .where((path) => p.basename(path).startsWith('shiroha_docx_'))
-          .toList();
-      expect(newProducerDirs, isEmpty);
+      expect(imageRoot.listSync(), isEmpty);
     });
 
     test('concurrent same-name DOCX generations stay isolated and leak-free',
         () async {
-      final before = Directory.systemTemp
-          .listSync()
-          .whereType<Directory>()
-          .map((dir) => dir.path)
-          .toSet();
+      final imageRoot =
+          await Directory(p.join(tempDir.path, 'images')).create();
+      final otherOwner = await imageRoot.createTemp('shiroha_docx_doc.docx_');
+      final sentinel = File(p.join(otherOwner.path, 'keep'));
+      await sentinel.writeAsBytes([1, 2, 3]);
       await seedManagedFile(
         bytes: _buildMinimalDocxBytes(),
         storageKey: 'library/file-1',
@@ -364,41 +362,42 @@ void main() {
         storageKey: 'library/file-2',
       );
 
-      final results = await Future.wait(<Future<SourceDocument>>[
-        adapter.generate(
-          file: first,
-          artifactId: 'artifact-docx-1',
-          plan: ParsedArtifactGenerationPlan(
-            parserRoute: 'docx_text',
-            parserVersion: 'docx_document_adapter.source_adapter.v1',
-            optionsSchemaVersion: 1,
+      final results = await IOOverrides.runZoned(
+        () => Future.wait(<Future<SourceDocument>>[
+          adapter.generate(
+            file: first,
+            artifactId: 'artifact-docx-1',
+            plan: ParsedArtifactGenerationPlan(
+              parserRoute: 'docx_text',
+              parserVersion: 'docx_document_adapter.source_adapter.v1',
+              optionsSchemaVersion: 1,
+            ),
           ),
-        ),
-        adapter.generate(
-          file: second,
-          artifactId: 'artifact-docx-2',
-          plan: ParsedArtifactGenerationPlan(
-            parserRoute: 'docx_text',
-            parserVersion: 'docx_document_adapter.source_adapter.v1',
-            optionsSchemaVersion: 1,
+          adapter.generate(
+            file: second,
+            artifactId: 'artifact-docx-2',
+            plan: ParsedArtifactGenerationPlan(
+              parserRoute: 'docx_text',
+              parserVersion: 'docx_document_adapter.source_adapter.v1',
+              optionsSchemaVersion: 1,
+            ),
           ),
-        ),
-      ]);
+        ]),
+        getSystemTempDirectory: () => imageRoot,
+      );
 
       expect(
         results.map((document) => document.documentRef.sourceId).toList(),
         <String>['artifact-docx-1', 'artifact-docx-2'],
       );
-      final after = Directory.systemTemp
-          .listSync()
-          .whereType<Directory>()
-          .map((dir) => dir.path)
-          .toSet();
-      final newProducerDirs = after
-          .difference(before)
-          .where((path) => p.basename(path).startsWith('shiroha_docx_'))
-          .toList();
-      expect(newProducerDirs, isEmpty);
+      for (final document in results) {
+        expect((document.parts.last as SourceAssetPart).asset.assetId,
+            'asset_000001');
+        expect(document.issues, isEmpty);
+      }
+      expect(
+          imageRoot.listSync().map((entry) => entry.path), [otherOwner.path]);
+      expect(await sentinel.readAsBytes(), [1, 2, 3]);
     });
 
     test('PDF text round-trips through the shared extractor', () async {
@@ -651,7 +650,7 @@ Iterable<String> _publicStrings(SourceDocument document) sync* {
   }
 }
 
-List<int> _buildMinimalDocxBytes() {
+List<int> _buildMinimalDocxBytes({String mediaName = 'image.png'}) {
   const documentXml = '''<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
 <w:p><w:r><w:t>formal docx paragraph</w:t></w:r></w:p>
@@ -666,6 +665,7 @@ List<int> _buildMinimalDocxBytes() {
   archive.addFile(
     ArchiveFile('word/document.xml', documentBytes.length, documentBytes),
   );
+  archive.addFile(ArchiveFile('word/media/$mediaName', 3, [2, 4, 6]));
   return ZipEncoder().encode(archive)!;
 }
 

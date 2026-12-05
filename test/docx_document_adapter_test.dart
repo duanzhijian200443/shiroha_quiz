@@ -70,6 +70,7 @@ void main() {
       filePath: file.path,
       sourceName: 'test_basic.docx',
     );
+    addTearDown(parsed.releaseImages);
 
     expect(parsed.fallbackUsed, false);
     expect(parsed.parts.length, 4);

@@ -45,10 +45,6 @@ final class DeterministicParsedArtifactGenerationAdapter
   static const ParsedSourceDocumentAdapter _sourceDocumentAdapter =
       ParsedSourceDocumentAdapter();
 
-  /// Monotonic same-process marker that keeps DOCX producer temp cleanup
-  /// strictly scoped to the generating call.
-  static int _docxTempCallCounter = 0;
-
   @override
   Future<ParsedArtifactGenerationPlan> resolvePlan({
     required LibraryFile file,
@@ -176,22 +172,14 @@ final class DeterministicParsedArtifactGenerationAdapter
     String artifactId,
   ) async {
     final managed = await _resolveManagedFile(file);
-    // The DOCX producer embeds sourceName into its system-temp directory
-    // name. A unique per-call marker keeps cleanup scoped to this call, so
-    // two concurrent DOCX generations can never delete each other's temp
-    // directories. The marker only affects internal producer metadata and is
-    // redacted by the safe SourceDocument projection.
-    final uniqueSourceName = '${file.displayName}.gen${_docxTempCallCounter++}';
+    final parsed = await DocxDocumentAdapter.parse(
+      filePath: managed.path,
+      sourceName: file.displayName,
+    );
     try {
-      final parsed = await DocxDocumentAdapter.parse(
-        filePath: managed.path,
-        sourceName: uniqueSourceName,
-      );
       return _convertParsed(parsed, file, artifactId);
     } finally {
-      await _cleanupProducerTempDirs(
-        'shiroha_docx_${_safeTempBase(uniqueSourceName)}_',
-      );
+      await parsed.releaseImages();
     }
   }
 
@@ -252,34 +240,6 @@ final class DeterministicParsedArtifactGenerationAdapter
       );
     }
   }
-
-  /// Deletes system-temp directories created by the DOCX producer for the
-  /// current call. The prefix is unique per call; cleanup is best-effort and
-  /// never changes the parse outcome or surfaces a path.
-  Future<void> _cleanupProducerTempDirs(String uniquePrefix) async {
-    try {
-      final tempRoot = Directory.systemTemp.absolute.path;
-      for (final dir in Directory.systemTemp
-          .listSync(followLinks: false)
-          .whereType<Directory>()) {
-        if (dir.parent.absolute.path != tempRoot) continue;
-        final basename = dir.path.split(Platform.pathSeparator).last;
-        if (!basename.startsWith(uniquePrefix)) continue;
-        try {
-          await dir.delete(recursive: true);
-        } catch (_) {
-          // Best-effort; an orphaned producer temp dir never changes the
-          // primary outcome.
-        }
-      }
-    } catch (_) {
-      // Cleanup failure is never surfaced.
-    }
-  }
-}
-
-String _safeTempBase(String sourceName) {
-  return sourceName.replaceAll(RegExp(r'[^\w.-]'), '_');
 }
 
 /// Splits one extracted PDF text into ordered natural text parts.

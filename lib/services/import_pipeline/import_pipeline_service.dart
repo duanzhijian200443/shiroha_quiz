@@ -232,6 +232,7 @@ class ImportPipelineService {
               final parsedDoc = await DocxDocumentAdapter.parse(
                 filePath: filePath,
                 sourceName: sourceName,
+                extractImages: false,
               );
               final rawText = parsedDoc.toPlainTextForParsing(
                 includeImages: false,
