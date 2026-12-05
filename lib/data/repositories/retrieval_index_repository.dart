@@ -14,12 +14,13 @@ import '../../application/retrieval/strict_lexical_index.dart';
 import '../../application/backup/backup_restore_gate.dart';
 import '../../core/database/database_helper.dart';
 import '../../core/database/sqflite_runtime.dart';
+import '../../core/database/sqlite_change_revision.dart';
 import '../../domain/retrieval/retrieval_chunk.dart';
 import '../../domain/source/source_ref.dart';
 
 final class SqliteRetrievalIndexRepository
     implements
-        RetrievalIndexPort,
+        AssistantLexicalIndexPort,
         RetrievalIndexEvidencePort,
         StrictLexicalIndexPort {
   SqliteRetrievalIndexRepository({DatabaseHelper? databaseHelper})
@@ -43,6 +44,19 @@ final class SqliteRetrievalIndexRepository
 
   @override
   Future<RetrievalBuildEffect> ensureBuildWithEvidence(
+          {required RetrievalArtifactSnapshot snapshot,
+          required String chunkerVersion,
+          required String lexicalProjectionVersion,
+          required List<RetrievalChunk> chunks}) =>
+      ensureVisibleBuild(
+              snapshot: snapshot,
+              chunkerVersion: chunkerVersion,
+              lexicalProjectionVersion: lexicalProjectionVersion,
+              chunks: chunks)
+          .then((build) => build.effect);
+
+  @override
+  Future<RetrievalBuildReceipt> ensureVisibleBuild(
       {required RetrievalArtifactSnapshot snapshot,
       required String chunkerVersion,
       required String lexicalProjectionVersion,
@@ -61,7 +75,7 @@ final class SqliteRetrievalIndexRepository
     return result;
   }
 
-  Future<RetrievalBuildEffect> _ensure(
+  Future<RetrievalBuildReceipt> _ensure(
       RetrievalArtifactSnapshot snapshot,
       String chunkerVersion,
       String lexicalProjectionVersion,
@@ -137,9 +151,12 @@ final class SqliteRetrievalIndexRepository
           conflictAlgorithm: ConflictAlgorithm.replace);
       return true;
     });
-    return changed
-        ? RetrievalBuildEffect.derivedCache
-        : RetrievalBuildEffect.unchanged;
+    return (
+      buildId: buildId,
+      effect: changed
+          ? RetrievalBuildEffect.derivedCache
+          : RetrievalBuildEffect.unchanged
+    );
   }
 
   Future<void> _clearBuildsForReplacement(
@@ -180,16 +197,19 @@ final class SqliteRetrievalIndexRepository
       required String matchExpression,
       required int limit,
       required int maxHitBytes,
-      required int maxResultBytes}) async {
+      required int maxResultBytes,
+      AssistantLexicalRetry? assistantRetry}) async {
     if (snapshots.isEmpty) {
       return RetrievalIndexSearchResult(
           hits: const <RetrievalHit>[], sourceChangedFileIds: const <String>[]);
     }
+    final files = List<RetrievalArtifactSnapshot>.unmodifiable(snapshots);
     final db = await _databaseHelper.database;
-    return db.transaction((txn) async {
+    (int, int)? strictMissRevision;
+    final strict = await db.transaction((txn) async {
       final validSnapshots = <RetrievalArtifactSnapshot>[];
       final changedFileIds = <String>[];
-      for (final snapshot in snapshots) {
+      for (final snapshot in files) {
         final current = await txn.query('parsed_artifacts',
             columns: <String>['artifact_id', 'revision', 'payload_sha256'],
             where: 'file_id = ?',
@@ -210,25 +230,56 @@ final class SqliteRetrievalIndexRepository
       }
       final rows =
           await _rankedRows(txn, validSnapshots, matchExpression, limit);
-      final hits = <RetrievalHit>[];
-      final snapshotByFile = <String, RetrievalArtifactSnapshot>{
-        for (final snapshot in validSnapshots) snapshot.fileId: snapshot
-      };
-      var bytes = 0;
-      for (final row in rows) {
-        final content = row['safe_content']! as String;
-        final contentBytes = utf8.encode(content);
-        final bounded = contentBytes.length <= maxHitBytes
-            ? content
-            : utf8.decode(contentBytes.take(maxHitBytes).toList(),
-                allowMalformed: true);
-        if (bytes + utf8.encode(bounded).length > maxResultBytes) break;
-        bytes += utf8.encode(bounded).length;
-        hits.add(_hitFromRow(row, bounded, snapshotByFile));
+      if (rows.isEmpty &&
+          changedFileIds.isEmpty &&
+          assistantRetry != null &&
+          DatabaseHelper.runtimeProfile !=
+              DatabaseRuntimeProfile.explicitReadOnly) {
+        final drift = await _retryBuildDrift(txn, files, assistantRetry);
+        if (drift != null) return drift;
+        // All actually visible build IDs equal the retained ensure receipts,
+        // in this exact read snapshot. A clipped prefix never reaches here.
+        strictMissRevision = await readSqliteChangeRevision(txn);
       }
       return RetrievalIndexSearchResult(
-          hits: hits, sourceChangedFileIds: changedFileIds);
+          hits: _boundedHits(rows, validSnapshots, maxHitBytes, maxResultBytes),
+          sourceChangedFileIds: changedFileIds);
     });
+    if (strictMissRevision == null || assistantRetry == null) return strict;
+
+    // Validation loads the latest user, attachments, Project and recipient
+    // through Application services on this same connection.
+    final access = assistantRetry.access;
+    access.checkActive();
+    try {
+      if (!await access.validateGrant()) {
+        throw const RetrievalException(RetrievalFailure.accessDenied);
+      }
+    } catch (_) {
+      throw const RetrievalException(RetrievalFailure.accessDenied);
+    }
+    access.checkActive();
+    if (!db.isOpen || !identical(db, _databaseHelper.alreadyOpenDatabase)) {
+      throw const RetrievalException(RetrievalFailure.temporarilyUnavailable);
+    }
+    final result = await db.transaction((txn) async {
+      access.checkActive();
+      final drift = await _retryBuildDrift(txn, files, assistantRetry);
+      if (drift != null) return drift;
+      final current = await readSqliteChangeRevision(txn);
+      access.checkActive();
+      // A queued writer may have revoked the grant after validation. Even an
+      // unrelated write conservatively suppresses the retry for this request.
+      if (current != strictMissRevision) return strict;
+      final rows =
+          await _rankedRows(txn, files, assistantRetry.expression, limit);
+      access.checkActive();
+      return RetrievalIndexSearchResult(
+          hits: _boundedHits(rows, files, maxHitBytes, maxResultBytes),
+          sourceChangedFileIds: const []);
+    }, exclusive: true);
+    access.checkActive();
+    return result;
   }
 
   @override
@@ -356,6 +407,54 @@ final class SqliteRetrievalIndexRepository
       );
     });
   }
+}
+
+Future<RetrievalIndexSearchResult?> _retryBuildDrift(Transaction txn,
+    List<RetrievalArtifactSnapshot> files, AssistantLexicalRetry retry) async {
+  final fileIds = files.map((file) => file.fileId).toSet();
+  if (fileIds.length != files.length ||
+      fileIds.length != retry.verifiedBuildIds.length ||
+      !fileIds.containsAll(retry.verifiedBuildIds.keys)) {
+    throw const RetrievalException(RetrievalFailure.sourceChanged);
+  }
+  final changed = <String>[];
+  final unavailable = <String>[];
+  for (final file in files) {
+    final head = await _currentBuild(txn, file, retry.chunkerVersion,
+        RetrievalService.lexicalProjectionVersion);
+    if (head == null) {
+      changed.add(file.fileId);
+    } else if (head['build_id'] != retry.verifiedBuildIds[file.fileId]) {
+      unavailable.add(file.fileId);
+    }
+  }
+  if (changed.isEmpty && unavailable.isEmpty) return null;
+  return RetrievalIndexSearchResult(
+      hits: const [],
+      sourceChangedFileIds: changed,
+      unavailableIndexFileIds: unavailable);
+}
+
+List<RetrievalHit> _boundedHits(
+    List<Map<String, Object?>> rows,
+    List<RetrievalArtifactSnapshot> files,
+    int maxHitBytes,
+    int maxResultBytes) {
+  final hits = <RetrievalHit>[];
+  final snapshotByFile = {for (final s in files) s.fileId: s};
+  var bytes = 0;
+  for (final row in rows) {
+    final content = row['safe_content']! as String;
+    final contentBytes = utf8.encode(content);
+    final bounded = contentBytes.length <= maxHitBytes
+        ? content
+        : utf8.decode(contentBytes.take(maxHitBytes).toList(),
+            allowMalformed: true);
+    if (bytes + utf8.encode(bounded).length > maxResultBytes) break;
+    bytes += utf8.encode(bounded).length;
+    hits.add(_hitFromRow(row, bounded, snapshotByFile));
+  }
+  return hits;
 }
 
 bool _chunksBelongTo(

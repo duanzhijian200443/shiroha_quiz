@@ -1317,6 +1317,9 @@ void main() {
       databaseFactory = databaseFactoryFfi;
       await DatabaseHelper.resetRuntimeProfileForTesting();
       final tempDir = await Directory.systemTemp.createTemp('rag_agent_e2e_');
+      DatabaseHelper.configureRuntimeProfile(
+          DatabaseRuntimeProfile.explicitFile,
+          databasePath: tempDir.path);
       addTearDown(() async {
         await DatabaseHelper.resetRuntimeProfileForTesting();
         if (await tempDir.exists()) await tempDir.delete(recursive: true);
@@ -1341,7 +1344,8 @@ void main() {
         index: SqliteRetrievalIndexRepository(),
         chunker: const DeterministicSourceChunker(),
       );
-      const documents = {'A': '红茶\n\n绿茶', 'B': '白茶\n\n乌龙\n\n清水\n\n岩石'};
+      const dew = '清晨叶片上的水珠来自水汽凝结。';
+      const documents = {'A': '红茶\n\n绿茶', 'B': '白茶\n\n乌龙\n\n清水\n\n岩石\n\n$dew'};
       for (final entry in documents.entries) {
         final name = '${entry.key}.txt';
         final original = File(p.join(tempDir.path, name));
@@ -1362,6 +1366,7 @@ void main() {
       }
 
       final rounds = <({bool offered, List<Map<String, dynamic>> outputs})>[];
+      var query = '红茶';
       Future<http.Response> answer(http.Request request) async {
         final wire = jsonDecode(request.body) as Map<String, dynamic>;
         expect(request.url.path, '/v1/responses');
@@ -1380,8 +1385,11 @@ void main() {
         rounds.add((offered: tools.isNotEmpty, outputs: outputs));
         // Request the tool even if the model was never offered it.
         final event = outputs.isEmpty
-            ? _toolEvent('rag-1', AgentRetrievalToolCatalog.toolName,
-                '{"query":"红茶","file_ids":["A","B"]}')
+            ? _toolEvent(
+                'rag-1',
+                AgentRetrievalToolCatalog.toolName,
+                jsonEncode(
+                    {'query': query, 'file_ids': documents.keys.toList()}))
             : _sseEvent('response.output_text.delta', {'delta': 'OK'});
         return http.Response.bytes(
             utf8.encode(event +
@@ -1391,12 +1399,17 @@ void main() {
             200);
       }
 
+      final store = SqliteAgentConfigStore();
       final harness = _Harness(
+        conversationOverride: SqliteConversationRepository(),
+        configOverride: store,
+        admitFileHistory: store.admitFileHistory,
         agentSurface: const ModuleComposer()
             .compose([retrievalModule(retrieval)]).agentSurface,
         primaryProviderFactory: (config) => DeepSeekResponsesProvider(
             profile: config.profile, clientFactory: () => MockClient(answer)),
       );
+      await store.writeAgentConfig(harness.configStore.encoded!);
 
       for (final (granted, effect) in [
         (false, CapabilityEffect.none),
@@ -1469,6 +1482,26 @@ void main() {
           }
         });
       }
+      // Exercise the Runtime grant and release over the same SQLite connection
+      // as the two searches, with a fixture profile and in-process transport.
+      query = '为什么清晨的叶片上会有水珠？';
+      final strict = await retrieval.retrieve(
+          scope: RetrievalFilesScope(documents.keys), query: query);
+      expect(strict.rankedHits, isEmpty);
+      rounds.clear();
+      final (cid, mid) = await harness.seedUser('read the attachments',
+          fileIds: documents.keys.toList());
+      final session = harness.runtime.startTurnWithRetrieval(
+          conversationId: cid,
+          userMessageId: mid,
+          approval: RetrievalEgressApproval(documents.keys));
+      expect(await session.result.timeout(const Duration(seconds: 8)),
+          isA<AgentTurnSuccess>());
+      expect(rounds, hasLength(2));
+      final hits = rounds.last.outputs.single['result']['hits'] as List;
+      expect(hits.first['content'], dew);
+      expect(session.transcript!.toolGroups.single.receipt.knownEffect,
+          CapabilityEffect.none);
       expect(harness.dispatcher.calls, isEmpty);
       for (final id in documents.keys) {
         expect((await artifactRepository.findCurrentByFileId(id))!.revision, 1);

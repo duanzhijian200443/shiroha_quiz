@@ -136,6 +136,45 @@ void main() {
         await _ensure(repo, snapshot, chunks), RetrievalBuildEffect.unchanged);
   });
 
+  test(
+      'a raw strict candidate clipped by byte caps cannot start an assistant retry',
+      () async {
+    final probe = _observeRuntime();
+    final db = await openSyntheticRetrievalDatabase();
+    addTearDown(db.close);
+    final repo = SqliteRetrievalIndexRepository();
+    final file = syntheticRetrievalSnapshot();
+    final built = await repo.ensureVisibleBuild(
+        snapshot: file,
+        chunkerVersion: 'rag1.chunk.v1',
+        lexicalProjectionVersion: 'rag1.lexical.v1',
+        chunks: syntheticRetrievalChunks(paragraphs: 2));
+    var matches = 0, grants = 0;
+    probe.inspectQuery = (sql) {
+      if (sql.contains('retrieval_chunks_fts MATCH ?')) matches++;
+    };
+    final result = await repo.search(
+        snapshots: [file],
+        matchExpression: '"quadratic"',
+        limit: 1,
+        maxHitBytes: 6000,
+        maxResultBytes: 0,
+        assistantRetry: (
+          access: AssistantLexicalRetryAccess(
+              validateGrant: () async {
+                grants++;
+                return true;
+              },
+              isActive: () => true),
+          expression: '"heading"',
+          chunkerVersion: 'rag1.chunk.v1',
+          verifiedBuildIds: {file.fileId: built.buildId}
+        ));
+    expect(result.hits, isEmpty);
+    expect(grants, 0);
+    expect(matches, 1);
+  });
+
   test('zero-token chunk has an indexed row and reuses its build', () async {
     final db = await openSyntheticRetrievalDatabase();
     addTearDown(db.close);

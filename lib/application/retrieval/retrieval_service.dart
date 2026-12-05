@@ -34,7 +34,8 @@ final class RetrievalService {
       int limit = 8,
       RetrievalStrategy strategy = RetrievalStrategy.lexicalV1,
       RetrievalExecutionEvidence? executionEvidence,
-      Future<void> Function()? validateAccess}) async {
+      Future<void> Function()? validateAccess,
+      AssistantLexicalRetryAccess? assistantRetryAccess}) async {
     if (query.trim().isEmpty ||
         query.runes.length > maxQueryScalars ||
         limit < 1 ||
@@ -46,6 +47,14 @@ final class RetrievalService {
     if (expression.isEmpty) {
       throw const RetrievalException(RetrievalFailure.invalidRequest);
     }
+    final retryExpression =
+        assistantRetryAccess == null ? null : _assistantRetryExpression(query);
+    final index = _index;
+    final retryIndex =
+        retryExpression != null && index is AssistantLexicalIndexPort
+            ? index
+            : null;
+    final verifiedBuildIds = <String, String>{};
     final rawIds = await _scopeResolver.resolveFileIds(scope);
     final fileIds = <String>{...rawIds}.toList()..sort();
     if (fileIds.isEmpty) {
@@ -69,8 +78,15 @@ final class RetrievalService {
             document: loaded.sourceDocument);
         await validateAccess?.call();
         executionEvidence?.buildEntered();
-        final index = _index;
-        if (index is RetrievalIndexEvidencePort) {
+        if (retryIndex != null) {
+          final build = await retryIndex.ensureVisibleBuild(
+              snapshot: loaded.identity,
+              chunkerVersion: _chunker.version,
+              lexicalProjectionVersion: lexicalProjectionVersion,
+              chunks: projection.chunks);
+          executionEvidence?.buildCompleted(build.effect);
+          verifiedBuildIds[fileId] = build.buildId;
+        } else if (index is RetrievalIndexEvidencePort) {
           final effect = await (index as RetrievalIndexEvidencePort)
               .ensureBuildWithEvidence(
                   snapshot: loaded.identity,
@@ -140,16 +156,36 @@ final class RetrievalService {
           rankedHits: const [],
           perFileIssues: issues);
     }
-    final searchResult = await _index.search(
-        snapshots: snapshots,
-        matchExpression: expression,
-        limit: limit,
-        maxHitBytes: maxHitBytes,
-        maxResultBytes: maxResultBytes);
+    final searchResult = retryIndex != null &&
+            snapshots.length == fileIds.length &&
+            issues.every((i) =>
+                i.code == RetrievalFileIssueCode.unsupportedContentExcluded)
+        ? await retryIndex.search(
+            snapshots: snapshots,
+            matchExpression: expression,
+            limit: limit,
+            maxHitBytes: maxHitBytes,
+            maxResultBytes: maxResultBytes,
+            assistantRetry: (
+                access: assistantRetryAccess!,
+                expression: retryExpression!,
+                chunkerVersion: _chunker.version,
+                verifiedBuildIds: Map.unmodifiable(verifiedBuildIds)
+              ))
+        : await index.search(
+            snapshots: snapshots,
+            matchExpression: expression,
+            limit: limit,
+            maxHitBytes: maxHitBytes,
+            maxResultBytes: maxResultBytes);
     await validateAccess?.call();
     for (final fileId in searchResult.sourceChangedFileIds) {
       issues.add(RetrievalFileIssue(
           fileId: fileId, code: RetrievalFileIssueCode.sourceChanged));
+    }
+    for (final fileId in searchResult.unavailableIndexFileIds) {
+      issues.add(RetrievalFileIssue(
+          fileId: fileId, code: RetrievalFileIssueCode.indexBuildFailed));
     }
     return RetrievalResult(
         frozenScopeSnapshot: RetrievalScopeSnapshot(snapshots),
@@ -163,28 +199,46 @@ final class RetrievalService {
   Future<void> removeIndex(String fileId) => _index.removeIndex(fileId);
 }
 
+// Interleave distinct CJK bigrams into two disjoint OR groups. A row needs
+// evidence from both groups. Each term appears once, within the strict query's
+// token budget. Latin terms already formed independent strict OR alternatives.
+String? _assistantRetryExpression(String query) {
+  final bigrams = <String>{};
+  for (final match in _cjkRuns.allMatches(query)) {
+    final run = match.group(0)!;
+    if (run.length > 1) bigrams.addAll(_cjkTerms(run));
+  }
+  if (bigrams.length < 3) return null;
+  final groups = [<String>[], <String>[]];
+  for (final (i, term) in bigrams.indexed) {
+    groups[i % 2].add('"$term"');
+  }
+  return groups.map((g) => '(${g.join(' OR ')})').join(' AND ');
+}
+
+final _cjkRuns = RegExp(r'[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+');
+
+Iterable<String> _cjkTerms(String run) sync* {
+  // All admitted CJK ranges consist of BMP scalars.
+  if (run.length == 1) yield run;
+  for (var i = 1; i < run.length; i++) {
+    yield run.substring(i - 1, i + 1);
+  }
+}
+
 String buildLexicalMatchExpression(String query) {
   final words = RegExp(r'[A-Za-z0-9]+(?:[_-][A-Za-z0-9]+)*')
       .allMatches(query)
       .map((m) => m.group(0)!.toLowerCase())
       .toList();
-  final cjkRuns = RegExp(r'[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+')
-      .allMatches(query)
-      .map((m) => m.group(0)!)
-      .toList();
+  final cjkRuns = _cjkRuns.allMatches(query).map((m) => m.group(0)!);
   final groups = <String>[];
   var tokenCount = words.length;
   for (final word in words) {
     groups.add('"${word.replaceAll('"', '""')}"');
   }
   for (final run in cjkRuns) {
-    final chars = run.runes.toList();
-    final terms = chars.length == 1
-        ? <String>[run]
-        : <String>[
-            for (var i = 0; i < chars.length - 1; i++)
-              String.fromCharCodes(chars.sublist(i, i + 2))
-          ];
+    final terms = _cjkTerms(run).toList();
     tokenCount += terms.length;
     groups.add('(${terms.map((term) => '"$term"').join(' AND ')})');
   }

@@ -51,7 +51,7 @@ CapabilityDefinition<RetrieveFileContentInput, RetrievalResult>
           release: (_, context) async =>
               retrievalContextPermits(context) &&
               await context.serializationAllowed!(),
-          handler: CapabilityHandler((input, _, confirmed) async {
+          handler: CapabilityHandler((input, context, confirmed) async {
             final evidence = RetrievalExecutionEvidence(
                 onDerivedCacheCommitted: () =>
                     confirmed.confirm(CapabilityEffect.derivedCache));
@@ -63,11 +63,20 @@ CapabilityDefinition<RetrieveFileContentInput, RetrievalResult>
                     ? CapabilityEffect.derivedCache
                     : null);
             try {
+              var interrupted = false;
+              context.cancellationSignal?.then((_) => interrupted = true);
               final result = await service.retrieve(
                   scope: RetrievalFilesScope(input.fileIds),
                   query: input.query,
                   limit: input.limit,
-                  executionEvidence: evidence);
+                  executionEvidence: evidence,
+                  assistantRetryAccess: AssistantLexicalRetryAccess(
+                    isActive: () => !interrupted && context.executionAllowed,
+                    validateGrant: () async =>
+                        retrievalContextPermits(context) &&
+                        (await context.authorizationCurrent?.call() ?? true) &&
+                        await context.serializationAllowed!(),
+                  ));
               return CapabilityEvidence(
                   output: result,
                   status: evidence.effectKnown

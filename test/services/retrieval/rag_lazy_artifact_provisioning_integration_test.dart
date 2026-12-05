@@ -34,6 +34,7 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'lexical_quality_baseline.dart';
 import 'lexical_quality_fixture.dart';
 import 'semantic_quality_baseline.dart';
+import 'assistant_lexical_cases.dart';
 
 const _hiddenFact = '今天的隐藏数字是 59271';
 
@@ -140,6 +141,14 @@ void main() {
       ingest: ingestMarkdown,
     );
   });
+
+  registerAssistantLexicalCases(
+    ingest: ingestMarkdown,
+    directory: () => tempDir,
+    service: () => retrievalService,
+    conversations: () => conversations,
+    semantic: () => semanticService(),
+  );
 
   test(
       'offline semantic fixture and lexical retrieval share the labeled F1 corpus',

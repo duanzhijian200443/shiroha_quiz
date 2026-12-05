@@ -256,6 +256,14 @@ settles; no SQL/schema/bounds change is introduced. A legacy index adapter that
 provides no transaction evidence yields unknown effect rather than fabricated
 none. Revoked release cannot erase a committed cache effect.
 
+The Built-in handler alone enables the bounded Chinese lexical retry on a
+verified raw strict miss. The trusted turn gate runs between SQLite
+transactions. A retry requires the original verified builds, continuous
+authorization through MATCH admission, and an active execution budget.
+Final release and cache receipts retain their existing owners. The wire
+arguments and the external file READ stay unchanged.
+[RAG-1 lexical query and admission](../../architecture/rag1-project-retrieval.md#4-scope-lexical-query-ranking-and-dtos)
+
 `AgentStudyToolProjection`, `AgentRetrievalToolProjection`,
 `AgentWriteProposalToolProjection` and `AgentStudyPlanToolProjection` own parsing
 and legacy encoding; catalogs retain all nine original schemas/descriptions.

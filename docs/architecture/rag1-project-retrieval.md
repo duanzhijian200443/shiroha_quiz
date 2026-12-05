@@ -97,6 +97,33 @@ grammar is never accepted. Ranking is BM25 best first with stable file,
 ordinal, and chunk identity tie breaks. `lexicalScore = -rawBm25`,
 `score = lexicalScore`, and `embeddingScore = null`.
 
+The Built-in Agent's granted `retrieve_file_content` capability explicitly
+enables one local lexical retry. Strict MATCH runs first. A retry requires
+zero raw ranked rows before output clipping, a verified current source and
+exact visible build for every selected file, and no per-file failure.
+Ordinary unsupported-part exclusion may coexist with a verified build.
+For at least three distinct CJK bigrams, put them in first-occurrence order
+into two alternating groups. Quote and OR each group, then AND the groups.
+A candidate must match a term in each group. Retain the existing projection,
+BM25 ordering, 200-scalar/32-token admission and all scope and result bounds.
+Existing strict candidates, including unrelated ones, end the search.
+
+The strict read transaction binds the original file set, F1 tuples, exact
+visible build IDs and SQLite connection revision on a raw miss. After it ends,
+Application revalidates the original live turn grant. A second short exclusive
+transaction rechecks every original tuple and visible head and the same
+connection's local/external change counters. A changed F1 tuple preserves
+`sourceChanged`. A withdrawn or replaced build yields `indexBuildFailed`.
+Other intervening writes, including unrelated ones, conservatively retain
+the empty strict result. Check cancellation and deadline after the last
+await before submitting the second MATCH. A rejected live grant withholds
+content. The existing final egress checks and any confirmed cache effect
+still apply. No further retry or corpus expansion follows.
+
+The default service call, external P6 and the complete-top-k RAG-2 fallback
+use the original strict expression only. File Library filename lookup is
+independent of this content capability.
+
 Application DTOs expose only safe file/artifact/source/chunk identities,
 content/kind, scores, locators, nearest heading, and safe provenance/display
 labels. They never expose absolute paths, storage keys, SQLite rowids, sidecar
@@ -132,7 +159,8 @@ RetrievalService, deterministic Chunker and SQLite Index, constructing only
 `RetrievalFilesScope` from explicitly approved current File/generation snapshots.
 Its read-current-only F1 adapter does not use Built-in lazy artifact provisioning.
 The optional `validateAccess` consumer checkpoint revalidates across source/index
-awaits; existing Built-in calls omit it and retain their per-turn Provider grant.
+awaits. The Built-in retry uses its per-turn Provider grant at the separate
+transaction boundary described above.
 External release additionally verifies current F1 payload/projection and exact
 File/Project Grant. Local Index identities and cache content alone never authorize
 external output. P6 projects a narrower whitelist with opaque Passage references

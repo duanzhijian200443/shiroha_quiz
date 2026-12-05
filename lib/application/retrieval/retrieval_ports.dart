@@ -57,15 +57,66 @@ final class RetrievalIndexSearchResult {
   RetrievalIndexSearchResult({
     required Iterable<RetrievalHit> hits,
     required Iterable<String> sourceChangedFileIds,
+    Iterable<String> unavailableIndexFileIds = const [],
   })  : hits = List<RetrievalHit>.unmodifiable(hits),
+        unavailableIndexFileIds = List.unmodifiable(unavailableIndexFileIds),
         sourceChangedFileIds = List<String>.unmodifiable(sourceChangedFileIds);
   final List<RetrievalHit> hits;
   final List<String> sourceChangedFileIds;
+  final List<String> unavailableIndexFileIds;
 }
 
 /// Optional transaction evidence supplied by an owning index adapter. A legacy
 /// adapter's successful void response cannot prove whether a build was written.
 enum RetrievalBuildEffect { unchanged, derivedCache }
+
+/// Trusted Application callbacks for the built-in turn's optional second MATCH.
+/// The live grant can read SQLite and must run outside either index transaction.
+final class AssistantLexicalRetryAccess {
+  const AssistantLexicalRetryAccess({
+    required this.validateGrant,
+    required this.isActive,
+  });
+  final Future<bool> Function() validateGrant;
+  final bool Function() isActive;
+
+  void checkActive() {
+    if (!isActive()) {
+      throw const RetrievalException(RetrievalFailure.accessDenied);
+    }
+  }
+}
+
+typedef RetrievalBuildReceipt = ({RetrievalBuildEffect effect, String buildId});
+
+typedef AssistantLexicalRetry = ({
+  AssistantLexicalRetryAccess access,
+  String expression,
+  String chunkerVersion,
+  Map<String, String> verifiedBuildIds,
+});
+
+/// Only an index that attests the exact verified builds and raw strict miss
+/// can admit the assistant retry. Other adapters retain ordinary strict search.
+abstract interface class AssistantLexicalIndexPort
+    implements RetrievalIndexPort {
+  Future<RetrievalBuildReceipt> ensureVisibleBuild({
+    required RetrievalArtifactSnapshot snapshot,
+    required String chunkerVersion,
+    required String lexicalProjectionVersion,
+    required List<RetrievalChunk> chunks,
+  });
+
+  @override
+  Future<RetrievalIndexSearchResult> search({
+    required List<RetrievalArtifactSnapshot> snapshots,
+    required String matchExpression,
+    required int limit,
+    required int maxHitBytes,
+    required int maxResultBytes,
+    AssistantLexicalRetry? assistantRetry,
+  });
+}
 
 abstract interface class RetrievalIndexEvidencePort {
   Future<RetrievalBuildEffect> ensureBuildWithEvidence({

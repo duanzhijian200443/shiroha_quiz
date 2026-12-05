@@ -2,7 +2,7 @@ import '../../application/agent/agent_config_service.dart';
 import '../../application/agent/agent_config.dart';
 import '../../application/ai_config/ai_config_ports.dart';
 import '../../core/database/database_helper.dart';
-import '../../core/database/sqflite_runtime.dart';
+import '../../core/database/sqlite_change_revision.dart';
 
 final class SqliteAgentConfigStore
     implements AgentConfigStorePort, AgentModelReferencePort {
@@ -21,24 +21,18 @@ final class SqliteAgentConfigStore
       Future<bool> Function() validate, bool Function() admit) async {
     final db = await _databaseHelper.database;
     for (var attempt = 0; attempt < 2; attempt++) {
-      final before = await db.transaction(_revision);
+      final before = await db.transaction(readSqliteChangeRevision);
       if (!await validate()) return false;
       if (!db.isOpen || !identical(db, await _databaseHelper.database)) {
         return false;
       }
       final admitted = await db.transaction((txn) async {
-        if (await _revision(txn) != before) return null;
+        if (await readSqliteChangeRevision(txn) != before) return null;
         return admit();
       }, exclusive: true);
       if (admitted != null) return admitted;
     }
     return false;
-  }
-
-  Future<(int, int)> _revision(Transaction txn) async {
-    final local = (await txn.rawQuery('SELECT total_changes() AS n')).single;
-    final external = (await txn.rawQuery('PRAGMA data_version')).single;
-    return (local['n'] as int, external['data_version'] as int);
   }
 
   @override
