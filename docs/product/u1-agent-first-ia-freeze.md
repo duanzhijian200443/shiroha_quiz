@@ -153,6 +153,14 @@ of the window. Folder membership, file operations and conversation semantics are
 unchanged. Other reading/settings pages retain their shared `contentMaxWidth`
 constraints; this increment does not establish app-wide or real-device acceptance.
 
+When folder or view loads overlap, only the latest request can update the File
+Library results, loading indicator or error. Its folder list, files and Learning
+Spaces appear together after a successful read. A refresh of the same folder or
+view keeps its previous file rows available, including when the refresh fails.
+A selection without a matching snapshot shows a loading indicator and, on
+failure, an error with a retry action. Its rows or empty state appear after a
+successful read.
+
 ## 5. Learning Space semantics
 
 ```text

@@ -168,12 +168,19 @@ class FileLibraryController extends ChangeNotifier {
   LibraryFileDeletionResult? lastDeletionResult;
   LibraryFileArtifactState? artifactState;
   LibraryFileArtifactState? artifactActionFailure;
+  FileLibraryView? _snapshotView;
+  String? _snapshotFolderId;
+  int _listRequest = 0;
   int _detailRequest = 0;
   int _metadataRefresh = 0;
   int _artifactRead = 0;
   bool isArtifactBusy = false;
   bool isLoading = false;
   String query = '';
+  String? listErrorMessage;
+  String? detailErrorMessage;
+
+  /// Feedback for file and folder actions.
   String? errorMessage;
   bool _disposed = false;
   final Map<String, Future<bool>> _pendingFileDeletions =
@@ -181,6 +188,10 @@ class FileLibraryController extends ChangeNotifier {
 
   bool isFileDeletionPending(String fileId) =>
       _pendingFileDeletions.containsKey(fileId);
+
+  bool get hasSnapshotForSelection => selectedFolderId != null
+      ? selectedFolderId == _snapshotFolderId
+      : _snapshotFolderId == null && view == _snapshotView;
 
   List<LibraryFileSummary> get visibleFiles {
     final normalized = query.trim().toLowerCase();
@@ -191,29 +202,45 @@ class FileLibraryController extends ChangeNotifier {
   }
 
   Future<void> load({FileLibraryView? nextView}) async {
+    if (_disposed) return;
+    final request = ++_listRequest;
     if (nextView != null) {
       view = nextView;
       selectedFolderId = null;
     }
+    final requestedView = view;
+    final folderId = selectedFolderId;
     isLoading = true;
+    listErrorMessage = null;
     errorMessage = null;
     notifyListeners();
+    if (!_isCurrentLoad(request)) return;
     try {
-      folders = await facade.listLibraryFolders();
-      final folderId = selectedFolderId;
-      files = folderId == null
-          ? await facade.listLibraryFiles(view: view)
+      final loadedFolders = await facade.listLibraryFolders();
+      if (!_isCurrentLoad(request)) return;
+      final loadedFiles = folderId == null
+          ? await facade.listLibraryFiles(view: requestedView)
           : await facade.listFilesInLibraryFolder(folderId);
-      spaces = await facade.listLearningSpaces();
+      if (!_isCurrentLoad(request)) return;
+      final loadedSpaces = await facade.listLearningSpaces();
+      if (!_isCurrentLoad(request)) return;
+      folders = loadedFolders;
+      files = loadedFiles;
+      spaces = loadedSpaces;
+      _snapshotFolderId = folderId;
+      _snapshotView = requestedView;
     } catch (_) {
-      errorMessage = '暂时无法读取文件库，请稍后重试';
-    } finally {
-      isLoading = false;
-      notifyListeners();
+      if (!_isCurrentLoad(request)) return;
+      listErrorMessage = '暂时无法读取文件库，请稍后重试';
     }
+    isLoading = false;
+    notifyListeners();
   }
 
+  bool _isCurrentLoad(int request) => !_disposed && request == _listRequest;
+
   Future<void> selectFolder(String folderId) async {
+    if (_disposed) return;
     selectedFolderId = folderId;
     await load();
   }
@@ -349,14 +376,14 @@ class FileLibraryController extends ChangeNotifier {
       final detail = await facade.getLibraryFileDetail(fileId);
       if (!isCurrentSelection(request)) return request;
       selectedDetail = detail;
-      errorMessage = detail == null ? '文件已不存在' : null;
+      detailErrorMessage = detail == null ? '文件已不存在' : null;
       if (detail != null) {
         await loadArtifactStatus(fileId);
         return request;
       }
     } catch (_) {
       if (!isCurrentSelection(request)) return request;
-      errorMessage = '暂时无法读取文件详情，请稍后重试';
+      detailErrorMessage = '暂时无法读取文件详情，请稍后重试';
     }
     notifyListeners();
     return request;
@@ -373,7 +400,7 @@ class FileLibraryController extends ChangeNotifier {
       ++_detailRequest;
       artifactState = null;
       artifactActionFailure = null;
-      errorMessage = '文件已不存在';
+      detailErrorMessage = '文件已不存在';
     }
     notifyListeners();
   }

@@ -254,9 +254,10 @@ class _FileLibraryContentState extends State<_FileLibraryContent> {
 
   @override
   Widget build(BuildContext context) {
-    if (controller.isLoading && controller.files.isEmpty) {
-      return const Center(child: CircularProgressIndicator());
-    }
+    final visibleFiles =
+        controller.hasSnapshotForSelection ? controller.visibleFiles : null;
+    final listError = controller.listErrorMessage;
+    final error = listError ?? controller.errorMessage;
     return Column(
       children: [
         Padding(
@@ -303,33 +304,39 @@ class _FileLibraryContentState extends State<_FileLibraryContent> {
             ],
           ),
         ),
-        if (controller.errorMessage case final error?)
+        if (error != null)
           ListTile(
             leading: const Icon(Icons.error_outline),
             title: Text(error),
-            trailing: IconButton(
-              onPressed: controller.load,
-              icon: const Icon(Icons.refresh),
-            ),
+            trailing: listError == null
+                ? null
+                : IconButton(
+                    onPressed: controller.load,
+                    icon: const Icon(Icons.refresh),
+                  ),
           ),
-        Expanded(
-          child: controller.visibleFiles.isEmpty
-              ? Center(child: Text(_emptyMessage()))
-              : _layout == _FileLibraryLayout.list
-                  ? _buildList(context)
-                  : _buildGrid(context),
-        ),
+        if (controller.isLoading &&
+            (visibleFiles == null || controller.files.isEmpty))
+          const Expanded(child: Center(child: CircularProgressIndicator()))
+        else if (visibleFiles != null)
+          Expanded(
+            child: visibleFiles.isEmpty
+                ? Center(child: Text(_emptyMessage()))
+                : _layout == _FileLibraryLayout.list
+                    ? _buildList(visibleFiles)
+                    : _buildGrid(visibleFiles),
+          ),
       ],
     );
   }
 
-  Widget _buildList(BuildContext context) {
+  Widget _buildList(List<LibraryFileSummary> visibleFiles) {
     return ListView.builder(
       key: const ValueKey<String>('u1-ux01-file-list'),
       padding: const EdgeInsets.fromLTRB(12, 6, 12, 24),
-      itemCount: controller.visibleFiles.length,
+      itemCount: visibleFiles.length,
       itemBuilder: (context, index) {
-        final file = controller.visibleFiles[index];
+        final file = visibleFiles[index];
         return Card(
           child: ListTile(
             key: ValueKey<String>('u1-ux01-file-${file.fileId}'),
@@ -349,7 +356,7 @@ class _FileLibraryContentState extends State<_FileLibraryContent> {
     );
   }
 
-  Widget _buildGrid(BuildContext context) {
+  Widget _buildGrid(List<LibraryFileSummary> visibleFiles) {
     return GridView.builder(
       key: const ValueKey<String>('u1-ux01-file-grid'),
       padding: const EdgeInsets.fromLTRB(16, 6, 16, 24),
@@ -359,9 +366,9 @@ class _FileLibraryContentState extends State<_FileLibraryContent> {
         crossAxisSpacing: 12,
         mainAxisSpacing: 12,
       ),
-      itemCount: controller.visibleFiles.length,
+      itemCount: visibleFiles.length,
       itemBuilder: (context, index) {
-        final file = controller.visibleFiles[index];
+        final file = visibleFiles[index];
         return Card(
           key: ValueKey<String>('u1-ux01-file-${file.fileId}'),
           clipBehavior: Clip.antiAlias,
@@ -470,7 +477,7 @@ class _FileDetailScreen extends StatelessWidget {
           builder: (context, _) {
             final detail = controller.selectedDetail;
             if (detail == null || detail.file.fileId != fileId) {
-              final error = controller.errorMessage;
+              final error = controller.detailErrorMessage;
               if (error != null) {
                 return WorkspaceErrorState(
                   message: error,
