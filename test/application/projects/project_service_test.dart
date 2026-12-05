@@ -3,6 +3,8 @@ import 'package:shiroha_quiz/application/projects/project_repository.dart';
 import 'package:shiroha_quiz/application/projects/project_service.dart';
 import 'package:shiroha_quiz/domain/projects/project.dart';
 
+import '../../support/fixture_project_summaries.dart';
+
 /// In-memory port double recording every call; keeps the service test
 /// focused on orchestration and validation without SQLite.
 final class _FakeProjectRepository implements ProjectRepository {
@@ -26,6 +28,12 @@ final class _FakeProjectRepository implements ProjectRepository {
   Future<List<Project>> listProjects() async {
     calls.add('list');
     return projects.values.toList(growable: false);
+  }
+
+  @override
+  Future<List<ProjectWithCounts>> listProjectsWithCounts() async {
+    calls.add('counts');
+    return fixtureProjectSummaries(projects.values, files: files, banks: banks);
   }
 
   @override

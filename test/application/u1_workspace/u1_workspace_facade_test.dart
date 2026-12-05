@@ -15,6 +15,7 @@ import 'package:shiroha_quiz/application/u1_workspace/u1_workspace_dtos.dart';
 import 'package:shiroha_quiz/application/u1_workspace/u1_workspace_facade.dart';
 import 'package:shiroha_quiz/core/database/database_helper.dart';
 import 'package:shiroha_quiz/data/repositories/library_file_repository.dart';
+import 'package:shiroha_quiz/data/repositories/project_repository.dart';
 import 'package:shiroha_quiz/domain/assets/library_file.dart';
 import 'package:shiroha_quiz/domain/assets/library_folder.dart';
 import 'package:shiroha_quiz/domain/assets/parsed_artifact.dart';
@@ -25,9 +26,28 @@ import 'package:shiroha_quiz/ui/assistant/workspace_controller.dart';
 import 'package:sqflite_common/sqflite_logger.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import '../../support/fixture_project_summaries.dart';
 import '../../support/in_memory_recent_library_files.dart';
 
 const _sha = 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad';
+
+typedef _SqlRead = SqfliteLoggerSqlEvent<List<Map<String, Object?>>>;
+
+Future<void> _openObservedDatabase(
+    void Function(SqfliteLoggerEvent) log) async {
+  sqfliteFfiInit();
+  await DatabaseHelper.resetRuntimeProfileForTesting();
+  final previous = databaseFactoryOrNull;
+  // ignore: experimental_member_use
+  databaseFactoryOrNull = SqfliteDatabaseFactoryLogger(
+      databaseFactoryFfiNoIsolate,
+      options: SqfliteLoggerOptions(log: log));
+  addTearDown(() async {
+    await DatabaseHelper.resetRuntimeProfileForTesting();
+    databaseFactoryOrNull = previous;
+  });
+  await DatabaseHelper.instance.database;
+}
 
 LibraryFile _file(String id, int hour) => LibraryFile(
       fileId: id,
@@ -233,6 +253,10 @@ final class _Projects implements ProjectRepository {
   Future<List<Project>> listProjects() async => projects.values.toList();
 
   @override
+  Future<List<ProjectWithCounts>> listProjectsWithCounts() async =>
+      fixtureProjectSummaries(projects.values, files: files, banks: banks);
+
+  @override
   Future<List<String>> listProjectBankNames(String projectId) async =>
       (banks[projectId]?.toList() ?? <String>[])..sort();
 
@@ -378,10 +402,11 @@ void main() {
   late _Deletion deletion;
   late U1WorkspaceFacade facade;
 
-  U1WorkspaceFacade buildFacade(LibraryFileRepositoryPort repository) {
+  U1WorkspaceFacade buildFacade(LibraryFileRepositoryPort repository,
+      {ProjectRepository? projectRepository}) {
     return U1WorkspaceFacade(
       projectService: ProjectService(
-        repository: projects,
+        repository: projectRepository ?? projects,
         projectIdFactory: () => 'project-new',
       ),
       fileRepository: repository,
@@ -425,23 +450,13 @@ void main() {
 
   test('recent reads and projects only the legacy top twenty on SQLite',
       () async {
-    sqfliteFfiInit();
-    await DatabaseHelper.resetRuntimeProfileForTesting();
     final queries = <({String sql, int rows})>[];
     var capture = false;
-    // ignore: experimental_member_use
-    databaseFactory = SqfliteDatabaseFactoryLogger(databaseFactoryFfiNoIsolate,
-        options: SqfliteLoggerOptions(log: (event) {
-      if (capture &&
-          event is SqfliteLoggerSqlEvent<List<Map<String, Object?>>>) {
+    await _openObservedDatabase((event) {
+      if (capture && event is _SqlRead) {
         queries.add((sql: event.sql, rows: event.result!.length));
       }
-    }));
-    addTearDown(() async {
-      await DatabaseHelper.resetRuntimeProfileForTesting();
-      databaseFactory = databaseFactoryFfi;
     });
-    await DatabaseHelper.instance.database;
     final repository = _ObservedFileRepository();
     final sqliteFacade = buildFacade(repository);
     final seeded = <LibraryFile>[];
@@ -530,6 +545,99 @@ void main() {
         [for (var i = 47; i >= 0; i -= 2) ids[i]]);
     final attachable = await facade.listAttachableLibraryFiles(space.projectId);
     expect(attachable!.map((file) => file.fileId), ids.reversed.skip(1));
+  });
+
+  test('space list reads ordered metadata and relation counts in one query',
+      () async {
+    final events = <SqfliteLoggerEvent>[];
+    await _openObservedDatabase(events.add);
+    final repository = SqliteProjectRepository();
+    final library = LibraryFileRepository();
+    final sqliteFacade = buildFacade(library, projectRepository: repository);
+
+    Future<void> addSpace(String id, int hour,
+        {List<String> files = const [], List<String> banks = const []}) async {
+      await repository.createProject(Project(
+          projectId: id,
+          displayName: 'Space $id',
+          createdAt: DateTime.utc(2026, 8, 9, hour)));
+      for (final fileId in files) {
+        await repository.attachFile(projectId: id, fileId: fileId);
+      }
+      for (final bank in banks) {
+        await repository.attachBank(projectId: id, bankName: bank);
+      }
+    }
+
+    Future<void> checkList(List<String> expectedIds) async {
+      final legacy = [
+        for (final p in await repository.listProjects())
+          (
+            p.projectId,
+            p.displayName,
+            p.createdAt,
+            (await repository.listProjectFileIds(p.projectId)).length,
+            (await repository.listProjectBankNames(p.projectId)).length,
+          ),
+      ];
+      events.clear();
+      final summaries = await sqliteFacade.listLearningSpaces();
+      expect(events, hasLength(1), reason: 'spaces=${expectedIds.length}');
+      final rows = (events.single as _SqlRead).result!;
+      expect(rows, hasLength(expectedIds.length));
+      for (final row in rows) {
+        expect(row.keys.toSet(), {
+          'project_id',
+          'display_name',
+          'created_at',
+          'file_count',
+          'bank_count'
+        });
+      }
+      expect(summaries.map((s) => s.projectId), expectedIds);
+      expect(
+          summaries.map((s) => (
+                s.projectId,
+                s.displayName,
+                s.createdAt,
+                s.fileCount,
+                s.bankCount
+              )),
+          legacy);
+      expect(summaries.clear, throwsUnsupportedError);
+    }
+
+    await checkList([]);
+    await addSpace('empty', 2);
+    await checkList(['empty']);
+    await library.save(_file('shared', 1));
+    await library.save(_file('second', 2));
+    final db = await DatabaseHelper.instance.database;
+    for (final id in ['q1', 'q2']) {
+      await db.insert('questions', {
+        'id': id,
+        'type': 0,
+        'content': 'Synthetic question',
+        'standard_answer': 'A',
+        'created_at': 1,
+        'bank_name': 'existing-bank',
+      });
+    }
+    await addSpace('b', 1, files: ['shared'], banks: ['existing-bank']);
+    await addSpace('B', 1,
+        files: ['shared', 'second'],
+        banks: ['existing-bank', 'missing-bank', 'other-bank']);
+    await addSpace('files', 0, files: ['shared']);
+    await addSpace('banks', 0, banks: ['missing-bank']);
+    const firstFive = ['banks', 'files', 'B', 'b', 'empty'];
+    await checkList(firstFive);
+
+    final extraIds =
+        List.generate(32, (i) => 'space-${i.toString().padLeft(2, '0')}');
+    for (final id in extraIds.reversed) {
+      await addSpace(id, 3);
+    }
+    await checkList([...firstFive, ...extraIds]);
   });
 
   test('projects aggregate counts and preserve dangling bank references',

@@ -179,6 +179,11 @@ A Learning Space:
 - may be deleted without deleting File, Bank, or Question;
 - is never a prerequisite for using the app.
 
+The Learning Space list reads all Project metadata and relation counts in one
+SQLite statement, ordered by creation time and then Project ID, both ascending.
+Empty spaces have zero counts. Each space counts its own file and bank links
+independently, including bank names absent from the catalog.
+
 The Learning Space “添加文件” picker reads the global File Library and excludes
 the target space’s existing file relations. The picker leaves the Library's
 current folder, view and search intact. A failed query has its own error state.

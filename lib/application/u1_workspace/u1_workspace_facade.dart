@@ -43,13 +43,15 @@ final class U1WorkspaceFacade {
   final McpWorkspaceProjection mcpProjection;
 
   Future<List<LearningSpaceSummary>> listLearningSpaces() async {
-    final projects = await _projectService.listProjects();
-    final summaries = await Future.wait(projects.map(_projectSummary));
-    summaries.sort((a, b) {
-      final created = a.createdAt.compareTo(b.createdAt);
-      return created != 0 ? created : a.projectId.compareTo(b.projectId);
-    });
-    return List<LearningSpaceSummary>.unmodifiable(summaries);
+    final rows = await _projectService.listProjectsWithCounts();
+    return List<LearningSpaceSummary>.unmodifiable(
+        rows.map((row) => LearningSpaceSummary(
+              projectId: row.project.projectId,
+              displayName: row.project.displayName,
+              createdAt: row.project.createdAt,
+              fileCount: row.fileCount,
+              bankCount: row.bankCount,
+            )));
   }
 
   Future<LearningSpaceDetail?> getLearningSpace(String projectId) async {

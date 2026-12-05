@@ -26,6 +26,7 @@ import 'package:shiroha_quiz/ui/assistant/conversation_controller.dart';
 import 'package:shiroha_quiz/ui/assistant/workspace_controller.dart';
 import 'package:shiroha_quiz/ui/theme/app_theme.dart';
 
+import '../../support/fixture_project_summaries.dart';
 import '../../support/in_memory_recent_library_files.dart';
 
 final class _AgentConfigStore implements AgentConfigStorePort {
@@ -173,6 +174,10 @@ final class _MockProjects extends Fake implements ProjectRepository {
 
   @override
   Future<List<Project>> listProjects() async => projects.values.toList();
+
+  @override
+  Future<List<ProjectWithCounts>> listProjectsWithCounts() async =>
+      fixtureProjectSummaries(projects.values);
 
   @override
   Future<Project?> getProject(String projectId) async => projects[projectId];
