@@ -9,6 +9,9 @@ enum _RetrievalHistoryCase {
   checkFailed,
   cancelledDuringCheck,
   deadlineDuringCheck,
+  historyTimerFirst,
+  historyTimerAfterSend,
+  authorityTimeout,
   noPassages,
   deniedBeforeFirstSend,
   projectRemovalDuringProfile,
@@ -116,15 +119,41 @@ void _retrievalContinuationTests() {
           storageKey: 'library/file-1',
           createdAt: DateTime.utc(2026)));
       await projects.attachFile(projectId: 'project-a', fileId: 'file-1');
+      final grantChecked = Completer<void>();
+      final finishCheck = Completer<void>();
+      late Future<bool> lateAdmission;
+      var inHistoryGate = false;
+      final afterSend = scenario == _RetrievalHistoryCase.historyTimerAfterSend;
+      Future<bool> hold(bool allowed) async {
+        expect(allowed, isTrue);
+        grantChecked.complete();
+        await finishCheck.future;
+        return allowed;
+      }
+
+      Future<bool> holdHistoryCheck(
+          Future<bool> Function() validate, bool Function() admit) {
+        inHistoryGate = true;
+        return lateAdmission = afterSend
+            ? store.admitFileHistory(validate, admit).then(hold)
+            : store.admitFileHistory(() async => hold(await validate()), admit);
+      }
+
       final harness = _Harness(
         wireRetrieval: true,
         configOverride: store,
         conversationOverride: scenario == _RetrievalHistoryCase.checkFailed
             ? null
             : SqliteConversationRepository(),
-        admitFileHistory: scenario == _RetrievalHistoryCase.missingAdmission
-            ? null
-            : store.admitFileHistory,
+        admitFileHistory: switch (scenario) {
+          _RetrievalHistoryCase.missingAdmission => null,
+          _RetrievalHistoryCase.historyTimerFirst ||
+          _RetrievalHistoryCase.historyTimerAfterSend =>
+            holdHistoryCheck,
+          _RetrievalHistoryCase.authorityTimeout => (_, __) =>
+              Future.error(TimeoutException('fixture')),
+          _ => store.admitFileHistory,
+        },
         fallbackProfileId: 'profile-b',
         limits: AgentRuntimeLimits(
             turnTimeout: scenario == _RetrievalHistoryCase.deadlineDuringCheck
@@ -208,6 +237,9 @@ void _retrievalContinuationTests() {
                 harness.retrievalScope.calls + 1;
           case _RetrievalHistoryCase.authorized:
           case _RetrievalHistoryCase.missingAdmission:
+          case _RetrievalHistoryCase.historyTimerFirst:
+          case _RetrievalHistoryCase.historyTimerAfterSend:
+          case _RetrievalHistoryCase.authorityTimeout:
             break;
           default:
             // The production source lookup has settled. Commit a real SQLite
@@ -236,16 +268,36 @@ void _retrievalContinuationTests() {
         }
       };
 
-      final session = harness.runtime.startTurnWithRetrieval(
+      AgentTurnSession start() => harness.runtime.startTurnWithRetrieval(
           conversationId: cid,
           userMessageId: mid,
           approval: RetrievalEgressApproval(const ['file-1']));
+      final timerFirst = scenario == _RetrievalHistoryCase.historyTimerFirst;
+      final controlTimer = timerFirst || afterSend;
+      late void Function() fireHistoryDeadline;
+      final session = controlTimer
+          ? runZoned(start,
+              zoneSpecification: controlFirstTimerWhere(
+                  (duration) =>
+                      inHistoryGate && duration > const Duration(seconds: 1),
+                  (fire) => fireHistoryDeadline = fire))
+          : start();
+      if (controlTimer) {
+        await grantChecked.future.timeout(const Duration(seconds: 5));
+        // Fire only the file-history deadline. Both the global timer and the
+        // turn's Stopwatch still have ample budget.
+        fireHistoryDeadline();
+      }
       if (scenario == _RetrievalHistoryCase.cancelledDuringCheck) {
         await harness.retrievalScope.stalled.future
             .timeout(const Duration(seconds: 5));
         session.cancel();
       }
       final result = await session.result.timeout(const Duration(seconds: 5));
+      if (controlTimer) {
+        finishCheck.complete();
+        expect(await lateAdmission, afterSend);
+      }
       expect(commitsDuringProfile,
           scenario.name.endsWith('DuringProfile') ? 1 : 0);
       expect(harness.retrievalIndex.searchCalls, 1);
@@ -261,6 +313,7 @@ void _retrievalContinuationTests() {
       final firstOutput = sentRetrieval[1].single;
       switch (scenario) {
         case _RetrievalHistoryCase.authorized:
+        case _RetrievalHistoryCase.historyTimerAfterSend:
         case _RetrievalHistoryCase.unrelatedCommitDuringProfile:
         case _RetrievalHistoryCase.noPassages:
         case _RetrievalHistoryCase.deniedBeforeFirstSend:
@@ -269,7 +322,8 @@ void _retrievalContinuationTests() {
           expect(sentRetrieval.last, [firstOutput]);
           expect(
               firstOutput,
-              scenario == _RetrievalHistoryCase.authorized ||
+              afterSend ||
+                      scenario == _RetrievalHistoryCase.authorized ||
                       scenario ==
                           _RetrievalHistoryCase.unrelatedCommitDuringProfile
                   ? contains(passage)
@@ -279,7 +333,12 @@ void _retrievalContinuationTests() {
           }
         case _RetrievalHistoryCase.cancelledDuringCheck:
         case _RetrievalHistoryCase.deadlineDuringCheck:
-          expect(harness.retrievalScope.stalled.isCompleted, isTrue);
+        case _RetrievalHistoryCase.historyTimerFirst:
+          if (timerFirst) {
+            expect(grantChecked.isCompleted, isTrue);
+          } else {
+            expect(harness.retrievalScope.stalled.isCompleted, isTrue);
+          }
           expect(
               _failureOf(result),
               scenario == _RetrievalHistoryCase.cancelledDuringCheck

@@ -592,6 +592,7 @@ final class AgentToolExecutor {
         open &&
         !turn.cancellation.token.isCancelled &&
         turn.remainingBudget() > Duration.zero;
+    final bool? admitted;
     try {
       final release = authority(
           () async =>
@@ -608,15 +609,26 @@ final class AgentToolExecutor {
         send();
         return true;
       });
-      return await Future.any([
+      admitted = await Future.any<bool?>([
         release,
         turn.cancellation.token.whenCancelled.then((_) => false)
-      ]).timeout(turn.remainingBudget());
+      ]).timeout(turn.remainingBudget(), onTimeout: () => open ? null : true);
     } catch (_) {
       return false;
     } finally {
       open = false;
     }
+    // Only this wait's own deadline before send yields null. Once the send
+    // starts, its transport owns the outcome even if admission settles late.
+    // Delivery of this timer can precede the Coordinator timer or clock check.
+    if (admitted == null) {
+      throw const AgentProviderException.detailed(
+        ProviderFailureCode.streamTimeout,
+        legacyFailure: AgentProviderFailure.timeout,
+        legacyFallbackAllowed: false,
+      );
+    }
+    return admitted;
   }
 
   Future<bool> _retrievalSerializationAllowed(

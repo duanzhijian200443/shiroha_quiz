@@ -188,7 +188,11 @@ invalidate a pending observation. A short exclusive SQLite transaction compares
 the revision and starts the frozen HTTP request synchronously. Credential
 resolution precedes this transaction and the network response settles outside
 it. One revision conflict permits a fresh check within the original deadline.
-An unavailable witness or adapter admission fails closed. A fixed error, a result containing no passages, or a result
+An unavailable witness or adapter admission fails closed. Expiry of the
+history admission's own turn-budget timer reports turn timeout even when it
+settles before the Coordinator timer. A late grant cannot start the send.
+An already-started transport retains its own outcome.
+A fixed error, a result containing no passages, or a result
 redacted before its first send introduces no historical file content.
 Transcript metadata never grants
 release, commit, approval or adoption authority.
