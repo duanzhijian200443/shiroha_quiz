@@ -113,6 +113,18 @@ void main() {
     expect(await repository.findById('file-missing'), isNull);
   });
 
+  test('findRecent honors smaller limits and rejects negative limits',
+      () async {
+    final repository = LibraryFileRepository();
+    final a = file(fileId: 'file-A', storageKey: 'library/file-A');
+    final b = file(fileId: 'file-b', storageKey: 'library/file-b');
+    await repository.save(b);
+    await repository.save(a);
+    expect(await repository.findRecent(limit: 0), isEmpty);
+    expect(await repository.findRecent(limit: 1), [a]);
+    await expectLater(repository.findRecent(limit: -1), throwsRangeError);
+  });
+
   test('metadata survives close and reopen (durable identity)', () async {
     final path = p.join(tempDir.path, 'library_repo.db');
     final firstHelper = _FileDatabaseHelper(path);

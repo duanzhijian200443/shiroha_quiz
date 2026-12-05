@@ -10,7 +10,6 @@ import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:shiroha_quiz/application/file_library/file_library_ports.dart';
 import 'package:shiroha_quiz/application/parsed_artifacts/parsed_artifact_lifecycle.dart';
 import 'package:shiroha_quiz/application/supplemental_answers/supplemental_answer_command.dart';
 import 'package:shiroha_quiz/application/supplemental_answers/supplemental_answer_matcher.dart';
@@ -29,6 +28,8 @@ import 'package:shiroha_quiz/domain/supplemental_answers/answer_match_record.dar
 import 'package:shiroha_quiz/domain/supplemental_answers/supplemental_answer_fragment.dart';
 import 'package:shiroha_quiz/domain/supplemental_answers/supplemental_answer_scope.dart';
 import 'package:shiroha_quiz/ui/pages/supplemental_answer_review_screen.dart';
+
+import '../../support/in_memory_recent_library_files.dart';
 
 const _artifact = SupplementalArtifactContext(
   supplementalFileId: 'file_001',
@@ -763,7 +764,7 @@ class _LauncherRecorder {
   }
 }
 
-class _FakeFileCatalog implements LibraryFileRepositoryPort {
+class _FakeFileCatalog with InMemoryRecentLibraryFiles {
   _FakeFileCatalog(this.file);
 
   final LibraryFile file;
@@ -775,7 +776,7 @@ class _FakeFileCatalog implements LibraryFileRepositoryPort {
   Future<LibraryFile?> findById(String fileId) async => file;
 
   @override
-  Future<List<LibraryFile>> findAll() async => <LibraryFile>[file];
+  Future<List<LibraryFile>> readFixtureFiles() async => <LibraryFile>[file];
 }
 
 class _FakeArtifactPort implements ParsedArtifactLifecyclePort {

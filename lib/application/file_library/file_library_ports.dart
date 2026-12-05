@@ -9,6 +9,10 @@ abstract interface class LibraryFileRepositoryPort {
   Future<LibraryFile?> findById(String fileId);
 
   Future<List<LibraryFile>> findAll();
+
+  /// Returns at most [limit] files, newest first and then by ascending file ID.
+  /// [limit] must be non-negative.
+  Future<List<LibraryFile>> findRecent({required int limit});
 }
 
 /// Application-facing ingestion port.

@@ -11,13 +11,14 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pdfx/pdfx.dart' as pdfx;
-import 'package:shiroha_quiz/application/file_library/file_library_ports.dart';
 import 'package:shiroha_quiz/application/parsed_artifacts/parsed_artifact_lifecycle.dart';
 import 'package:shiroha_quiz/application/supplemental_answers/supplemental_source_inspection.dart';
 import 'package:shiroha_quiz/domain/assets/library_file.dart';
 import 'package:shiroha_quiz/domain/assets/parsed_artifact.dart';
 import 'package:shiroha_quiz/domain/source/source_document.dart';
 import 'package:shiroha_quiz/ui/pages/supplemental_source_viewer.dart';
+
+import '../../support/in_memory_recent_library_files.dart';
 
 const String _fileId = 'sv_c2_file';
 const String _artifactId = 'sv_c2_artifact';
@@ -442,7 +443,7 @@ class _FakePdfOpener {
   }
 }
 
-class _FakeFileCatalog implements LibraryFileRepositoryPort {
+class _FakeFileCatalog with InMemoryRecentLibraryFiles {
   _FakeFileCatalog(this.file);
 
   final LibraryFile file;
@@ -454,7 +455,7 @@ class _FakeFileCatalog implements LibraryFileRepositoryPort {
   Future<LibraryFile?> findById(String fileId) async => file;
 
   @override
-  Future<List<LibraryFile>> findAll() async => <LibraryFile>[file];
+  Future<List<LibraryFile>> readFixtureFiles() async => <LibraryFile>[file];
 }
 
 class _FakeArtifactPort implements ParsedArtifactLifecyclePort {

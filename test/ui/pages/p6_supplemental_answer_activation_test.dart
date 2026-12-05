@@ -31,6 +31,8 @@ import 'package:shiroha_quiz/ui/pages/bank_detail_screen.dart';
 import 'package:shiroha_quiz/ui/pages/supplemental_answer_review_screen.dart';
 import 'package:shiroha_quiz/ui/pages/supplemental_answer_source_picker_sheet.dart';
 
+import '../../support/in_memory_recent_library_files.dart';
+
 const _bankName = 'p6_ui_bank';
 const _fileId = 'p6_ui_file';
 const _artifactId = 'p6_ui_artifact';
@@ -416,7 +418,7 @@ RichContent _text(String text) {
   return RichContent(nodes: [TextNode(text)]);
 }
 
-class _FakeFileCatalog implements LibraryFileRepositoryPort {
+class _FakeFileCatalog with InMemoryRecentLibraryFiles {
   _FakeFileCatalog(this.files);
 
   final List<LibraryFile> files;
@@ -435,7 +437,7 @@ class _FakeFileCatalog implements LibraryFileRepositoryPort {
   }
 
   @override
-  Future<List<LibraryFile>> findAll() async => files;
+  Future<List<LibraryFile>> readFixtureFiles() async => files;
 }
 
 class _FakeSourceReader implements SupplementalSourceReaderPort {

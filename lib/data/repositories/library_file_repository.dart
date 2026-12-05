@@ -54,6 +54,18 @@ class LibraryFileRepository
     return rows.map(_fromRow).toList(growable: false);
   }
 
+  @override
+  Future<List<LibraryFile>> findRecent({required int limit}) async {
+    RangeError.checkNotNegative(limit, 'limit');
+    final db = await _databaseHelper.database;
+    final rows = await db.query(
+      _table,
+      orderBy: 'created_at DESC, file_id ASC',
+      limit: limit,
+    );
+    return rows.map(_fromRow).toList(growable: false);
+  }
+
   /// Removes one LibraryFile row and its relation rows in one DB transaction.
   ///
   /// The returned commit evidence is consumed by the application deletion

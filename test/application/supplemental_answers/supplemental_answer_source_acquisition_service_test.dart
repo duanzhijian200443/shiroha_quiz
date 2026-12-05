@@ -22,6 +22,8 @@ import 'package:shiroha_quiz/domain/source/source_part.dart';
 import 'package:shiroha_quiz/domain/source/source_ref.dart';
 import 'package:shiroha_quiz/domain/supplemental_answers/supplemental_answer_scope.dart';
 
+import '../../support/in_memory_recent_library_files.dart';
+
 const _bankName = 'p6_direct_bank';
 const _artifactId = 'p6_direct_artifact';
 const _storageId = 'a3f9c2e4-5b6d-4e7f-8a9b-0c1d2e3f4a5b';
@@ -432,7 +434,7 @@ class _FakeIngestionPort implements FileIngestionPort {
   }
 }
 
-class _FakeFileCatalog implements LibraryFileRepositoryPort {
+class _FakeFileCatalog with InMemoryRecentLibraryFiles {
   @override
   Future<void> save(LibraryFile file) async {
     throw UnimplementedError();
@@ -442,7 +444,7 @@ class _FakeFileCatalog implements LibraryFileRepositoryPort {
   Future<LibraryFile?> findById(String fileId) async => null;
 
   @override
-  Future<List<LibraryFile>> findAll() async => const <LibraryFile>[];
+  Future<List<LibraryFile>> readFixtureFiles() async => const <LibraryFile>[];
 }
 
 class _FakeTargetPort implements SupplementalAnswerTargetPort {

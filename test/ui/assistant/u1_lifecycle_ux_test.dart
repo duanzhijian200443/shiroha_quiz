@@ -26,6 +26,8 @@ import 'package:shiroha_quiz/ui/assistant/assistant_workspace_shell.dart';
 import 'package:shiroha_quiz/ui/assistant/learning_spaces_screen.dart';
 import 'package:shiroha_quiz/ui/assistant/workspace_pages.dart';
 
+import '../../support/in_memory_recent_library_files.dart';
+
 final class _AgentConfigStore implements AgentConfigStorePort {
   String? encoded = const AgentConfigCodec().encode(
     AgentConfig(
@@ -263,11 +265,11 @@ final class _MockProjectRepository extends Fake implements ProjectRepository {
   }
 }
 
-final class _MockFiles implements LibraryFileRepositoryPort {
+final class _MockFiles with InMemoryRecentLibraryFiles {
   final Map<String, LibraryFile> values = <String, LibraryFile>{};
 
   @override
-  Future<List<LibraryFile>> findAll() async => values.values.toList();
+  Future<List<LibraryFile>> readFixtureFiles() async => values.values.toList();
 
   @override
   Future<LibraryFile?> findById(String fileId) async => values[fileId];

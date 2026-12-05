@@ -5,7 +5,6 @@
 // selected File Library file into the existing P6 session, and that every
 // activation failure fails safely with zero ensure/reparse/OCR/mutation.
 import 'package:flutter_test/flutter_test.dart';
-import 'package:shiroha_quiz/application/file_library/file_library_ports.dart';
 import 'package:shiroha_quiz/application/parsed_artifacts/parsed_artifact_lifecycle.dart';
 import 'package:shiroha_quiz/application/supplemental_answers/supplemental_answer_activation_service.dart';
 import 'package:shiroha_quiz/application/supplemental_answers/supplemental_answer_failure.dart';
@@ -23,6 +22,8 @@ import 'package:shiroha_quiz/domain/source/source_part.dart';
 import 'package:shiroha_quiz/domain/source/source_ref.dart';
 import 'package:shiroha_quiz/domain/supplemental_answers/answer_match_record.dart';
 import 'package:shiroha_quiz/domain/supplemental_answers/supplemental_answer_scope.dart';
+
+import '../../support/in_memory_recent_library_files.dart';
 
 const _bankName = 'p6_activation_bank';
 const _fileId = 'p6_activation_file';
@@ -391,7 +392,7 @@ RichContent _text(String text) {
   return RichContent(nodes: [TextNode(text)]);
 }
 
-class _FakeFileCatalog implements LibraryFileRepositoryPort {
+class _FakeFileCatalog with InMemoryRecentLibraryFiles {
   _FakeFileCatalog(this.files);
 
   final List<LibraryFile> files;
@@ -410,7 +411,7 @@ class _FakeFileCatalog implements LibraryFileRepositoryPort {
   }
 
   @override
-  Future<List<LibraryFile>> findAll() async => files;
+  Future<List<LibraryFile>> readFixtureFiles() async => files;
 }
 
 class _FakeTargetPort implements SupplementalAnswerTargetPort {

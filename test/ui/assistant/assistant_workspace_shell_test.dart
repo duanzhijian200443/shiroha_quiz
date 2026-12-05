@@ -48,6 +48,8 @@ import 'package:shiroha_quiz/ui/assistant/workspace_pages.dart';
 import 'package:shiroha_quiz/ui/theme/app_theme.dart';
 import 'package:shiroha_quiz/ui/pages/question_list_screen.dart';
 
+import '../../support/in_memory_recent_library_files.dart';
+
 const _sha = 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad';
 
 final class _AgentConfigStore implements AgentConfigStorePort {
@@ -233,7 +235,7 @@ final class _CountingFileLibraryController extends FileLibraryController {
   }
 }
 
-final class _Files implements LibraryFileRepositoryPort {
+final class _Files with InMemoryRecentLibraryFiles {
   bool failReads = false;
   Completer<void>? listGate;
   _PendingRead<LibraryFile?>? pendingFile;
@@ -241,8 +243,13 @@ final class _Files implements LibraryFileRepositoryPort {
   final Map<String, LibraryFile> values = <String, LibraryFile>{};
 
   @override
-  Future<List<LibraryFile>> findAll() async {
+  Future<List<LibraryFile>> findAll() {
     ++allReads;
+    return readFixtureFiles();
+  }
+
+  @override
+  Future<List<LibraryFile>> readFixtureFiles() async {
     await listGate?.future;
     if (failReads) throw StateError('file read failure');
     return values.values.toList();
