@@ -125,13 +125,8 @@ final class BackupSnapshotRepository {
     if (!await _tableExists(db, 'question_v2_payloads')) {
       return <(String, String)>{};
     }
-    final rows = await db.query(
-      'question_v2_payloads',
-      columns: <String>['payload_schema_version', 'payload_json'],
-      orderBy: 'question_id',
-    );
     final identities = <(String, String)>{};
-    for (final row in rows) {
+    void collectRow(Map<String, Object?> row) {
       final schemaVersion = row['payload_schema_version'];
       final payloadJson = row['payload_json'];
       if (schemaVersion != QuestionDraftV2Codec.schemaVersion) {
@@ -172,6 +167,31 @@ final class BackupSnapshotRepository {
       } catch (_) {
         throw const BackupException(BackupFailure.databaseInvalid);
       }
+    }
+
+    // Each caller owns an isolated copy. Seek on its non-null primary key so
+    // each result holds at most one page of sidecar bodies.
+    const pageSize = 64;
+    Object? afterQuestionId;
+    while (true) {
+      final rows = await db.query(
+        'question_v2_payloads',
+        columns: const [
+          'question_id',
+          'payload_schema_version',
+          'payload_json'
+        ],
+        where: afterQuestionId == null ? null : 'question_id > ?',
+        whereArgs: afterQuestionId == null ? null : [afterQuestionId],
+        orderBy: 'question_id',
+        limit: pageSize,
+      );
+      for (final row in rows) {
+        collectRow(row);
+      }
+      if (rows.length < pageSize) break;
+      afterQuestionId = rows.last['question_id'] ??
+          (throw const BackupException(BackupFailure.databaseInvalid));
     }
     return Set<(String, String)>.unmodifiable(identities);
   }

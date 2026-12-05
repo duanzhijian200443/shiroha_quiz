@@ -5,6 +5,9 @@ import 'dart:ui' as ui;
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
+// The FFI driver's structured events expose the actual query result lengths.
+// ignore: depend_on_referenced_packages
+import 'package:sqflite_common/sqflite_logger.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:shiroha_quiz/core/database/database_helper.dart';
 import 'package:shiroha_quiz/core/database/content_asset_reclamation_v27_schema.dart';
@@ -59,6 +62,40 @@ const _tinyPngBase64 =
     '+A8AAQUBAScY42YAAAAASUVORK5CYII=';
 
 List<int> _tinyPngBytes() => base64Decode(_tinyPngBase64);
+
+const _pageSize = 64;
+
+String _pagedQuestionId(int index) =>
+    '00000000-0000-4000-8000-${index.toString().padLeft(12, '0')}';
+
+typedef _PayloadQuery = SqfliteLoggerSqlEvent<List<Map<String, Object?>>>;
+
+void _observePayloadQueries(void Function(_PayloadQuery) observe) {
+  final original = databaseFactory;
+  addTearDown(() => databaseFactoryOrNull = original);
+  // ignore: experimental_member_use
+  databaseFactoryOrNull = SqfliteDatabaseFactoryLogger(original,
+      options: SqfliteLoggerOptions(log: (event) {
+    if (event is! _PayloadQuery) return;
+    // The v15 schema verifier reads back its own single probe row.
+    if (event.sql ==
+            'SELECT * FROM question_v2_payloads WHERE question_id = ?' &&
+        (event.arguments as List)
+            .single
+            .toString()
+            .startsWith('r6b_v15_probe_parent_')) {
+      return;
+    }
+    final parts = event.sql.split(' FROM question_v2_payloads');
+    if (parts.length == 2 &&
+        (parts.first.contains('payload_json') || parts.first == 'SELECT *')) {
+      observe(event);
+    }
+  }));
+}
+
+Matcher _failsWith(BackupFailure failure) => throwsA(
+    isA<BackupException>().having((e) => e.failure, 'failure', failure));
 
 final class _ArtifactOnlyRoot implements ParsedArtifactLifecyclePort {
   _ArtifactOnlyRoot(this.snapshot);
@@ -145,6 +182,218 @@ void main() {
       faultInjector: faults,
     );
   }
+
+  Future<void> seedPagedQuestions(int count) async {
+    const otherSource = 'source_002';
+    contentStore.storeBytesSync(
+      sourceId: otherSource,
+      localAssetId: 'asset_000001',
+      bytes: _tinyPngBytes(),
+      mimeType: 'image/png',
+    );
+    final mapper =
+        QuestionV2PersistenceMapper(contentAssetAuthority: contentStore);
+    final first = _imageDraft();
+    final last = _imageDraft(sourceId: otherSource);
+    final db = await helper.database;
+    final batch = db.batch()..delete('questions');
+    // Insert in the opposite order to the cursor. Only the last question
+    // references the second source's identically named image.
+    for (var i = count - 1; i >= 0; i--) {
+      final frozen = mapper.freezeForWrite(
+        storageId: _pagedQuestionId(i),
+        bankName: 'synthetic_bank',
+        createdAt: 1,
+        draft: i == count - 1 ? last : first,
+      );
+      batch.insert('questions', frozen.questionRow);
+      batch.insert('question_v2_payloads', frozen.payloadRow);
+    }
+    await batch.commit(noResult: true);
+  }
+
+  for (final (count, expectedPages) in [
+    (0, [0]),
+    (_pageSize, [_pageSize, 0]),
+    (_pageSize + 1, [_pageSize, 1]),
+    (_pageSize * 2 + 1, [_pageSize, _pageSize, 1]),
+  ]) {
+    test('export scans $count sidecars in bounded primary-key order', () async {
+      await seedPagedQuestions(count);
+      final pages = <int>[];
+      _observePayloadQueries((query) {
+        expect(query.sql, endsWith('ORDER BY question_id LIMIT $_pageSize'));
+        expect(query.sql.contains('WHERE'), pages.isNotEmpty);
+        if (pages.isNotEmpty) {
+          expect(query.sql, contains('WHERE question_id > ?'));
+          expect(query.arguments,
+              [_pagedQuestionId(pages.length * _pageSize - 1)]);
+        }
+        pages.add(query.result!.length);
+      });
+      final package = p.join(temp.path, 'paged.shiroha');
+      await buildRuntime().exportTo(package);
+      expect(pages, expectedPages);
+      final manifest = await BackupArchiveIo.readManifestOnly(package);
+      expect(manifest.contentAssets.map((a) => (a.sourceId, a.localAssetId)), [
+        if (count > 0) ...[
+          ('source_001', 'asset_000001'),
+          ('source_002', 'asset_000001'),
+        ],
+      ]);
+    });
+  }
+
+  test(
+      'preview rejects a manifest missing an image on the last page and clears staging',
+      () async {
+    await seedPagedQuestions(_pageSize + 1);
+    final runtime = buildRuntime();
+    final source = p.join(temp.path, 'valid.shiroha');
+    await runtime.exportTo(source);
+    final extractedRoot = p.join(temp.path, 'extracted');
+    final extracted = await BackupArchiveIo.extractAndValidate(
+        packagePath: source, stagingRoot: extractedRoot);
+    final manifest = extracted.manifest;
+    final first = manifest.contentAssets.first;
+    final incomplete = BackupManifest(
+      packageVersion: manifest.packageVersion,
+      schemaVersion: manifest.schemaVersion,
+      createdAtUtc: manifest.createdAtUtc,
+      database: manifest.database,
+      managedFiles: manifest.managedFiles,
+      contentAssets: [first],
+    );
+    final manifestPath = p.join(temp.path, 'incomplete.json');
+    await File(manifestPath).writeAsString(incomplete.encode());
+    final package = p.join(temp.path, 'incomplete.shiroha');
+    await BackupArchiveIo.writeStoredPackage(
+      packagePath: package,
+      manifestPath: manifestPath,
+      databasePath: extracted.databasePath,
+      files: [
+        ArchiveSourceFile(
+            fileId: first.localAssetId,
+            path: p.join(extractedRoot, first.archivePath),
+            archivePath: first.archivePath),
+      ],
+    );
+    // LIVE now references only the first image. Checking it in place of
+    // the staged copy would incorrectly accept this package.
+    final db = await helper.database;
+    final lastId = _pagedQuestionId(_pageSize);
+    expect(
+        await db.delete('questions', where: 'id = ?', whereArgs: [lastId]), 1);
+    await expectLater(runtime.prepareRestore(package),
+        _failsWith(BackupFailure.integrityMismatch));
+    expect(await Directory(p.join(restoreRoot.path, 'staging')).list().isEmpty,
+        isTrue);
+    expect(await BackupJournalStore(keyRoot: restoreRoot).read(), isNull);
+    expect(
+        await db.query('questions',
+            columns: ['id'], where: 'id = ?', whereArgs: [lastId]),
+        isEmpty);
+    expect(
+        contentStore.readAssetBytes(
+            sourceId: 'source_002', localAssetId: 'asset_000001'),
+        _tinyPngBytes());
+  });
+
+  test(
+      'preview, rollback and startup scan private copies and retain LIVE on a failed page',
+      () async {
+    await seedPagedQuestions(_pageSize + 1);
+    final runtime = buildRuntime(faults: const _RetainCommittedCopy());
+    addTearDown(runtime.simulatePreviewProcessExitForTesting);
+    final package = p.join(temp.path, 'valid.shiroha');
+    await runtime.exportTo(package);
+
+    final pages = <int>[];
+    final scanPaths = <String>{};
+    var failContinuation = false;
+    _observePayloadQueries((query) {
+      pages.add(query.result!.length);
+      scanPaths.add(query.client.database.path);
+      if (failContinuation && query.sql.contains('WHERE question_id > ?')) {
+        throw const FileSystemException('synthetic page read failure');
+      }
+    });
+    void expectScanUnder(String root, String filename) {
+      expect(pages, [_pageSize, 1]);
+      expect(p.isWithin(root, scanPaths.single), isTrue);
+      expect(p.basename(scanPaths.single), filename);
+      pages.clear();
+      scanPaths.clear();
+    }
+
+    final staging = p.join(restoreRoot.path, 'staging');
+    final rollback = p.join(restoreRoot.path, 'rollback');
+    final journalStore = BackupJournalStore(keyRoot: restoreRoot);
+    await runtime.prepareRestore(package);
+    expectScanUnder(staging, 'shiroha.db');
+    final lastId = _pagedQuestionId(_pageSize);
+    final db = await helper.database;
+    Future<int> writeLastPayload(String json) =>
+        db.update('question_v2_payloads', {'payload_json': json},
+            where: 'question_id = ?', whereArgs: [lastId]);
+    expect(await writeLastPayload('{'), 1);
+    await expectLater(runtime.commitPreparedRestore(),
+        _failsWith(BackupFailure.databaseInvalid));
+    expectScanUnder(rollback, 'snapshot.db');
+    expect(await journalStore.read(), isNull);
+    expect(
+        await Directory(rollback)
+            .list(recursive: true)
+            .where((e) => e is File)
+            .isEmpty,
+        isTrue);
+    expect(
+        await db.query('question_v2_payloads',
+            columns: ['question_id'],
+            where: 'question_id = ? AND payload_json = ?',
+            whereArgs: [lastId, '{']),
+        hasLength(1));
+    expect(
+        await writeLastPayload(jsonEncode(const QuestionDraftV2Codec()
+            .encode(_imageDraft(sourceId: 'source_002')))),
+        1);
+    await runtime.commitPreparedRestore();
+    expectScanUnder(rollback, 'snapshot.db');
+
+    final journal = (await journalStore.read())!;
+    expect(journal.state, RestoreJournalState.committed);
+    final live = await helper.database;
+    expect(
+        await live.update('questions', {'bank_name': 'post-commit'},
+            where: 'id = ?', whereArgs: [lastId]),
+        1);
+    await helper.close();
+    failContinuation = true;
+    final blocked = await buildRuntime().recoverStartupIfNeeded();
+    expectScanUnder(staging, 'snapshot.db');
+    expect(blocked.blocked, isTrue);
+    expect(blocked.failure, BackupFailure.storageUnavailable);
+    expect((await journalStore.read())!.encode(), journal.encode());
+    final stage = Directory(journalStore.resolveKey(journal.stagingKey));
+    expect(
+        await stage
+            .list()
+            .where((e) => p.basename(e.path).startsWith('inspect-'))
+            .isEmpty,
+        isTrue);
+    failContinuation = false;
+    final recovered = await buildRuntime().recoverStartupIfNeeded();
+    expectScanUnder(staging, 'snapshot.db');
+    expect(recovered.blocked, isFalse);
+    expect(recovered.recoveredJournalState, RestoreJournalState.committed);
+    expect(await journalStore.read(), isNull);
+    expect(
+        await (await helper.database).query('questions',
+            columns: ['id'],
+            where: 'id = ? AND bank_name = ?',
+            whereArgs: [lastId, 'post-commit']),
+        hasLength(1));
+  });
 
   test(
       'orphan cleanup removes the staged image and retains its LIVE typed owner',
@@ -571,11 +820,12 @@ void main() {
     );
   });
 
-  test('B0 includes table-cell, answer, and explanation image closure',
+  test('B0 includes table-cell, option, answer, and explanation images',
       () async {
     final bytes = _tinyPngBytes();
     for (final localAssetId in <String>[
       'asset_table',
+      'asset_option',
       'asset_answer',
       'asset_explanation',
     ]) {
@@ -597,26 +847,38 @@ void main() {
       manifest.contentAssets
           .map((asset) => asset.localAssetId)
           .toList(growable: false),
-      <String>['asset_answer', 'asset_explanation', 'asset_table'],
+      <String>[
+        'asset_answer',
+        'asset_explanation',
+        'asset_option',
+        'asset_table'
+      ],
     );
   });
 
-  for (final invalidPayload in <String, Object?>{
-    'unsupported schema': 999,
-    'corrupt JSON': '{',
-    'well-formed payload the codec rejects': '{"unexpected":true}',
+  for (final invalidPayload in <String, Map<String, Object?>>{
+    'unsupported schema': {'payload_schema_version': 999},
+    'corrupt JSON': {'payload_json': '{'},
+    'well-formed payload the codec rejects': {
+      'payload_json': '{"unexpected":true}'
+    },
+    'uncovered reachable image': {
+      'payload_json': jsonEncode({
+        ...const QuestionDraftV2Codec()
+            .encode(_imageDraft(sourceId: 'source_002')),
+        'assetRefs': [],
+      }),
+    },
   }.entries) {
-    test('B0 blocks ${invalidPayload.key} before package publication',
+    test('B0 blocks ${invalidPayload.key} on the last page before publication',
         () async {
+      await seedPagedQuestions(_pageSize + 1);
       final db = await helper.database;
-      await db.update(
-        'question_v2_payloads',
-        invalidPayload.key == 'unsupported schema'
-            ? <String, Object?>{
-                'payload_schema_version': invalidPayload.value,
-              }
-            : <String, Object?>{'payload_json': invalidPayload.value},
-      );
+      expect(
+          await db.update('question_v2_payloads', invalidPayload.value,
+              where: 'question_id = ?',
+              whereArgs: [_pagedQuestionId(_pageSize)]),
+          1);
       final packagePath = p.join(temp.path, 'export', 'invalid.shiroha');
 
       await expectLater(
@@ -628,6 +890,8 @@ void main() {
         )),
       );
       expect(File(packagePath).existsSync(), isFalse);
+      expect(await Directory(p.join(restoreRoot.path, 'export')).list().isEmpty,
+          isTrue);
     });
   }
 }
@@ -655,17 +919,17 @@ Future<void> _expectDecodableImage(List<int> bytes) async {
   }
 }
 
-QuestionDraftV2 _imageDraft() {
+QuestionDraftV2 _imageDraft({String sourceId = 'source_001'}) {
   return QuestionDraftV2(
     questionId: 'question_001',
     kind: QuestionKind.shortAnswer,
     stem: RichContent(nodes: <ContentNode>[
-      ImageNode(sourceId: 'source_001', localAssetId: 'asset_000001'),
+      ImageNode(sourceId: sourceId, localAssetId: 'asset_000001'),
     ]),
-    sourceRefs: <SourceRef>[SourceRef.document(sourceId: 'source_001')],
+    sourceRefs: <SourceRef>[SourceRef.document(sourceId: sourceId)],
     assetRefs: <SourcedAssetRef>[
       SourcedAssetRef(
-        sourceId: 'source_001',
+        sourceId: sourceId,
         asset: AssetRef(assetId: 'asset_000001', kind: AssetKind.image),
       ),
     ],
@@ -715,6 +979,13 @@ QuestionDraftV2 _imageDraftWithNestedClosure() {
     questionId: 'question_001',
     kind: QuestionKind.shortAnswer,
     stem: RichContent(nodes: <ContentNode>[table]),
+    options: [
+      QuestionOption(
+        optionId: 'choice_a',
+        label: 'A',
+        content: RichContent(nodes: [image('asset_option')]),
+      ),
+    ],
     answer: ContentAnswer(
       content: RichContent(nodes: <ContentNode>[image('asset_answer')]),
     ),
@@ -726,6 +997,7 @@ QuestionDraftV2 _imageDraftWithNestedClosure() {
       for (final localAssetId in <String>[
         'asset_000001',
         'asset_table',
+        'asset_option',
         'asset_answer',
         'asset_explanation',
       ])

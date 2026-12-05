@@ -84,6 +84,16 @@
       "before": "    }\n  }\n",
       "after": "    }\n  }\n\n  Future<List<SnapshotLibraryFile>> _readLibraryFiles(Database db) async {\n    final rows = await db.query('library_files', orderBy: 'file_id');\n    return [\n      for (final row in rows)\n        SnapshotLibraryFile(\n          fileId: row['file_id']! as String,\n          storageKey: row['storage_key']! as String,\n          sizeBytes: row['size_bytes']! as int,\n          sha256: row['sha256']! as String,\n        ),\n    ];\n  }\n",
       "count": 1
+    },
+    {
+      "before": "    final rows = await db.query(\n      'question_v2_payloads',\n      columns: <String>['payload_schema_version', 'payload_json'],\n      orderBy: 'question_id',\n    );\n    final identities = <(String, String)>{};\n    for (final row in rows) {\n",
+      "after": "    final identities = <(String, String)>{};\n    void collectRow(Map<String, Object?> row) {\n",
+      "count": 1
+    },
+    {
+      "before": "    return Set<(String, String)>.unmodifiable(identities);\n",
+      "after": "\n    // Each caller owns an isolated copy. Seek on its non-null primary key so\n    // each result holds at most one page of sidecar bodies.\n    const pageSize = 64;\n    Object? afterQuestionId;\n    while (true) {\n      final rows = await db.query(\n        'question_v2_payloads',\n        columns: const [\n          'question_id',\n          'payload_schema_version',\n          'payload_json'\n        ],\n        where: afterQuestionId == null ? null : 'question_id > ?',\n        whereArgs: afterQuestionId == null ? null : [afterQuestionId],\n        orderBy: 'question_id',\n        limit: pageSize,\n      );\n      for (final row in rows) {\n        collectRow(row);\n      }\n      if (rows.length < pageSize) break;\n      afterQuestionId = rows.last['question_id'] ??\n          (throw const BackupException(BackupFailure.databaseInvalid));\n    }\n    return Set<(String, String)>.unmodifiable(identities);\n",
+      "count": 1
     }
   ],
   "lib/services/backup/backup_restore_runtime.dart": [
