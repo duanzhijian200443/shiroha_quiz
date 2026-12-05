@@ -1784,7 +1784,7 @@ void main() {
         await original.rename(p.join(saved.path, 'sample'));
         await parent.rename(p.join(root.path, 'retired-parent'));
       } else {
-        // unlinkat retains the original parent across its rename.
+        // The transfer stays with the physical parent across its rename.
         await parent.rename(saved.path);
       }
       await parent.create();
@@ -1795,6 +1795,115 @@ void main() {
     expect(await original.readAsString(), 'replacement');
     expect(await File(p.join(saved.path, 'sample')).exists(), isFalse);
   });
+
+  final posix = Platform.isLinux || Platform.isAndroid;
+  test('POSIX startup admits LIVE through a search-only support ancestor',
+      () async {
+    final ancestor = Directory(p.join(temp.path, 'search-only'))..createSync();
+    final support = Directory(p.join(ancestor.path, 'private'))..createSync();
+    expect((await Process.run('chmod', ['0111', ancestor.path])).exitCode, 0);
+    addTearDown(() async {
+      expect((await Process.run('chmod', ['0700', ancestor.path])).exitCode, 0);
+    });
+    // Establish the effective permissions of the running UID. A privileged
+    // process that can still list the directory cannot prove this regression.
+    await expectLater(
+        ancestor.list().drain<void>(), throwsA(isA<FileSystemException>()));
+    final root = await BackupPreviewStaging.resolveRestoreRoot(support,
+        Directory(p.join(support.path, 'development', 'runtime', 'restore')));
+    final app = runtime(environmentRestoreRoot: root, admitLive: true);
+    addTearDown(app.simulatePreviewProcessExitForTesting);
+    final admitted = await app.recoverStartupIfNeeded();
+    expect(admitted.blocked, isFalse);
+    expect(admitted.failure, isNull);
+    expect(File(p.join(root.path, 'journal-access.lock')).existsSync(), isTrue);
+    expect(
+        () => BackupNativeFiles.lock(p.join(root.path, 'live-admission.lock'),
+            exclusive: true),
+        throwsA(isA<BackupException>().having(
+            (e) => e.failure, 'LIVE admission', BackupFailure.restoreBusy)));
+  }, skip: !posix);
+
+  for (final reoccupied in [false, true]) {
+    test(
+        'POSIX leaf transfer preserves a replacement link (reoccupied=$reoccupied)',
+        () async {
+      final parent = Directory(p.join(restoreRoot.path, 'staging', 'fixture'))
+        ..createSync(recursive: true);
+      final original = File(p.join(parent.path, 'sample'))
+        ..writeAsStringSync('original');
+      final saved = File(p.join(temp.path, 'saved'));
+      final target = File(p.join(temp.path, 'external'))
+        ..writeAsStringSync('external');
+      final link = Link(original.path);
+      await expectLater(
+          BackupNativeFiles.remove(restoreRoot, original,
+              afterBinding: () async {
+            await original.rename(saved.path);
+            await link.create(target.path);
+          }, afterClaim: () async {
+            if (reoccupied) await original.writeAsString('second arrival');
+          }),
+          throwsA(isA<BackupException>().having((e) => e.failure,
+              'changed leaf', BackupFailure.storageUnavailable)));
+      final relative = p.relative(original.path, from: restoreRoot.path);
+      Future<Set<String>> retry() => BackupNativeFiles.withPreviewCleanup(
+          restoreRoot, (cleanup) => cleanup.restorePending());
+      if (reoccupied) {
+        expect(await original.readAsString(), 'second arrival');
+        expect(await retry(), {relative});
+        final held = parent.listSync().whereType<Directory>().single;
+        expect(Link(p.join(held.path, 'entry')).targetSync(), target.path);
+        final other = runtime();
+        await other.prepareRestore(await exportPackage());
+        await other.simulatePreviewProcessExitForTesting();
+        final safeStage = previewParent()
+            .listSync()
+            .whereType<Directory>()
+            .singleWhere((directory) => !p.equals(directory.path, parent.path));
+        final partial = await runtime().recoverStartupIfNeeded();
+        expect(partial.blocked, isFalse);
+        expect(partial.failure, BackupFailure.storageUnavailable);
+        expect(await safeStage.exists(), isFalse);
+        expect(await original.readAsString(), 'second arrival');
+        final moved = await parent.rename(p.join(temp.path, 'moved-parent'));
+        await parent.create();
+        expect(await retry(), {relative});
+        expect(parent.listSync(), isEmpty);
+        await parent.delete();
+        await moved.rename(parent.path);
+        await original.rename(p.join(temp.path, 'kept-second'));
+      }
+      expect(await retry(), isEmpty);
+      expect(await link.target(), target.path);
+      expect(await saved.readAsString(), 'original');
+      expect(await target.readAsString(), 'external');
+    }, skip: !posix);
+  }
+
+  test(
+      'POSIX startup returns an interrupted transfer before reclaiming its preview',
+      () async {
+    final owner = runtime();
+    await owner.prepareRestore(await exportPackage());
+    final stage = previewDirectory();
+    final database = File(p.join(stage.path, BackupValues.databaseArchivePath));
+    await owner.simulatePreviewProcessExitForTesting();
+    final child = await previewProcess('--exit-after-posix-claim');
+    final errors = child.stderr.transform(utf8.decoder).join();
+    expect(await child.exitCode.timeout(const Duration(seconds: 30)), 0);
+    expect(await errors, isEmpty);
+    expect(database.existsSync(), isFalse);
+    expect(
+        restoreRoot.listSync().where((entry) => entry.path.endsWith('.held')),
+        hasLength(1));
+    final result = await runtime().recoverStartupIfNeeded();
+    expect(result.blocked, isFalse);
+    expect(result.failure, isNull);
+    expect(await previewParent().list().isEmpty, isTrue);
+    expect(restoreRoot.listSync().whereType<Link>(), isEmpty);
+    await expectLiveRestored();
+  }, skip: !posix);
 
   test('a different OS process retains its preview until it exits', () async {
     final child = await previewProcess(await exportPackage());

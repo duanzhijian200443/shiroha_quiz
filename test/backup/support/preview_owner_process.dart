@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
 
+import 'package:path/path.dart' as p;
 import 'package:shiroha_quiz/services/backup/backup_archive_io.dart';
 import 'package:shiroha_quiz/services/backup/backup_preview_staging.dart';
 import 'package:shiroha_quiz/domain/backup/backup_failure.dart';
@@ -10,11 +11,23 @@ import 'package:shiroha_quiz/domain/backup/backup_manifest.dart';
 import 'package:shiroha_quiz/domain/backup/backup_values.dart';
 import 'package:shiroha_quiz/domain/backup/restore_journal.dart';
 import 'package:shiroha_quiz/services/backup/backup_journal_store.dart';
+import 'package:shiroha_quiz/services/backup/backup_native_files.dart';
 import 'package:shiroha_quiz/services/backup/backup_profile_access.dart';
 import 'package:uuid/uuid.dart';
 
 /// A separate OS process owns an extracted synthetic stage and its real lock.
 Future<void> main(List<String> args, [Object? message]) async {
+  if (args.length == 2 && args[1] == '--exit-after-posix-claim') {
+    final root = Directory(args.first);
+    final stage = Directory(p.join(root.path, 'staging'))
+        .listSync(followLinks: false)
+        .whereType<Directory>()
+        .single;
+    await BackupNativeFiles.remove(
+        root, File(p.join(stage.path, BackupValues.databaseArchivePath)),
+        afterClaim: () async => exit(0));
+    exit(3);
+  }
   if (args.length == 2 &&
       args[1] == '--engine-admission' &&
       message is SendPort) {

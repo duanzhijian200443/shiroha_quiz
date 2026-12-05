@@ -1144,10 +1144,20 @@ An obstructed cleanup of an already valid committed journal remains retryable.
 
 Only listed staged files and their directories may be removed. Windows opens
 the child relative to its verified physical parent and requests disposition on
-that child handle. Linux and Android open each directory component without
-following links and unlink the child relative to its parent descriptor. A
-platform or filesystem that cannot establish the binding leaves the entry for
-retry. Filesystem links, Windows reparse points, unexpected entries and unmarked
+that child handle. Linux and Android traverse known ancestors with search-only,
+no-follow descriptors. They serialize orphan sweeps on the environment's
+private restore directory. The sweeper binds the candidate, then renames the
+public entry into a fresh owner-only directory beside it. For a regular file
+it compares the captured entry with a private hard link to the bound file.
+For a directory it compares the captured directory with its open descriptor.
+Only the matched private entry may be unlinked. A replacement is returned
+without overwriting its public name. If that name is occupied again, the
+new arrival and the captured object both survive. A private record ties the
+transfer directory to its environment-relative source. After process exit a
+sweep returns any pending entry to its original physical parent before
+rechecking preview ownership. Unresolved transfers retain the affected preview.
+A platform or filesystem that cannot establish the binding leaves the entry
+for retry. Filesystem links, Windows reparse points, unexpected entries and unmarked
 legacy directories are retained. The composition root resolves OS aliases at
 the application-support boundary. Exports, rollback copies, other environments
 and external packages are outside the cleanup scope. The manifest and receipt
@@ -1535,6 +1545,9 @@ The B0-V0 acceptance suite must cover:
     deferred cleanup, a refused LIVE upgrade and its handback, occupied primary
     slots with an older backup, duplicate stage receipts and a namespace change
     after the OS deletion handle or directory descriptor has been bound.
+    Linux exercises search-only ancestors under an unprivileged UID, a
+    replacement leaf link, an occupied return name and a process exit during
+    the transfer.
 
 ## 20. Contract authorities
 

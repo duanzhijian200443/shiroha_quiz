@@ -104,11 +104,26 @@ final class BackupPreviewStaging {
     await BackupJournalStore(keyRoot: root).requireAbsent();
     final staging = Directory(p.join(root.path, 'staging'));
     if (!await BackupFilesystem.isPlainDirectory(staging)) return;
+    await BackupNativeFiles.withPreviewCleanup(
+        root, (cleanup) => _reclaim(root, staging, cleanup, beforeDelete));
+  }
+
+  static Future<void> _reclaim(
+      Directory root,
+      Directory staging,
+      BackupPreviewCleanup cleanup,
+      Future<void> Function()? beforeDelete) async {
+    final retainedStages = <String>{};
+    for (final source in await cleanup.restorePending()) {
+      final child = p.split(source)[1];
+      retainedStages.add(_receiptName.firstMatch(child)?[3] ?? child);
+    }
     final claims = <String, List<FileSystemEntity>>{};
     await for (final entry in staging.list(followLinks: false)) {
       final match = _receiptName.firstMatch(p.basename(entry.path));
       if (match == null) continue;
       final stage = match[3]!;
+      if (retainedStages.contains(stage)) continue;
       final id = Platform.isWindows ? stage.toLowerCase() : stage;
       (claims[id] ??= []).add(entry);
     }
@@ -127,7 +142,7 @@ final class BackupPreviewStaging {
       try {
         final stage = Directory(p.join(entry.parent.path, match[3]!));
         try {
-          await _reclaimReceipt(root, entry, stage, beforeDelete);
+          await _reclaimReceipt(root, entry, stage, cleanup, beforeDelete);
         } catch (error) {
           // Another startup may finish the same released preview first. Both
           // names must actually be absent before treating its work as complete.
@@ -143,6 +158,9 @@ final class BackupPreviewStaging {
         _held.remove(key);
       }
     }
+    if (retainedStages.isNotEmpty) {
+      throw const BackupException(BackupFailure.storageUnavailable);
+    }
   }
 
   static Future<bool> _missingChild(Directory parent, String name) async {
@@ -152,8 +170,12 @@ final class BackupPreviewStaging {
         .any((e) => p.equals(p.basename(e.path), name)));
   }
 
-  static Future<void> _reclaimReceipt(Directory root, File receipt,
-      Directory stage, Future<void> Function()? beforeDelete) async {
+  static Future<void> _reclaimReceipt(
+      Directory root,
+      File receipt,
+      Directory stage,
+      BackupPreviewCleanup cleanup,
+      Future<void> Function()? beforeDelete) async {
     final id = p.basename(stage.path);
     final handle = await receipt.open(); // Never create a missing receipt.
     try {
@@ -184,7 +206,7 @@ final class BackupPreviewStaging {
             !BackupFilesystem.isPlainEntry(stage)) {
           return;
         }
-        if (!await _deletePreview(root, stage, digest, beforeDelete)) return;
+        if (!await _deletePreview(cleanup, stage, digest, beforeDelete)) return;
       } else {
         // Distinguish an inaccessible directory from an already removed stage.
         try {
@@ -197,18 +219,21 @@ final class BackupPreviewStaging {
     } finally {
       await handle.close();
     }
-    await BackupNativeFiles.remove(root, receipt);
+    await cleanup.remove(receipt);
   }
 
-  static Future<bool> _deletePreview(Directory root, Directory stage,
-      String digest, Future<void> Function()? beforeDelete) async {
+  static Future<bool> _deletePreview(
+      BackupPreviewCleanup cleanup,
+      Directory stage,
+      String digest,
+      Future<void> Function()? beforeDelete) async {
     final manifestFile =
         File(p.join(stage.path, BackupValues.manifestArchivePath));
     final kind =
         await FileSystemEntity.type(manifestFile.path, followLinks: false);
     if (kind == FileSystemEntityType.notFound) {
       if (!await stage.list(followLinks: false).isEmpty) return false;
-      await BackupNativeFiles.remove(root, stage);
+      await cleanup.remove(stage);
       return true;
     }
     if (kind != FileSystemEntityType.file ||
@@ -254,7 +279,7 @@ final class BackupPreviewStaging {
     // prove exactly the remaining subset on retry. Never delete recursively.
     for (final entry in [...removal, manifestFile, stage]) {
       await beforeDelete?.call();
-      await BackupNativeFiles.remove(root, entry);
+      await cleanup.remove(entry);
     }
     return true;
   }

@@ -3,9 +3,13 @@ import 'dart:ffi';
 import 'dart:io';
 
 import 'package:path/path.dart' as p;
+import 'package:uuid/uuid.dart';
 
 import '../../domain/backup/backup_failure.dart';
 import '../../domain/backup/backup_manifest.dart';
+import 'sha256.dart';
+
+part 'backup_posix_cleanup.dart';
 
 const _unavailable = BackupException(BackupFailure.storageUnavailable);
 const _busy = BackupException(BackupFailure.restoreBusy);
@@ -45,7 +49,37 @@ abstract final class BackupNativeFiles {
   /// No recursive removal, and no lookup through the original parent path
   /// after binding. Unsupported filesystems leave the preview retryable.
   static Future<void> remove(Directory root, FileSystemEntity entry,
-      {Future<void> Function()? afterBinding}) async {
+          {Future<void> Function()? afterBinding,
+          Future<void> Function()? afterClaim}) =>
+      withPreviewCleanup(
+          root,
+          (cleanup) => cleanup.remove(entry,
+              afterBinding: afterBinding, afterClaim: afterClaim));
+
+  static Future<T> withPreviewCleanup<T>(
+      Directory root, Future<T> Function(BackupPreviewCleanup) action) {
+    if (Platform.isWindows) return action(BackupPreviewCleanup._(root, null));
+    _Posix.requireSupported();
+    return _PosixCleanup.withRoot(
+        root, (fd) => action(BackupPreviewCleanup._(root, fd)));
+  }
+}
+
+/// One sweep owns the private transfer namespace until receipt inspection
+/// and deletion finish. A process exit releases its directory lock.
+final class BackupPreviewCleanup {
+  BackupPreviewCleanup._(this.root, this._rootFd);
+  final Directory root;
+  final int? _rootFd;
+
+  Future<Set<String>> restorePending() async {
+    final fd = _rootFd;
+    return fd == null ? <String>{} : _PosixCleanup.restorePending(fd);
+  }
+
+  Future<void> remove(FileSystemEntity entry,
+      {Future<void> Function()? afterBinding,
+      Future<void> Function()? afterClaim}) async {
     final path = p.normalize(entry.absolute.path);
     if (!p.isWithin(root.absolute.path, path)) throw _unavailable;
     final directory = entry is Directory;
@@ -60,25 +94,12 @@ abstract final class BackupNativeFiles {
       }
       return;
     }
-    _Posix.requireSupported();
-    final parent = _Posix.openDirectory(p.dirname(path));
+    final rootFd = _rootFd!;
+    final relative = p.relative(path, from: root.absolute.path);
+    final parent = _Posix.walk(rootFd, p.split(p.dirname(relative)));
     try {
-      final name = p.basename(path);
-      final anchored = '/proc/self/fd/$parent/$name';
-      final kind = FileSystemEntity.typeSync(anchored, followLinks: false);
-      if (kind !=
-          (directory
-              ? FileSystemEntityType.directory
-              : FileSystemEntityType.file)) {
-        throw _unavailable;
-      }
-      await afterBinding?.call();
-      // unlinkat does not follow the final component, including a symlink.
-      if (_utf8(name,
-              (ptr) => _Posix.unlinkAt(parent, ptr, directory ? 0x200 : 0)) !=
-          0) {
-        throw _unavailable;
-      }
+      await _PosixCleanup.remove(
+          rootFd, parent, relative, directory, afterBinding, afterClaim);
     } finally {
       _Posix.close(parent);
     }
@@ -156,6 +177,7 @@ abstract final class _Posix {
   }.contains(Abi.current());
   static int get noFollow => _arm ? 0x8000 : 0x20000;
   static int get _directory => (_arm ? 0x4000 : 0x10000) | noFollow;
+  static const _path = 0x200000;
   static const _closeOnExec = 0x80000;
   static final _openAt = _libc.lookupFunction<
       Int32 Function(Int32, Pointer<Uint8>, Int32, VarArgs<(Uint32,)>),
@@ -183,10 +205,20 @@ abstract final class _Posix {
 
   static int openDirectory(String path) {
     final parts = p.split(p.normalize(p.absolute(path)));
-    var fd = _open(-100, parts.first, _directory);
+    final root = _open(-100, parts.first, _directory | _path);
     try {
-      for (final name in parts.skip(1)) {
-        final child = _open(fd, name, _directory);
+      return walk(root, parts.skip(1));
+    } finally {
+      close(root);
+    }
+  }
+
+  // Referencing a known child needs search permission, not directory listing.
+  static int walk(int parent, Iterable<String> names) {
+    var fd = _open(parent, '.', _directory | _path);
+    try {
+      for (final name in names) {
+        final child = _open(fd, name, _directory | _path);
         close(fd);
         fd = child;
       }
