@@ -539,6 +539,8 @@ Future<bool> _matchesIndexedChunks(
       matched++;
     }
     if (lastPage) return true;
+    // Comparing this page can consume the request's remaining deadline.
+    check?.call();
   }
 }
 

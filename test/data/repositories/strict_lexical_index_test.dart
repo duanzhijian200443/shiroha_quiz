@@ -5,6 +5,7 @@ import 'package:shiroha_quiz/application/retrieval/retrieval.dart';
 import 'package:shiroha_quiz/application/retrieval/retrieval_ports.dart';
 import 'package:shiroha_quiz/application/retrieval/retrieval_service.dart';
 import 'package:shiroha_quiz/application/retrieval/semantic_embedding.dart';
+import 'package:shiroha_quiz/application/retrieval/semantic_request.dart';
 import 'package:shiroha_quiz/application/retrieval/strict_lexical_index.dart';
 import 'package:shiroha_quiz/core/database/database_helper.dart';
 import 'package:shiroha_quiz/data/repositories/retrieval_index_repository.dart';
@@ -230,6 +231,27 @@ void main() {
       await expectLater(strict([first, second], manifest), _fails(failure));
     });
   }
+
+  test('deadline reached while comparing a page prevents the next SELECT',
+      () async {
+    final chunks = await indexBodies(first, List.filled(257, 'tea'));
+    var now = DateTime.utc(2026);
+    final deadline = now.add(const Duration(seconds: 1));
+    final request = SemanticRequest(deadline: deadline, clock: () => now);
+    probe.onLastCheckRowRead = () => now = deadline;
+    var rankedQueries = 0;
+    probe.inspectQuery = (sql) {
+      if (sql.contains('retrieval_chunks_fts MATCH ?')) rankedQueries++;
+    };
+
+    await expectLater(
+        request.run(() =>
+            strict([first], {first.fileId: chunks}, check: request.check)),
+        _fails(SemanticFailure.deadlineExceeded));
+    expect(now, deadline);
+    expect(probe.chunkCheckPageSizes, [256]);
+    expect(rankedQueries, 0);
+  });
 
   test(
       'one read transaction covers every admitted query and withdrawal stops subsequent reads',

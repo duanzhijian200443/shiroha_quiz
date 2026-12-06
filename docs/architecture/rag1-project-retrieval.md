@@ -70,8 +70,9 @@ rows per page in the same transaction. The final page requests one extra row
 to detect surplus content, including for an empty build or a full final page.
 Only the preceding heading's lexical projection is reused within this check.
 Every chunk's body is projected individually. The complete-top-k fallback
-rechecks live access, cancellation and deadline after each page read and ranks
-in that same read transaction.
+rechecks live access, cancellation and deadline after each page read. After
+comparing a page, it checks again before starting the next read. Ranking runs
+in the same read transaction.
 
 A missing chunk or a changed projection triggers a rebuild in the existing
 transaction. Before cascading deletes for that file, every surviving content

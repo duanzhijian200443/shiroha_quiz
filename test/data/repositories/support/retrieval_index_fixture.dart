@@ -1,5 +1,7 @@
 // ignore_for_file: depend_on_referenced_packages
 
+import 'dart:collection';
+
 import 'package:shiroha_quiz/application/retrieval/retrieval.dart';
 import 'package:shiroha_quiz/core/database/database_helper.dart';
 import 'package:shiroha_quiz/domain/content/content_node.dart';
@@ -23,6 +25,7 @@ final class RetrievalRuntimeProbe {
   void Function()? afterChunkBatch;
   void Function(int? transactionId)? afterQuery;
   void Function(String sql)? inspectQuery;
+  void Function()? onLastCheckRowRead;
 
   DatabaseFactory wrap(DatabaseFactory delegate) {
     // ignore: experimental_member_use
@@ -40,7 +43,17 @@ final class RetrievalRuntimeProbe {
                   final columns = result['columns'] as List;
                   if (columns.contains('indexed_rowid') &&
                       columns.contains('ordinal')) {
-                    chunkCheckPageSizes.add((result['rows'] as List).length);
+                    final rows = result['rows'] as List;
+                    chunkCheckPageSizes.add(rows.length);
+                    final onRead = onLastCheckRowRead;
+                    if (onRead != null && rows.isNotEmpty) {
+                      final last = rows.last;
+                      // sqflite consumes the rows lazily after rawQuery returns.
+                      result['rows'] = UnmodifiableListView(rows.map((row) {
+                        if (identical(row, last)) onRead();
+                        return row;
+                      }));
+                    }
                   }
                 }
                 inspectQuery?.call(args['sql'] as String);
