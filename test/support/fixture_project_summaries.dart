@@ -6,7 +6,7 @@ Future<Set<String>> fixtureLinkedKeys(
   Future<List<String>> Function(String key) listProjectIds,
 ) async =>
     {
-      for (final key in candidates.toSet())
+      for (final key in Set<String>.of(candidates))
         if ((await listProjectIds(key)).isNotEmpty) key,
     };
 

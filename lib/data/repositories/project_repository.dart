@@ -312,7 +312,9 @@ class SqliteProjectRepository implements ProjectRepository {
     required String table,
     required String column,
   }) async {
-    final keys = candidates.toSet().toList(growable: false);
+    final keys = Set<String>.of(candidates)
+        .where(_canBindTextExactly)
+        .toList(growable: false);
     final linked = <String>{};
     if (keys.isEmpty) return linked;
 
@@ -332,6 +334,10 @@ class SqliteProjectRepository implements ProjectRepository {
     }
     return linked;
   }
+
+  // Runes combine valid pairs. SQLite can bind an unpaired surrogate as U+FFFD.
+  static bool _canBindTextExactly(String key) =>
+      key.runes.every((rune) => rune < 0xd800 || rune > 0xdfff);
 
   Future<void> _expectProject(DatabaseExecutor txn, String projectId) async {
     final rows = await txn.query(

@@ -12,7 +12,8 @@ void _expectMembershipReads(
   final boundKeys = <String>[];
   final returnedKeys = <String>[];
   expect(queries.map((query) => (query.arguments as List).length), batchSizes,
-      reason: table);
+      reason:
+          '$table returned ${queries.expand((query) => query.result!).length} rows');
   for (final query in queries) {
     final batch = (query.arguments as List).cast<String>();
     boundKeys.addAll(batch);
@@ -39,6 +40,7 @@ void _expectMembershipReads(
 
 void _unclassifiedAssetCases(
     U1WorkspaceFacade Function(StudyQuestionQueryPort) withCatalog) {
+  _exactMembershipKeyCases();
   for (final (fileCount, bankCount, fileBatches, bankBatches) in [
     (0, 0, <int>[], <int>[]),
     (256, 256, [256], [256]),
@@ -247,4 +249,98 @@ void _unclassifiedAssetCases(
       expect(reads.where((q) => q.sql.contains('project_banks')), isEmpty);
     });
   }
+}
+
+void _exactMembershipKeyCases() {
+  group('ProjectService exact membership', () {
+    const shared = 'linked-key';
+    const replacementAlias = 'alias\uFFFD';
+    const unpaired = ['alias\uD800', 'alias\uDC00'];
+    const bankKeys = {
+      shared,
+      'literal\uFFFD',
+      'pair\u{1F600}',
+      'e\u0301',
+      'Case',
+      ' spaced ',
+      'nul\u0000a',
+    };
+    late ProjectService service;
+    final reads = <_SqlRead>[];
+
+    setUp(() async {
+      await _openObservedDatabase((event) {
+        if (event is _SqlRead) reads.add(event);
+      });
+      service = ProjectService(repository: SqliteProjectRepository());
+      final space = await service.createProject(displayName: 'Synthetic');
+      await LibraryFileRepository().save(_file(shared, 1));
+      await service.attachFile(projectId: space.projectId, fileId: shared);
+      for (final name in {...bankKeys, replacementAlias}) {
+        await service.attachBank(projectId: space.projectId, bankName: name);
+      }
+    });
+
+    for (final (table, column) in const [
+      ('project_files', 'file_id'),
+      ('project_banks', 'bank_name'),
+    ]) {
+      final files = table == 'project_files';
+      Future<void> check(
+        Iterable<String> input, {
+        required List<int> batchSizes,
+        required Iterable<String> boundKeys,
+        required Set<String> linked,
+      }) async {
+        reads.clear();
+        final result = files
+            ? await service.findLinkedFileIds(input)
+            : await service.findLinkedBankNames(input);
+        _expectMembershipReads(reads,
+            table: table,
+            column: column,
+            batchSizes: batchSizes,
+            candidates: boundKeys,
+            linked: linked);
+        expect(result, linked);
+      }
+
+      test('$table uses string values across identity-set batch boundaries',
+          () async {
+        final distinct = [shared, for (var i = 1; i < 256; i++) 'other-$i'];
+        final copy = String.fromCharCodes(shared.codeUnits);
+        final input = [...distinct, copy];
+        final identities = Set<String>.identity()..addAll(input);
+        expect(copy, shared);
+        expect(identical(shared, copy), isFalse);
+        expect(identities, hasLength(257));
+        for (final candidates in [input, identities]) {
+          await check(candidates,
+              batchSizes: [256], boundKeys: distinct, linked: {shared});
+        }
+      });
+
+      test('$table skips SQL when all keys contain unpaired surrogates',
+          () async {
+        await check(unpaired, batchSizes: [], boundKeys: [], linked: {});
+        await check([replacementAlias],
+            batchSizes: [1],
+            boundKeys: [replacementAlias],
+            linked: files ? {} : {replacementAlias});
+      });
+
+      test('$table binds only the lossless keys of a mixed batch', () async {
+        final valid = [...bankKeys, '\u00E9', 'case', 'spaced', 'nul\u0000b'];
+        for (var i = valid.length; i < 256; i++) {
+          valid.add('other-$i');
+        }
+        // Put the two malformed keys on opposite sides of the old batch cutoff.
+        final input = [...valid.take(255), ...unpaired, valid.last];
+        await check(input,
+            batchSizes: [256],
+            boundKeys: valid,
+            linked: files ? {shared} : bankKeys);
+      });
+    }
+  });
 }
