@@ -241,6 +241,21 @@
       "before": "  Future<BackupRestoreSuccess> commitPreparedRestore({\n    Future<void> Function()? beforeCommitted,\n  }) async {\n    final staged = _staged;\n    if (staged == null) {\n",
       "after": "  Future<BackupRestoreSuccess> commitPreparedRestore({\n    Future<void> Function()? beforeCommitted,\n  }) =>\n      _access.withJournal(() => _access\n          .withExclusiveLive(() => _commitPreparedRestore(beforeCommitted)));\n\n  Future<BackupRestoreSuccess> _commitPreparedRestore(\n      Future<void> Function()? beforeCommitted) async {\n    final staged = _staged;\n    if (staged == null) {\n",
       "count": 1
+    },
+    {
+      "before": "      final contentRecords = _contentAssets == null\n          ? const <ContentAssetRecord>[]\n          : await _contentAssets.listAssets();\n",
+      "after": "      final contentRecords = referencedAssetIdentities.isEmpty\n          ? const <ContentAssetRecord>[]\n          : await _contentAssets!\n              .listAssets(identities: referencedAssetIdentities);\n",
+      "count": 1
+    },
+    {
+      "before": "        final sourceBytes = store.readAssetBytes(\n          sourceId: identity.$1,\n          localAssetId: identity.$2,\n        );\n        if (sourceBytes == null || sourceBytes.isEmpty) {\n",
+      "after": "        final sourceBytes = store.readAssetBytes(\n          sourceId: identity.$1,\n          localAssetId: identity.$2,\n          requirePlainFile: true,\n        );\n        if (sourceBytes == null ||\n            sourceBytes.isEmpty ||\n            sourceBytes.length != record.sizeBytes) {\n",
+      "count": 1
+    },
+    {
+      "before": "        await File(targetPath).parent.create(recursive: true);\n        await File(targetPath).writeAsBytes(sourceBytes, flush: true);\n        final measured = (\n          sizeBytes: sourceBytes.length,\n",
+      "after": "        final target = File(targetPath);\n        await target.parent.create(recursive: true);\n        await target.writeAsBytes(sourceBytes, flush: true);\n        final measured = (\n          sizeBytes: await target.length(),\n",
+      "count": 1
     }
   ]
 }

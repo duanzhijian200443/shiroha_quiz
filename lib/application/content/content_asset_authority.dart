@@ -106,9 +106,12 @@ abstract interface class ContentAssetStore {
     ContentAssetCandidateLease lease,
   );
 
+  /// With [requirePlainFile], recheck that the managed file and its directories
+  /// are regular entries before reading it for the backup copy.
   List<int>? readAssetBytes({
     required String sourceId,
     required String localAssetId,
+    bool requirePlainFile = false,
   });
 
   Future<bool> assetExists({
@@ -116,7 +119,10 @@ abstract interface class ContentAssetStore {
     required String localAssetId,
   });
 
-  Future<List<ContentAssetRecord>> listAssets();
+  /// Lists healthy assets in source-qualified order. With [identities], only
+  /// matching files may be opened. An empty selection needs no inventory.
+  Future<List<ContentAssetRecord>> listAssets(
+      {Set<(String, String)>? identities});
 }
 
 /// Application port used by the persistence boundary to prove that every

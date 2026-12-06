@@ -93,8 +93,12 @@ final class _VisibilityFailingStore implements ContentAssetStore {
   List<int>? readAssetBytes({
     required String sourceId,
     required String localAssetId,
+    bool requirePlainFile = false,
   }) =>
-      delegate.readAssetBytes(sourceId: sourceId, localAssetId: localAssetId);
+      delegate.readAssetBytes(
+          sourceId: sourceId,
+          localAssetId: localAssetId,
+          requirePlainFile: requirePlainFile);
 
   @override
   Future<bool> assetExists({
@@ -104,7 +108,9 @@ final class _VisibilityFailingStore implements ContentAssetStore {
       delegate.assetExists(sourceId: sourceId, localAssetId: localAssetId);
 
   @override
-  Future<List<ContentAssetRecord>> listAssets() => delegate.listAssets();
+  Future<List<ContentAssetRecord>> listAssets(
+          {Set<(String, String)>? identities}) =>
+      delegate.listAssets(identities: identities);
 }
 
 final class _ResetProbe implements ContentAssetReclamationResetPort {
@@ -171,8 +177,12 @@ final class _ResetOrderWitnessStore implements ContentAssetStore {
   List<int>? readAssetBytes({
     required String sourceId,
     required String localAssetId,
+    bool requirePlainFile = false,
   }) =>
-      delegate.readAssetBytes(sourceId: sourceId, localAssetId: localAssetId);
+      delegate.readAssetBytes(
+          sourceId: sourceId,
+          localAssetId: localAssetId,
+          requirePlainFile: requirePlainFile);
 
   @override
   Future<bool> assetExists({
@@ -182,7 +192,9 @@ final class _ResetOrderWitnessStore implements ContentAssetStore {
       delegate.assetExists(sourceId: sourceId, localAssetId: localAssetId);
 
   @override
-  Future<List<ContentAssetRecord>> listAssets() => delegate.listAssets();
+  Future<List<ContentAssetRecord>> listAssets(
+          {Set<(String, String)>? identities}) =>
+      delegate.listAssets(identities: identities);
 }
 
 final class _ImportEngineRepository extends AiEngineRepository {
@@ -1606,10 +1618,12 @@ final class _IncompleteRollbackStore implements ContentAssetStore {
   List<int>? readAssetBytes({
     required String sourceId,
     required String localAssetId,
+    bool requirePlainFile = false,
   }) =>
       _delegate.readAssetBytes(
         sourceId: sourceId,
         localAssetId: localAssetId,
+        requirePlainFile: requirePlainFile,
       );
 
   @override
@@ -1620,5 +1634,7 @@ final class _IncompleteRollbackStore implements ContentAssetStore {
       _delegate.assetExists(sourceId: sourceId, localAssetId: localAssetId);
 
   @override
-  Future<List<ContentAssetRecord>> listAssets() => _delegate.listAssets();
+  Future<List<ContentAssetRecord>> listAssets(
+          {Set<(String, String)>? identities}) =>
+      _delegate.listAssets(identities: identities);
 }
