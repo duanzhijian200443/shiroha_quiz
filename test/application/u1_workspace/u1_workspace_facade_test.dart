@@ -686,7 +686,8 @@ void main() {
       while (linked.length < count) {
         final i = linked.length;
         final id = 'linked-${(257 - i).toString().padLeft(3, '0')}';
-        final file = _file(id, i % 5);
+        // The second batch supplies linked-257, a member of the newest group.
+        final file = _file(id, i == 0 ? 4 : i % 5);
         await library.save(file);
         await sqliteFacade.attachFile(projectId: space.projectId, fileId: id);
         linked.add(file);
@@ -729,6 +730,11 @@ void main() {
               (f.fileId, f.displayName, f.mimeType, f.sizeBytes, f.createdAt)),
           expected.map((f) =>
               (f.fileId, f.displayName, f.mimeType, f.sizeBytes, f.createdAt)));
+      if (count == 257) {
+        expect(boundIds.last, ['linked-257']);
+        expect(detail.files.take(sizes.first).map((file) => file.fileId),
+            contains('linked-257'));
+      }
       expect(detail.files.clear, throwsUnsupportedError);
     }
 
