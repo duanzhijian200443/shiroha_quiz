@@ -123,6 +123,11 @@ final class _FakeProjectRepository implements ProjectRepository {
   Future<List<String>> listProjectIdsForFile(String fileId) async => const [];
   @override
   Future<List<String>> listProjectIdsForBank(String bankName) async => const [];
+  @override
+  Future<Set<String>> findLinkedFileIds(Iterable<String> fileIds) async => {};
+  @override
+  Future<Set<String>> findLinkedBankNames(Iterable<String> bankNames) async =>
+      {};
 }
 
 final class _FakeFolderRepository implements LibraryFolderRepositoryPort {

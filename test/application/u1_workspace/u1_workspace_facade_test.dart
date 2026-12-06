@@ -10,6 +10,7 @@ import 'package:shiroha_quiz/application/parsed_artifacts/parsed_artifact_lifecy
 import 'package:shiroha_quiz/application/projects/project_repository.dart';
 import 'package:shiroha_quiz/application/projects/project_service.dart';
 import 'package:shiroha_quiz/application/study_query/study_query_dtos.dart';
+import 'package:shiroha_quiz/application/study_query/study_query_error.dart';
 import 'package:shiroha_quiz/application/study_query/study_query_ports.dart';
 import 'package:shiroha_quiz/application/study_query/study_query_service.dart';
 import 'package:shiroha_quiz/application/u1_workspace/u1_workspace_dtos.dart';
@@ -30,6 +31,8 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import '../../support/fixture_project_summaries.dart';
 import '../../support/in_memory_recent_library_files.dart';
+
+part 'unclassified_asset_cases.dart';
 
 const _sha = 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad';
 
@@ -267,6 +270,14 @@ final class _Projects implements ProjectRepository {
       (files[projectId]?.toList() ?? <String>[])..sort();
 
   @override
+  Future<Set<String>> findLinkedFileIds(Iterable<String> fileIds) =>
+      fixtureLinkedKeys(fileIds, listProjectIdsForFile);
+
+  @override
+  Future<Set<String>> findLinkedBankNames(Iterable<String> bankNames) =>
+      fixtureLinkedKeys(bankNames, listProjectIdsForBank);
+
+  @override
   Future<List<String>> listProjectIdsForBank(String bankName) async =>
       projects.keys
           .where((id) => banks[id]?.contains(bankName) ?? false)
@@ -295,9 +306,10 @@ final class _Projects implements ProjectRepository {
 }
 
 final class _QuestionPort extends Fake implements StudyQuestionQueryPort {
-  _QuestionPort(this.banks);
+  _QuestionPort(this.banks, {this.nextPage});
 
   final List<QuestionBankSummary> banks;
+  final StudyPage<QuestionBankSummary> Function(String afterBankName)? nextPage;
 
   @override
   Future<StudyPage<QuestionBankSummary>> listStudyQuestionBanks({
@@ -305,6 +317,10 @@ final class _QuestionPort extends Fake implements StudyQuestionQueryPort {
     required int limit,
     String? afterBankName,
   }) async {
+    final readNext = nextPage;
+    if (afterBankName != null && readNext != null) {
+      return readNext(afterBankName);
+    }
     final start = afterBankName == null
         ? 0
         : banks.indexWhere((bank) => bank.bankName == afterBankName) + 1;
@@ -450,6 +466,9 @@ void main() {
     deletion = _Deletion();
     facade = buildFacade(files);
   });
+
+  _unclassifiedAssetCases((banks) => buildFacade(LibraryFileRepository(),
+      projectRepository: SqliteProjectRepository(), banks: banks));
 
   test('recent reads and projects only the legacy top twenty on SQLite',
       () async {

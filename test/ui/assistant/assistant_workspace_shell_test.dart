@@ -453,6 +453,14 @@ final class _Projects extends Fake implements ProjectRepository {
   }
 
   @override
+  Future<Set<String>> findLinkedFileIds(Iterable<String> fileIds) =>
+      fixtureLinkedKeys(fileIds, listProjectIdsForFile);
+
+  @override
+  Future<Set<String>> findLinkedBankNames(Iterable<String> bankNames) =>
+      fixtureLinkedKeys(bankNames, listProjectIdsForBank);
+
+  @override
   Future<List<String>> listProjectIdsForFile(String fileId) async {
     if (failReads) throw StateError('project read failure');
     return projects.keys

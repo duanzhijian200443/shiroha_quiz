@@ -1,6 +1,15 @@
 import 'package:shiroha_quiz/application/projects/project_repository.dart';
 import 'package:shiroha_quiz/domain/projects/project.dart';
 
+Future<Set<String>> fixtureLinkedKeys(
+  Iterable<String> candidates,
+  Future<List<String>> Function(String key) listProjectIds,
+) async =>
+    {
+      for (final key in candidates.toSet())
+        if ((await listProjectIds(key)).isNotEmpty) key,
+    };
+
 List<ProjectWithCounts> fixtureProjectSummaries(
   Iterable<Project> projects, {
   Map<String, Set<String>> files = const {},

@@ -248,23 +248,21 @@ final class U1WorkspaceFacade {
   }
 
   Future<UnclassifiedAssets> getUnclassifiedAssets() async {
-    final files = <LibraryFileSummary>[];
-    for (final file in await _fileRepository.findAll()) {
-      if ((await _projectService.listProjectIdsForFile(file.fileId)).isEmpty) {
-        files.add(_fileSummary(file));
-      }
-    }
-    files.sort(_newestFileFirst);
-    final banks = <QuestionBankSummary>[];
-    for (final bank in await listQuestionBanks()) {
-      if ((await _projectService.listProjectIdsForBank(bank.bankName))
-          .isEmpty) {
-        banks.add(bank);
-      }
-    }
+    final allFiles = await _fileRepository.findAll();
+    final linkedFileIds = await _projectService
+        .findLinkedFileIds(allFiles.map((file) => file.fileId));
+    final files = [
+      for (final file in allFiles)
+        if (!linkedFileIds.contains(file.fileId)) _fileSummary(file),
+    ]..sort(_newestFileFirst);
+
+    final banks = await listQuestionBanks();
+    final linkedBankNames = await _projectService
+        .findLinkedBankNames(banks.map((bank) => bank.bankName));
     return UnclassifiedAssets(
       files: List<LibraryFileSummary>.unmodifiable(files),
-      banks: List<QuestionBankSummary>.unmodifiable(banks),
+      banks: List<QuestionBankSummary>.unmodifiable(
+          banks.where((bank) => !linkedBankNames.contains(bank.bankName))),
     );
   }
 
