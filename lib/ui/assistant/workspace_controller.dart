@@ -353,6 +353,9 @@ class FileLibraryController extends ChangeNotifier {
   final Map<String, Future<bool>> _pendingFileDeletions =
       <String, Future<bool>>{};
 
+  /// A pushed file route can stay mounted after its controller's owner leaves.
+  bool get isDisposed => _disposed;
+
   bool isFileDeletionPending(String fileId) =>
       _pendingFileDeletions.containsKey(fileId);
 
@@ -413,18 +416,19 @@ class FileLibraryController extends ChangeNotifier {
   }
 
   Future<LibraryFolderSummary?> createFolder(String displayName) async {
+    if (_disposed) return null;
     try {
       final created = await facade.createLibraryFolder(displayName);
       await load();
       return created;
     } catch (error) {
-      errorMessage = _folderError(error, action: '创建');
-      notifyListeners();
+      _reportActionError(_folderError(error, action: '创建'));
       return null;
     }
   }
 
   Future<bool> renameFolder(String folderId, String displayName) async {
+    if (_disposed) return false;
     try {
       await facade.renameLibraryFolder(
         folderId: folderId,
@@ -433,15 +437,16 @@ class FileLibraryController extends ChangeNotifier {
       await load();
       return true;
     } catch (error) {
-      errorMessage = _folderError(error, action: '重命名');
-      notifyListeners();
+      _reportActionError(_folderError(error, action: '重命名'));
       return false;
     }
   }
 
   Future<bool> deleteFolder(String folderId) async {
+    if (_disposed) return false;
     try {
       await facade.deleteLibraryFolder(folderId);
+      if (_disposed) return true;
       if (selectedFolderId == folderId) {
         selectedFolderId = null;
         view = FileLibraryView.unclassified;
@@ -449,8 +454,7 @@ class FileLibraryController extends ChangeNotifier {
       await load();
       return true;
     } catch (error) {
-      errorMessage = _folderError(error, action: '删除');
-      notifyListeners();
+      _reportActionError(_folderError(error, action: '删除'));
       return false;
     }
   }
@@ -459,6 +463,7 @@ class FileLibraryController extends ChangeNotifier {
     required String fileId,
     String? folderId,
   }) async {
+    if (_disposed) return false;
     try {
       if (folderId == null) {
         await facade.removeLibraryFileFromFolder(fileId);
@@ -472,8 +477,7 @@ class FileLibraryController extends ChangeNotifier {
       await _refreshSelectedMetadata(fileId);
       return true;
     } catch (error) {
-      errorMessage = _folderError(error, action: '移动');
-      notifyListeners();
+      _reportActionError(_folderError(error, action: '移动'));
       return false;
     }
   }
@@ -483,18 +487,17 @@ class FileLibraryController extends ChangeNotifier {
   Future<bool> deleteFile(String fileId) {
     final pending = _pendingFileDeletions[fileId];
     if (pending != null) return pending;
+    if (_disposed) return Future.value(false);
 
-    final operation = _deleteFileOnce(fileId);
+    late final Future<bool> operation;
+    operation = _deleteFileOnce(fileId).whenComplete(() {
+      if (identical(_pendingFileDeletions[fileId], operation)) {
+        _pendingFileDeletions.remove(fileId);
+        if (!_disposed) notifyListeners();
+      }
+    });
     _pendingFileDeletions[fileId] = operation;
     if (!_disposed) notifyListeners();
-    unawaited(
-      operation.whenComplete(() {
-        if (identical(_pendingFileDeletions[fileId], operation)) {
-          _pendingFileDeletions.remove(fileId);
-          if (!_disposed) notifyListeners();
-        }
-      }),
-    );
     return operation;
   }
 
@@ -508,7 +511,9 @@ class FileLibraryController extends ChangeNotifier {
     errorMessage = null;
     lastDeletionResult = null;
     try {
-      lastDeletionResult = await facade.deleteLibraryFile(fileId);
+      final result = await facade.deleteLibraryFile(fileId);
+      if (_disposed) return true;
+      lastDeletionResult = result;
       if (selectedDetail?.file.fileId == fileId) {
         ++_detailRequest;
         selectedDetail = null;
@@ -518,8 +523,7 @@ class FileLibraryController extends ChangeNotifier {
       await load();
       return true;
     } catch (_) {
-      errorMessage = '删除失败，请稍后重试；文件状态未改变';
-      notifyListeners();
+      _reportActionError('删除失败，请稍后重试；文件状态未改变');
       return false;
     }
   }
@@ -654,6 +658,7 @@ class FileLibraryController extends ChangeNotifier {
     required String externalPath,
     required String displayName,
   }) async {
+    if (_disposed) return false;
     try {
       await facade.ingestSelectedFile(
         externalPath: externalPath,
@@ -662,8 +667,7 @@ class FileLibraryController extends ChangeNotifier {
       await load();
       return true;
     } catch (_) {
-      errorMessage = '无法添加文件，请确认文件可读取后重试';
-      notifyListeners();
+      _reportActionError('无法添加文件，请确认文件可读取后重试');
       return false;
     }
   }
@@ -673,6 +677,7 @@ class FileLibraryController extends ChangeNotifier {
     required String projectId,
     required bool attached,
   }) async {
+    if (_disposed) return;
     try {
       if (attached) {
         await facade.attachFile(projectId: projectId, fileId: fileId);
@@ -682,9 +687,14 @@ class FileLibraryController extends ChangeNotifier {
       await load();
       await _refreshSelectedMetadata(fileId);
     } catch (_) {
-      errorMessage = '无法更新文件关联，请稍后重试';
-      notifyListeners();
+      _reportActionError('无法更新文件关联，请稍后重试');
     }
+  }
+
+  void _reportActionError(String message) {
+    if (_disposed) return;
+    errorMessage = message;
+    notifyListeners();
   }
 
   String _folderError(Object error, {required String action}) {

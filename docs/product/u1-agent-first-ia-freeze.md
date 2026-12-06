@@ -161,6 +161,16 @@ A selection without a matching snapshot shows a loading indicator and, on
 failure, an error with a retry action. Its rows or empty state appear after a
 successful read.
 
+The Assistant shell owns its File Library controller across destination
+changes, including a return to the conversation. The File Library opened
+from Profile owns its controller for the lifetime of that route. Closing a
+file detail keeps the library owner alive. When the owner is disposed,
+Application continues any submitted folder edit, file move, ingestion,
+permanent deletion or Learning Space link change. The controller stops
+accepting these actions, including a late file-picker selection, and stops
+refreshing or publishing their UI results. A pushed file route checks the
+same owner before showing feedback or navigating on completion.
+
 ## 5. Learning Space semantics
 
 ```text
