@@ -118,15 +118,16 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
     final destination = File(p.normalize(p.absolute(destinationPath)));
     await destination.parent.create(recursive: true);
     final operationId = _operationIdFactory();
+    final tempPackage = File(p.join(
+      destination.parent.path,
+      '${p.basename(destination.path)}.$operationId.tmp',
+    ));
     final workspace = await Directory(
       p.join(_restoreRoot.path, 'export', operationId),
     ).create(recursive: true);
-    final tempPackage = p.join(
-      destination.parent.path,
-      '${p.basename(destination.path)}.$operationId.tmp',
-    );
-    String? publishBackupPath;
-    var preservePublishBackup = false;
+    File? supersededBackup;
+    late final BackupExportSummary summary;
+    (Object, StackTrace)? failure;
     try {
       final snapshotPath = p.join(
         workspace.path,
@@ -286,63 +287,69 @@ final class BackupRestoreRuntime implements BackupRestoreOperations {
       );
 
       await BackupArchiveIo.writeStoredPackage(
-        packagePath: tempPackage,
+        packagePath: tempPackage.path,
         manifestPath: manifestPath,
         databasePath: snapshotPath,
         files: copiedFiles,
       );
       await BackupArchiveIo.verifyPackage(
-        packagePath: tempPackage,
+        packagePath: tempPackage.path,
         manifest: manifest,
       );
 
       if (await destination.exists()) {
-        publishBackupPath = p.join(
+        final previous = await destination.rename(p.join(
           destination.parent.path,
           '${p.basename(destination.path)}.$operationId.bak',
-        );
-        await destination.rename(publishBackupPath);
+        ));
         try {
           await _faultInjector.beforeExportPublish();
-          await File(tempPackage).rename(destination.path);
+          await tempPackage.rename(destination.path);
         } catch (_) {
           try {
-            if (!await destination.exists() &&
-                await File(publishBackupPath).exists()) {
-              await File(publishBackupPath).rename(destination.path);
-            } else {
-              preservePublishBackup = true;
+            if (!await destination.exists() && await previous.exists()) {
+              await previous.rename(destination.path);
             }
           } catch (_) {
-            preservePublishBackup = true;
+            // The prior package remains recoverable at its sibling path.
           }
           rethrow;
         }
+        supersededBackup = previous;
         try {
-          await File(publishBackupPath).delete();
+          await previous.delete();
         } catch (_) {
-          // A verified new package is already published. Retaining the
-          // sibling old copy is safer than turning cleanup into failure.
+          // Retry an interrupted deletion during export cleanup.
         }
       } else {
         await _faultInjector.beforeExportPublish();
-        await File(tempPackage).rename(destination.path);
+        await tempPackage.rename(destination.path);
       }
 
-      return BackupExportSummary(
+      summary = BackupExportSummary(
         fileName: p.basename(destinationPath),
         schemaVersion: snapshot.schemaVersion,
         fileCount: snapshot.files.length,
         databaseSizeBytes: manifest.database.sizeBytes,
         managedBytes: managedBytes,
       );
+    } catch (error, stack) {
+      failure = (error, stack);
     } finally {
-      await _deleteIfExists(workspace);
-      await _deleteIfExists(File(tempPackage));
-      if (!preservePublishBackup && publishBackupPath != null) {
-        await _deleteIfExists(File(publishBackupPath));
+      for (final entry in <FileSystemEntity>[
+        workspace,
+        tempPackage,
+        if (supersededBackup != null) supersededBackup,
+      ]) {
+        try {
+          await _deleteIfExists(entry);
+        } catch (error, stack) {
+          failure ??= (error, stack);
+        }
       }
     }
+    if (failure != null) Error.throwWithStackTrace(failure.$1, failure.$2);
+    return summary;
   }
 
   @override

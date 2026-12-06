@@ -256,6 +256,46 @@
       "before": "        await File(targetPath).parent.create(recursive: true);\n        await File(targetPath).writeAsBytes(sourceBytes, flush: true);\n        final measured = (\n          sizeBytes: sourceBytes.length,\n",
       "after": "        final target = File(targetPath);\n        await target.parent.create(recursive: true);\n        await target.writeAsBytes(sourceBytes, flush: true);\n        final measured = (\n          sizeBytes: await target.length(),\n",
       "count": 1
+    },
+    {
+      "before": "    final operationId = _operationIdFactory();\n    final workspace = await Directory(\n",
+      "after": "    final operationId = _operationIdFactory();\n    final tempPackage = File(p.join(\n      destination.parent.path,\n      '${p.basename(destination.path)}.$operationId.tmp',\n    ));\n    final workspace = await Directory(\n",
+      "count": 1
+    },
+    {
+      "before": "    ).create(recursive: true);\n    final tempPackage = p.join(\n      destination.parent.path,\n      '${p.basename(destination.path)}.$operationId.tmp',\n    );\n    String? publishBackupPath;\n    var preservePublishBackup = false;\n    try {\n",
+      "after": "    ).create(recursive: true);\n    File? supersededBackup;\n    late final BackupExportSummary summary;\n    (Object, StackTrace)? failure;\n    try {\n",
+      "count": 1
+    },
+    {
+      "before": "      await BackupArchiveIo.writeStoredPackage(\n        packagePath: tempPackage,\n        manifestPath: manifestPath,\n",
+      "after": "      await BackupArchiveIo.writeStoredPackage(\n        packagePath: tempPackage.path,\n        manifestPath: manifestPath,\n",
+      "count": 1
+    },
+    {
+      "before": "      await BackupArchiveIo.verifyPackage(\n        packagePath: tempPackage,\n        manifest: manifest,\n",
+      "after": "      await BackupArchiveIo.verifyPackage(\n        packagePath: tempPackage.path,\n        manifest: manifest,\n",
+      "count": 1
+    },
+    {
+      "before": "      if (await destination.exists()) {\n        publishBackupPath = p.join(\n          destination.parent.path,\n          '${p.basename(destination.path)}.$operationId.bak',\n        );\n        await destination.rename(publishBackupPath);\n        try {\n          await _faultInjector.beforeExportPublish();\n          await File(tempPackage).rename(destination.path);\n        } catch (_) {\n          try {\n            if (!await destination.exists() &&\n                await File(publishBackupPath).exists()) {\n              await File(publishBackupPath).rename(destination.path);\n            } else {\n              preservePublishBackup = true;\n            }\n          } catch (_) {\n            preservePublishBackup = true;\n          }\n",
+      "after": "      if (await destination.exists()) {\n        final previous = await destination.rename(p.join(\n          destination.parent.path,\n          '${p.basename(destination.path)}.$operationId.bak',\n        ));\n        try {\n          await _faultInjector.beforeExportPublish();\n          await tempPackage.rename(destination.path);\n        } catch (_) {\n          try {\n            if (!await destination.exists() && await previous.exists()) {\n              await previous.rename(destination.path);\n            }\n          } catch (_) {\n            // The prior package remains recoverable at its sibling path.\n          }\n",
+      "count": 1
+    },
+    {
+      "before": "        }\n        try {\n          await File(publishBackupPath).delete();\n        } catch (_) {\n          // A verified new package is already published. Retaining the\n          // sibling old copy is safer than turning cleanup into failure.\n        }\n",
+      "after": "        }\n        supersededBackup = previous;\n        try {\n          await previous.delete();\n        } catch (_) {\n          // Retry an interrupted deletion during export cleanup.\n        }\n",
+      "count": 1
+    },
+    {
+      "before": "        await _faultInjector.beforeExportPublish();\n        await File(tempPackage).rename(destination.path);\n      }\n\n      return BackupExportSummary(\n        fileName: p.basename(destinationPath),\n",
+      "after": "        await _faultInjector.beforeExportPublish();\n        await tempPackage.rename(destination.path);\n      }\n\n      summary = BackupExportSummary(\n        fileName: p.basename(destinationPath),\n",
+      "count": 1
+    },
+    {
+      "before": "      );\n    } finally {\n      await _deleteIfExists(workspace);\n      await _deleteIfExists(File(tempPackage));\n      if (!preservePublishBackup && publishBackupPath != null) {\n        await _deleteIfExists(File(publishBackupPath));\n      }\n    }\n  }\n",
+      "after": "      );\n    } catch (error, stack) {\n      failure = (error, stack);\n    } finally {\n      for (final entry in <FileSystemEntity>[\n        workspace,\n        tempPackage,\n        if (supersededBackup != null) supersededBackup,\n      ]) {\n        try {\n          await _deleteIfExists(entry);\n        } catch (error, stack) {\n          failure ??= (error, stack);\n        }\n      }\n    }\n    if (failure != null) Error.throwWithStackTrace(failure.$1, failure.$2);\n    return summary;\n  }\n",
+      "count": 1
     }
   ]
 }

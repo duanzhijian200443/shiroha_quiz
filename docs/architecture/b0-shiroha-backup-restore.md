@@ -697,6 +697,16 @@ External directory delivery follows the observation and retry rules below.
 - If, after T0, an original referenced by the snapshot is concurrently
   deleted or changed, this export must fail and delete the temporary package.
   It must never publish an incomplete backup.
+- The archive writer owns each input and output handle as soon as it opens
+  the file. On stream construction, encoding, write or final flush failure it
+  discards pending output and closes every acquired handle before returning.
+  A close error still allows the remaining handles to be closed. The caller
+  attempts cleanup of the workspace and temporary package independently.
+  The first failure and its stack reach the existing safe error mapping.
+- A previous destination moved to a sibling `.bak` is eligible for deletion
+  after the verified replacement has been renamed into place. If publication
+  fails and the previous destination cannot be restored, that sibling stays
+  available for recovery.
 
 ### Android directory export
 

@@ -23,6 +23,32 @@ import 'package:shiroha_quiz/services/backup/backup_disk_space.dart';
 import 'package:shiroha_quiz/services/backup/backup_restore_runtime.dart';
 import 'package:shiroha_quiz/services/file_library/managed_file_storage_adapter.dart';
 
+import 'support/export_file_probe.dart';
+
+final class _UndeletableWorkspace extends Fake implements Directory {
+  _UndeletableWorkspace(this.directory);
+
+  final Directory directory;
+  final error = StateError('synthetic workspace deletion failure');
+  var deleteAttempts = 0;
+
+  @override
+  String get path => directory.path;
+  @override
+  Future<Directory> create({bool recursive = false}) async {
+    await directory.create(recursive: recursive);
+    return this;
+  }
+
+  @override
+  Future<bool> exists() => directory.exists();
+  @override
+  Future<FileSystemEntity> delete({bool recursive = false}) async {
+    deleteAttempts++;
+    throw error;
+  }
+}
+
 final class _InfiniteDisk implements BackupDiskSpaceProbe {
   const _InfiniteDisk();
   @override
@@ -877,6 +903,119 @@ void main() {
       File('$destination.publish-test.bak').existsSync(),
       isFalse,
     );
+  });
+
+  for (final hasPrevious in [false, true]) {
+    test('archive write fails before publication with previous=$hasPrevious',
+        () async {
+      const id = 'failed-write';
+      final destination = File(p.join(temp.path, 'backup.shiroha'));
+      final candidate = File('${destination.path}.$id.tmp');
+      if (hasPrevious) await destination.writeAsString('previous bytes');
+      final workspace = Directory(p.join(restoreRoot.path, 'export', id));
+      final blocked = _UndeletableWorkspace(workspace);
+      final error = StateError('synthetic persistent write failure');
+      final origin = StackTrace.fromString('first output write');
+      var writes = 0;
+      var deletes = 0;
+      final probe = ExportFileProbe({candidate.path}, (_, step) {
+        if (step == ExportIoStep.delete) deletes++;
+        if (step == ExportIoStep.write || step == ExportIoStep.endOfDirectory) {
+          writes++;
+          Error.throwWithStackTrace(error, origin);
+        }
+      });
+      try {
+        await IOOverrides.runZoned(
+          () => buildRuntime(operationIdFactory: () => id)
+              .exportTo(destination.path),
+          createFile: probe.createFile,
+          createDirectory: (path) => hasPrevious && path == workspace.path
+              ? blocked
+              : probe.createDirectory(path),
+        );
+        fail('expected the archive write to fail');
+      } catch (actual, stack) {
+        expect(actual, same(error));
+        expect(stack.toString(), contains(origin.toString()));
+      }
+      expect(writes, 1);
+      expect(deletes, 1);
+      expect(probe.opened[candidate.path]!.lengthSync,
+          throwsA(isA<FileSystemException>()));
+      expect(candidate.existsSync(), isFalse);
+      expect(File('${destination.path}.$id.bak').existsSync(), isFalse);
+      if (hasPrevious) {
+        expect(blocked.deleteAttempts, 1);
+        expect(destination.readAsStringSync(), 'previous bytes');
+      } else {
+        expect(workspace.existsSync(), isFalse);
+        expect(destination.existsSync(), isFalse);
+      }
+    });
+  }
+
+  test('superseded backup cleanup proceeds after workspace deletion fails',
+      () async {
+    const id = 'replaced';
+    final destination = File(p.join(temp.path, 'backup.shiroha'))
+      ..writeAsStringSync('previous bytes');
+    final previous = File('${destination.path}.$id.bak');
+    final blocked = _UndeletableWorkspace(
+        Directory(p.join(restoreRoot.path, 'export', id)));
+    var deletes = 0;
+    final probe = ExportFileProbe({previous.path}, (_, step) {
+      if (step == ExportIoStep.delete && ++deletes == 1) {
+        throw StateError('interrupted first deletion');
+      }
+    });
+    await expectLater(
+      IOOverrides.runZoned(
+        () => buildRuntime(operationIdFactory: () => id)
+            .exportTo(destination.path),
+        createFile: probe.createFile,
+        createDirectory: (path) =>
+            path == blocked.path ? blocked : probe.createDirectory(path),
+      ),
+      throwsA(same(blocked.error)),
+    );
+    expect(blocked.deleteAttempts, 1);
+    expect(deletes, 2);
+    expect(previous.existsSync(), isFalse);
+    final manifest = await BackupArchiveIo.readManifestOnly(destination.path);
+    await BackupArchiveIo.verifyPackage(
+        packagePath: destination.path, manifest: manifest);
+  });
+
+  test('failed restoration retains the prior backup at its sibling path',
+      () async {
+    const id = 'failed-restore';
+    final destination = File(p.join(temp.path, 'backup.shiroha'))
+      ..writeAsStringSync('previous bytes');
+    final candidate = File('${destination.path}.$id.tmp');
+    final previous = File('${destination.path}.$id.bak');
+    final faults = _PublishFailureFaults(candidate.path);
+    var restores = 0;
+    final probe = ExportFileProbe({previous.path}, (_, step) {
+      if (step == ExportIoStep.rename) {
+        restores++;
+        throw StateError('synthetic restore failure');
+      }
+    });
+    await expectLater(
+      IOOverrides.runWithIOOverrides(
+        () => buildRuntime(faultInjector: faults, operationIdFactory: () => id)
+            .exportTo(destination.path),
+        probe,
+      ),
+      throwsA(isA<StateError>().having((error) => error.message,
+          'original error', 'synthetic publish failure')),
+    );
+    expect(faults.observedVerifiedSibling, isTrue);
+    expect(restores, 1);
+    expect(destination.existsSync(), isFalse);
+    expect(candidate.existsSync(), isFalse);
+    expect(previous.readAsStringSync(), 'previous bytes');
   });
 
   test('missing managed original fails export with no final package', () async {

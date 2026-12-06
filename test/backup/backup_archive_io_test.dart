@@ -11,6 +11,19 @@ import 'package:shiroha_quiz/domain/backup/backup_values.dart';
 import 'package:shiroha_quiz/services/backup/backup_archive_io.dart';
 import 'package:shiroha_quiz/services/backup/sha256.dart';
 
+import 'support/export_file_probe.dart';
+
+enum _WriteFailure {
+  inputLength,
+  initialInputRead,
+  outputLength,
+  encoderRead,
+  write,
+  partialWrite,
+  finalFlush,
+  close,
+}
+
 void main() {
   late Directory temp;
 
@@ -98,6 +111,99 @@ void main() {
       <int>[1, 2, 3, 4],
     );
   });
+
+  for (final failure in _WriteFailure.values) {
+    test('stored writer releases raw handles after ${failure.name}', () async {
+      File source(String name) =>
+          File(p.join(temp.path, name))..writeAsStringSync(name);
+      final manifest = source('manifest');
+      final database = source('database');
+      final managed = source('managed');
+      final output = File(p.join(temp.path, 'package.tmp'));
+      final paths = {manifest.path, database.path, managed.path, output.path};
+      final closed = <String>[];
+      final cause = StateError('first archive I/O failure');
+      final origin = StackTrace.fromString('original archive fault');
+      var injected = false;
+      var writesAfterFailure = 0;
+      late final ExportFileProbe probe;
+      probe = ExportFileProbe(paths, (path, step) {
+        final writing =
+            step == ExportIoStep.write || step == ExportIoStep.endOfDirectory;
+        if (injected && writing) writesAfterFailure++;
+        final failHere = switch (failure) {
+          _WriteFailure.inputLength =>
+            path == database.path && step == ExportIoStep.length,
+          _WriteFailure.initialInputRead =>
+            path == managed.path && step == ExportIoStep.read,
+          _WriteFailure.outputLength =>
+            path == output.path && step == ExportIoStep.length,
+          _WriteFailure.encoderRead =>
+            step == ExportIoStep.read && probe.opened.containsKey(output.path),
+          _WriteFailure.write => writing,
+          _WriteFailure.partialWrite =>
+            writing && probe.opened[output.path]!.lengthSync() > 0,
+          _WriteFailure.finalFlush => step == ExportIoStep.endOfDirectory,
+          _WriteFailure.close => step == ExportIoStep.close && !injected,
+        };
+        if (step == ExportIoStep.close) closed.add(path);
+        if (failHere) {
+          if (failure == _WriteFailure.write &&
+              Platform.isWindows &&
+              !injected) {
+            // The same real file must become deletable when the writer returns.
+            expect(
+                output.deleteSync,
+                throwsA(isA<FileSystemException>().having(
+                    (e) => e.osError?.errorCode,
+                    'Windows sharing violation',
+                    32)));
+          }
+          injected = true;
+          Error.throwWithStackTrace(cause, origin);
+        }
+        if (step == ExportIoStep.close && failure != _WriteFailure.write) {
+          throw StateError('later close failure');
+        }
+      });
+
+      try {
+        await IOOverrides.runWithIOOverrides(
+          () => BackupArchiveIo.writeStoredPackage(
+            packagePath: output.path,
+            manifestPath: manifest.path,
+            databasePath: database.path,
+            files: [ArchiveSourceFile(fileId: 'file-1', path: managed.path)],
+          ),
+          probe,
+        );
+        fail('expected the injected archive failure');
+      } catch (error, stack) {
+        expect(error, same(cause));
+        expect(stack.toString(), contains(origin.toString()));
+      }
+      expect(injected, isTrue);
+      expect(writesAfterFailure, 0);
+      final expectedOpened = switch (failure) {
+        _WriteFailure.inputLength => {manifest.path, database.path},
+        _WriteFailure.initialInputRead => {
+            manifest.path,
+            database.path,
+            managed.path
+          },
+        _ => paths,
+      };
+      expect(probe.opened.keys.toSet(), expectedOpened);
+      if (failure == _WriteFailure.partialWrite) {
+        expect(output.lengthSync(), greaterThan(0));
+      }
+      if (expectedOpened.contains(output.path)) output.deleteSync();
+      expect(closed, unorderedEquals(expectedOpened));
+      for (final handle in probe.opened.values) {
+        expect(handle.lengthSync, throwsA(isA<FileSystemException>()));
+      }
+    });
+  }
 
   test('normalized duplicate archive paths are rejected by admission', () {
     expect(
