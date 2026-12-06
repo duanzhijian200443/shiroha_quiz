@@ -1,3 +1,5 @@
+import 'dart:math';
+
 import 'package:sqflite/sqflite.dart';
 
 import '../../application/projects/project_repository.dart';
@@ -24,6 +26,7 @@ class SqliteProjectRepository implements ProjectRepository {
   static const String _projectFilesTable = 'project_files';
   static const String _projectBanksTable = 'project_banks';
   static const String _libraryFilesTable = 'library_files';
+  static const int _membershipBatchSize = 256;
 
   @override
   Future<void> createProject(Project project) async {
@@ -294,6 +297,47 @@ class SqliteProjectRepository implements ProjectRepository {
         .map((row) => row['project_id']! as String)
         .toList(growable: false);
   }
+
+  @override
+  Future<Set<String>> findLinkedFileIds(Iterable<String> fileIds) =>
+      _findLinkedKeys(fileIds, table: _projectFilesTable, column: 'file_id');
+
+  @override
+  Future<Set<String>> findLinkedBankNames(Iterable<String> bankNames) =>
+      _findLinkedKeys(bankNames,
+          table: _projectBanksTable, column: 'bank_name');
+
+  Future<Set<String>> _findLinkedKeys(
+    Iterable<String> candidates, {
+    required String table,
+    required String column,
+  }) async {
+    final keys = Set<String>.of(candidates)
+        .where(_canBindTextExactly)
+        .toList(growable: false);
+    final linked = <String>{};
+    if (keys.isEmpty) return linked;
+
+    final db = await _databaseHelper.database;
+    for (var start = 0; start < keys.length; start += _membershipBatchSize) {
+      final batch =
+          keys.sublist(start, min(start + _membershipBatchSize, keys.length));
+      final placeholders = List.filled(batch.length, '?').join(',');
+      final rows = await db.query(
+        table,
+        distinct: true,
+        columns: [column],
+        where: '$column IN ($placeholders)',
+        whereArgs: batch,
+      );
+      linked.addAll(rows.map((row) => row[column]! as String));
+    }
+    return linked;
+  }
+
+  // Runes combine valid pairs. SQLite can bind an unpaired surrogate as U+FFFD.
+  static bool _canBindTextExactly(String key) =>
+      key.runes.every((rune) => rune < 0xd800 || rune > 0xdfff);
 
   Future<void> _expectProject(DatabaseExecutor txn, String projectId) async {
     final rows = await txn.query(

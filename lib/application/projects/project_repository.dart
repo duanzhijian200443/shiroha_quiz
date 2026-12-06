@@ -85,6 +85,13 @@ abstract interface class ProjectRepository {
 
   /// Project ids referencing [bankName], ordered by project id.
   Future<List<String>> listProjectIdsForBank(String bankName);
+
+  /// The distinct candidates in [fileIds] referenced by any project.
+  Future<Set<String>> findLinkedFileIds(Iterable<String> fileIds);
+
+  /// The distinct candidates in [bankNames] referenced by any project,
+  /// using exact J0 bank-name equality.
+  Future<Set<String>> findLinkedBankNames(Iterable<String> bankNames);
 }
 
 /// Failure taxonomy raised by [ProjectRepository] implementations. The

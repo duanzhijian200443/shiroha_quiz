@@ -199,6 +199,14 @@ space and file identities, and reports a failed attachment to the user.
 
 `未归类内容` is a virtual view over assets with no Learning Space relation. It
 is not a persisted Project and must not be represented as one.
+The view decodes the full File Library before filtering and reads every page
+of the current bank catalog. For each source, it checks only that source's
+candidate keys, deduplicated by exact string value, in batches of up to 256.
+A key containing an unpaired UTF-16 surrogate has no match and consumes no SQL
+parameter. Files appear newest first, with ascending file ID breaking ties.
+Banks retain their catalog order, folder and counts. Invalid file metadata
+(including a linked file), a failed read or a repeated catalog cursor fails
+the whole view.
 
 ## 6. File Library and future Folder boundary
 

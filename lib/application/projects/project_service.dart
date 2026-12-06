@@ -132,4 +132,10 @@ final class ProjectService {
 
   Future<List<String>> listProjectIdsForBank(String bankName) =>
       _repository.listProjectIdsForBank(bankName);
+
+  Future<Set<String>> findLinkedFileIds(Iterable<String> fileIds) =>
+      _repository.findLinkedFileIds(fileIds);
+
+  Future<Set<String>> findLinkedBankNames(Iterable<String> bankNames) =>
+      _repository.findLinkedBankNames(bankNames);
 }

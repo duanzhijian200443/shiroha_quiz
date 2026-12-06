@@ -129,6 +129,14 @@ final class _FakeProjectRepository implements ProjectRepository {
   }
 
   @override
+  Future<Set<String>> findLinkedFileIds(Iterable<String> fileIds) =>
+      fixtureLinkedKeys(fileIds, listProjectIdsForFile);
+
+  @override
+  Future<Set<String>> findLinkedBankNames(Iterable<String> bankNames) =>
+      fixtureLinkedKeys(bankNames, listProjectIdsForBank);
+
+  @override
   Future<List<String>> listProjectIdsForFile(String fileId) async {
     calls.add('forFile:$fileId');
     final ids = files.entries
