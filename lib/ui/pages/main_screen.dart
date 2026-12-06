@@ -98,6 +98,9 @@ class MainScreen extends StatefulWidget {
 
 class _MainScreenState extends State<MainScreen> {
   final GlobalKey<ScaffoldState> _mainScaffoldKey = GlobalKey<ScaffoldState>();
+  // The retained Assistant must release a pending navigation as soon as the
+  // user leaves its tab or closes the drawer hosted by this scaffold.
+  final _assistantNavigationInterruptions = ValueNotifier<int>(0);
   int _currentIndex = 0;
   int _assistantPrefillEpoch = 0;
   String? _assistantPrefillText;
@@ -109,8 +112,15 @@ class _MainScreenState extends State<MainScreen> {
   /// ordinary and plan snapshots; HomePage itself is never recreated.
   int _todayActivationEpoch = 0;
 
+  @override
+  void dispose() {
+    _assistantNavigationInterruptions.dispose();
+    super.dispose();
+  }
+
   void _handleNavigation(int index) {
     if (index != 1) {
+      if (_currentIndex == 1) _assistantNavigationInterruptions.value++;
       _mainScaffoldKey.currentState?.closeDrawer();
     }
     setState(() {
@@ -131,6 +141,7 @@ class _MainScreenState extends State<MainScreen> {
   }
 
   void _openAssistantWithContext(String text) {
+    _assistantNavigationInterruptions.value++;
     setState(() {
       _assistantPrefillEpoch++;
       _assistantPrefillText = text;
@@ -220,6 +231,7 @@ class _MainScreenState extends State<MainScreen> {
           practiceCommands: widget.practiceCommands,
           questionListQuery: widget.questionListQuery,
           conversationFocusEpoch: _assistantPrefillEpoch,
+          navigationInterruptions: _assistantNavigationInterruptions,
         ),
       ), // Tab 1 — 助手
       ProfileScreen(
@@ -251,6 +263,9 @@ class _MainScreenState extends State<MainScreen> {
             ? _assistantDrawerBuilder!.call(context)
             : null,
         drawerEnableOpenDragGesture: assistantDrawerEnabled,
+        onDrawerChanged: (open) {
+          if (!open) _assistantNavigationInterruptions.value++;
+        },
         drawerScrimColor: assistantDrawerEnabled
             ? theme.extension<ShirohaThemeTokens>()?.assistantDrawerScrim
             : null,

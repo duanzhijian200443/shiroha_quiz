@@ -40,6 +40,7 @@ class AssistantWorkspaceShell extends StatefulWidget {
     this.practiceCommands,
     this.questionListQuery,
     this.conversationFocusEpoch = 0,
+    this.navigationInterruptions,
   });
 
   final U1WorkspaceFacade facade;
@@ -54,6 +55,7 @@ class AssistantWorkspaceShell extends StatefulWidget {
   final PracticeCommandDependencies? practiceCommands;
   final QuestionListQueryPort? questionListQuery;
   final int conversationFocusEpoch;
+  final Listenable? navigationInterruptions;
 
   @override
   State<AssistantWorkspaceShell> createState() =>
@@ -66,6 +68,7 @@ class _AssistantWorkspaceShellState extends State<AssistantWorkspaceShell> {
   late final ConversationController _conversationController;
   _WorkspaceDestination _destination = _WorkspaceDestination.conversation;
   String? _projectId;
+  int? _pendingSpaceHome;
 
   @override
   void initState() {
@@ -85,22 +88,45 @@ class _AssistantWorkspaceShellState extends State<AssistantWorkspaceShell> {
       deleteGuard: _learningSpaceDeleteBlockReason,
     );
     _spacesController.addListener(_handleSpacesChanged);
+    widget.navigationInterruptions
+        ?.addListener(_spacesController.beginNavigation);
     _spacesController.load();
     _fileController = FileLibraryController(widget.facade)..load();
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final pending = _pendingSpaceHome;
+    if (ModalRoute.isCurrentOf(context) == false &&
+        pending != null &&
+        !_spacesController.hasSpaceAction &&
+        _spacesController.ownsNavigation(pending)) {
+      _spacesController.beginNavigation();
+    }
+  }
+
+  @override
   void didUpdateWidget(covariant AssistantWorkspaceShell oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (widget.navigationInterruptions != oldWidget.navigationInterruptions) {
+      oldWidget.navigationInterruptions
+          ?.removeListener(_spacesController.beginNavigation);
+      widget.navigationInterruptions
+          ?.addListener(_spacesController.beginNavigation);
+    }
     if (widget.conversationFocusEpoch <= oldWidget.conversationFocusEpoch) {
       return;
     }
+    _spacesController.beginNavigation();
     _projectId = null;
     _destination = _WorkspaceDestination.conversation;
   }
 
   @override
   void dispose() {
+    widget.navigationInterruptions
+        ?.removeListener(_spacesController.beginNavigation);
     _spacesController.removeListener(_handleSpacesChanged);
     _spacesController.dispose();
     _fileController.dispose();
@@ -123,7 +149,7 @@ class _AssistantWorkspaceShellState extends State<AssistantWorkspaceShell> {
   }
 
   void _handleSpacesChanged() {
-    if (!mounted || _spacesController.isLoading) return;
+    if (!mounted || _spacesController.isLoadingList) return;
     final projectId = _projectId;
     if (_destination != _WorkspaceDestination.learningSpaceHome ||
         projectId == null ||
@@ -142,27 +168,40 @@ class _AssistantWorkspaceShellState extends State<AssistantWorkspaceShell> {
       ..showSnackBar(SnackBar(content: Text(message)));
   }
 
-  void _returnToAssistant() {
-    setState(() => _destination = _WorkspaceDestination.conversation);
+  void _goTo(_WorkspaceDestination destination) {
+    _spacesController.beginNavigation();
+    setState(() => _destination = destination);
   }
 
   Future<void> _openSpaceHome(String projectId) async {
-    await _spacesController.select(projectId);
-    if (!mounted) return;
-    setState(() {
-      _projectId = projectId;
-      _destination = _WorkspaceDestination.learningSpaceHome;
-    });
+    final intent = _spacesController.beginNavigation();
+    _pendingSpaceHome = intent;
+    final route = ModalRoute.of(context);
+    await _spacesController.openHome(
+      projectId,
+      navigation: intent,
+      canOpen: () => mounted && route?.isCurrent == true,
+      open: () => setState(() {
+        _projectId = projectId;
+        _destination = _WorkspaceDestination.learningSpaceHome;
+      }),
+    );
+    if (_pendingSpaceHome == intent) _pendingSpaceHome = null;
   }
 
   Future<void> _openConversation(String conversationId) async {
+    final intent = _spacesController.beginNavigation();
     final opened =
         await _conversationController.openConversation(conversationId);
-    if (!mounted || !opened) return;
+    if (!mounted || !opened || !_spacesController.ownsNavigation(intent)) {
+      return;
+    }
     setState(() => _destination = _WorkspaceDestination.conversation);
   }
 
   Future<void> _createSpace() async {
+    final intent = _spacesController.beginNavigation();
+    final route = ModalRoute.of(context);
     final controller = TextEditingController();
     final name = await showDialog<String>(
       context: context,
@@ -187,9 +226,14 @@ class _AssistantWorkspaceShellState extends State<AssistantWorkspaceShell> {
       ),
     );
     controller.dispose();
-    if (name == null || name.isEmpty) return;
+    if (name == null || name.isEmpty || !mounted) return;
     final created = await _spacesController.create(name);
-    if (created != null && mounted) await _openSpaceHome(created.projectId);
+    if (created != null &&
+        mounted &&
+        _spacesController.ownsNavigation(intent) &&
+        route?.isCurrent == true) {
+      await _openSpaceHome(created.projectId);
+    }
   }
 
   Widget _buildWorkspace({required bool compact}) {
@@ -228,10 +272,7 @@ class _AssistantWorkspaceShellState extends State<AssistantWorkspaceShell> {
               projectId: _projectId!,
               onProjectDeleted:
                   _conversationController.refreshAfterProjectDeleted,
-              onDeleted: () => setState(() {
-                _projectId = null;
-                _destination = _WorkspaceDestination.learningSpaces;
-              }),
+              onDeleted: _handleSpacesChanged,
             )
           : LearningSpacesScreen(
               controller: _spacesController,
@@ -265,22 +306,17 @@ class _AssistantWorkspaceShellState extends State<AssistantWorkspaceShell> {
                     onReturnToAssistant:
                         _destination == _WorkspaceDestination.conversation
                             ? null
-                            : _returnToAssistant,
+                            : () => _goTo(_WorkspaceDestination.conversation),
                     onNewConversation: () {
                       if (_conversationController.startNew()) {
-                        setState(() =>
-                            _destination = _WorkspaceDestination.conversation);
+                        _goTo(_WorkspaceDestination.conversation);
                       }
                     },
-                    onOpenFileLibrary: () => setState(
-                      () => _destination = _WorkspaceDestination.fileLibrary,
-                    ),
-                    onOpenLearningSpaces: () => setState(
-                      () => _destination = _WorkspaceDestination.learningSpaces,
-                    ),
-                    onOpenMcp: () => setState(
-                      () => _destination = _WorkspaceDestination.mcp,
-                    ),
+                    onOpenFileLibrary: () =>
+                        _goTo(_WorkspaceDestination.fileLibrary),
+                    onOpenLearningSpaces: () =>
+                        _goTo(_WorkspaceDestination.learningSpaces),
+                    onOpenMcp: () => _goTo(_WorkspaceDestination.mcp),
                     onOpenConversation: _openConversation,
                     onOpenSpaceHome: _openSpaceHome,
                     onCreateSpace: _createSpace,
@@ -303,7 +339,8 @@ class _AssistantWorkspaceShellState extends State<AssistantWorkspaceShell> {
                           child: TextButton.icon(
                             key: const ValueKey<String>(
                                 'u1-workspace-return-assistant'),
-                            onPressed: _returnToAssistant,
+                            onPressed: () =>
+                                _goTo(_WorkspaceDestination.conversation),
                             icon: const Icon(Icons.arrow_back),
                             label: const Text('返回助手'),
                           ),

@@ -284,9 +284,12 @@ class _AssistantScreenState extends State<AssistantScreen> {
     });
   }
 
-  void _pushFromDrawer(Widget page) {
-    Navigator.pop(context);
-    Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => page));
+  void _pushFromDrawer(BuildContext drawerContext, Widget page) {
+    final scaffold = Scaffold.of(drawerContext);
+    if (!scaffold.isDrawerOpen) return;
+    final navigator = Navigator.of(drawerContext);
+    scaffold.closeDrawer();
+    navigator.push(MaterialPageRoute<void>(builder: (_) => page));
   }
 
   Future<void> _showContextPicker() async {
@@ -430,6 +433,7 @@ class _AssistantScreenState extends State<AssistantScreen> {
   }
 
   void _openLearningSpaces() {
+    widget.spacesController.beginNavigation();
     Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => LearningSpacesScreen(
@@ -453,6 +457,7 @@ class _AssistantScreenState extends State<AssistantScreen> {
   }
 
   Future<void> _createSpace() async {
+    final intent = widget.spacesController.beginNavigation();
     final input = TextEditingController();
     final name = await showDialog<String>(
       context: context,
@@ -472,26 +477,41 @@ class _AssistantScreenState extends State<AssistantScreen> {
       ),
     );
     input.dispose();
-    if (name == null || name.isEmpty) return;
+    if (name == null || name.isEmpty || !mounted) return;
     final created = await widget.spacesController.create(name);
-    if (created != null && mounted && widget.conversationController.isDraft) {
+    if (created != null &&
+        mounted &&
+        widget.spacesController.ownsNavigation(intent) &&
+        widget.conversationController.isDraft) {
       widget.conversationController.selectDraftScope(
         ConversationScope.learningSpace(created.projectId),
       );
     }
   }
 
-  Future<void> _openSpaceHome(String projectId) async {
-    await widget.spacesController.select(projectId);
-    if (!mounted) return;
-    _pushFromDrawer(
-      LearningSpaceHomeWorkspace(
-        controller: widget.spacesController,
-        fileController: widget.fileController,
-        projectId: projectId,
-        onDeleted: () => Navigator.maybePop(context),
-        onProjectDeleted:
-            widget.conversationController.refreshAfterProjectDeleted,
+  Future<void> _openSpaceHome(
+      BuildContext drawerContext, String projectId) async {
+    final controller = widget.spacesController;
+    final intent = controller.beginNavigation();
+    final route = ModalRoute.of(drawerContext);
+    await controller.openHome(
+      projectId,
+      navigation: intent,
+      canOpen: () =>
+          mounted &&
+          drawerContext.mounted &&
+          widget.showGlobalMenu &&
+          route?.isCurrent == true &&
+          Scaffold.of(drawerContext).isDrawerOpen,
+      open: () => _pushFromDrawer(
+        drawerContext,
+        LearningSpaceHomeWorkspace(
+          controller: controller,
+          fileController: widget.fileController,
+          projectId: projectId,
+          onProjectDeleted:
+              widget.conversationController.refreshAfterProjectDeleted,
+        ),
       ),
     );
   }
@@ -515,33 +535,38 @@ class _AssistantScreenState extends State<AssistantScreen> {
   }
 
   Drawer _buildDrawerContent() {
-    return Drawer(
-      child: GlobalSidebar(
-        controller: widget.spacesController,
-        conversationController: widget.conversationController,
-        onNewConversation: _startNewConversation,
-        onOpenFileLibrary: () => _pushFromDrawer(
-          FileLibraryWorkspace(controller: widget.fileController),
-        ),
-        onOpenLearningSpaces: () => _pushFromDrawer(
-          LearningSpacesScreen(
-            controller: widget.spacesController,
-            fileController: widget.fileController,
-            onProjectDeleted:
-                widget.conversationController.refreshAfterProjectDeleted,
-            practiceCommands: widget.practiceCommands,
-            questionListQuery: widget.questionListQuery,
-          ),
-        ),
-        onOpenMcp: () => _pushFromDrawer(
-          McpWorkspace(projection: widget.spacesController.mcpProjection),
-        ),
-        onOpenConversation: _openConversation,
-        onOpenSpaceHome: _openSpaceHome,
-        onCreateSpace: _createSpace,
-        onFeedback: _drawerFeedback,
-        onClose: () => Navigator.of(context).maybePop(),
+    return Drawer(child: Builder(builder: _buildDrawerSidebar));
+  }
+
+  Widget _buildDrawerSidebar(BuildContext drawerContext) {
+    return GlobalSidebar(
+      controller: widget.spacesController,
+      conversationController: widget.conversationController,
+      onNewConversation: _startNewConversation,
+      onOpenFileLibrary: () => _pushFromDrawer(
+        drawerContext,
+        FileLibraryWorkspace(controller: widget.fileController),
       ),
+      onOpenLearningSpaces: () => _pushFromDrawer(
+        drawerContext,
+        LearningSpacesScreen(
+          controller: widget.spacesController,
+          fileController: widget.fileController,
+          onProjectDeleted:
+              widget.conversationController.refreshAfterProjectDeleted,
+          practiceCommands: widget.practiceCommands,
+          questionListQuery: widget.questionListQuery,
+        ),
+      ),
+      onOpenMcp: () => _pushFromDrawer(
+        drawerContext,
+        McpWorkspace(projection: widget.spacesController.mcpProjection),
+      ),
+      onOpenConversation: _openConversation,
+      onOpenSpaceHome: (projectId) => _openSpaceHome(drawerContext, projectId),
+      onCreateSpace: _createSpace,
+      onFeedback: _drawerFeedback,
+      onClose: () => Scaffold.of(drawerContext).closeDrawer(),
     );
   }
 
@@ -566,6 +591,9 @@ class _AssistantScreenState extends State<AssistantScreen> {
       key: const ValueKey<String>('u1-ux0-assistant-shell'),
       backgroundColor: theme.scaffoldBackgroundColor,
       drawer: globalDrawer == null ? _buildDrawer() : null,
+      onDrawerChanged: (open) {
+        if (!open) widget.spacesController.beginNavigation();
+      },
       drawerScrimColor: tokens?.assistantDrawerScrim,
       appBar: AppBar(
         backgroundColor: tokens?.assistantCanvasStart,

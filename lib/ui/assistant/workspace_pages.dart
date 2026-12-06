@@ -764,14 +764,14 @@ class LearningSpaceHomeWorkspace extends StatefulWidget {
     required this.controller,
     required this.fileController,
     required this.projectId,
-    required this.onDeleted,
+    this.onDeleted,
     this.onProjectDeleted,
   });
 
   final LearningSpacesController controller;
   final FileLibraryController fileController;
   final String projectId;
-  final VoidCallback onDeleted;
+  final VoidCallback? onDeleted;
   final Future<void> Function(String)? onProjectDeleted;
 
   @override
@@ -784,17 +784,23 @@ class _LearningSpaceHomeWorkspaceState
   @override
   void initState() {
     super.initState();
-    if (widget.controller.selectedDetail?.summary.projectId !=
-        widget.projectId) {
+    final previous = widget.controller.selectedProjectId;
+    if (previous != widget.projectId && !widget.controller.isLoadingDetail) {
+      final projectId = widget.projectId;
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) {
-          widget.controller.select(widget.projectId);
+        if (mounted &&
+            widget.projectId == projectId &&
+            widget.controller.selectedProjectId == previous &&
+            !widget.controller.hasOpeningHome &&
+            !widget.controller.isLoadingDetail) {
+          widget.controller.select(projectId);
         }
       });
     }
   }
 
   Future<void> _rename(String currentName) async {
+    final projectId = widget.projectId;
     final input = TextEditingController(text: currentName);
     final name = await showDialog<String>(
       context: context,
@@ -812,40 +818,57 @@ class _LearningSpaceHomeWorkspaceState
       ),
     );
     input.dispose();
-    if (name != null && name.isNotEmpty) {
-      await widget.controller.rename(widget.projectId, name);
+    if (mounted &&
+        widget.projectId == projectId &&
+        name != null &&
+        name.isNotEmpty) {
+      await widget.controller.rename(projectId, name);
     }
   }
 
   Future<void> _delete() async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('删除学习空间？'),
-        content: const Text(
-          '将删除学习空间及其关联。\n\n'
-          '• 空间内的文件和题库仅解除关联，不会被删除；\n'
-          '• 空间内的对话将保留为历史记录（因原空间删除变为不可用状态），之后仍可移动到全局或其他学习空间；\n'
-          '• 此操作无法撤销。',
-        ),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(context, false),
-              child: const Text('取消')),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text('删除'),
-          ),
-        ],
-      ),
-    );
-    if (confirmed != true || !mounted) return;
     final projectId = widget.projectId;
     final notifyDeletion = widget.onProjectDeleted;
-    if (!await widget.controller.delete(projectId)) return;
+    final deleted = await widget.controller.confirmDelete(projectId, () async {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('删除学习空间？'),
+          content: const Text(
+            '将删除学习空间及其关联。\n\n'
+            '• 空间内的文件和题库仅解除关联，不会被删除；\n'
+            '• 空间内的对话将保留为历史记录（因原空间删除变为不可用状态），之后仍可移动到全局或其他学习空间；\n'
+            '• 此操作无法撤销。',
+          ),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(context, false),
+                child: const Text('取消')),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('删除'),
+            ),
+          ],
+        ),
+      );
+      return confirmed == true && mounted && widget.projectId == projectId;
+    });
+    if (!deleted) return;
     // The shell may already have navigated away when the project list refreshed.
     await notifyDeletion?.call(projectId);
-    if (mounted && widget.projectId == projectId) widget.onDeleted();
+    if (!mounted || widget.projectId != projectId) return;
+    final onDeleted = widget.onDeleted;
+    if (onDeleted != null) {
+      onDeleted();
+    } else {
+      final route = ModalRoute.of(context);
+      if (route == null || !route.isActive) return;
+      if (route.isCurrent) {
+        Navigator.of(context).pop();
+      } else {
+        Navigator.of(context).removeRoute(route);
+      }
+    }
   }
 
   Future<void> _addFile() async {
@@ -901,6 +924,7 @@ class _LearningSpaceHomeWorkspaceState
   }
 
   Future<void> _addBank(LearningSpaceDetail detail) async {
+    final projectId = detail.summary.projectId;
     final attached = {for (final bank in detail.banks) bank.bankName};
     final candidates = widget.controller.availableBanks
         .where((bank) => !attached.contains(bank.bankName))
@@ -920,8 +944,9 @@ class _LearningSpaceHomeWorkspaceState
                   subtitle: Text('${bank.questionCount} 题'),
                   onTap: () async {
                     Navigator.pop(context);
+                    if (!mounted || widget.projectId != projectId) return;
                     await widget.controller.attachBank(
-                      widget.projectId,
+                      projectId,
                       bank.bankName,
                     );
                   },
@@ -938,12 +963,14 @@ class _LearningSpaceHomeWorkspaceState
       animation: widget.controller,
       builder: (context, _) {
         final detail = widget.controller.selectedDetail;
-        if (widget.controller.isLoading) {
+        if (widget.controller.isLoadingDetail) {
           return const Scaffold(
               body: Center(child: CircularProgressIndicator()));
         }
         if (detail == null || detail.summary.projectId != widget.projectId) {
-          final error = widget.controller.errorMessage;
+          final error = widget.controller.selectedProjectId == widget.projectId
+              ? widget.controller.detailErrorMessage
+              : null;
           if (error != null) {
             return Scaffold(
               body: WorkspaceErrorState(

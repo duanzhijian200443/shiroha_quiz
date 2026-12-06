@@ -10,6 +10,9 @@ import 'package:shiroha_quiz/application/agent/agent_config.dart';
 import 'package:shiroha_quiz/application/agent/agent_config_service.dart';
 import 'package:shiroha_quiz/application/agent/agent_provider.dart';
 import 'package:shiroha_quiz/application/agent/agent_turn.dart';
+import 'package:shiroha_quiz/application/appearance/appearance_settings_service.dart';
+import 'package:shiroha_quiz/application/exam/exam_mutation_command.dart';
+import 'package:shiroha_quiz/application/profile/profile_study_stats_query.dart';
 import 'package:shiroha_quiz/application/conversations/conversation_repository.dart';
 import 'package:shiroha_quiz/application/conversations/conversation_service.dart';
 import 'package:shiroha_quiz/application/file_library/file_library_ports.dart';
@@ -47,7 +50,9 @@ import 'package:shiroha_quiz/ui/assistant/workspace_controller.dart'
 import 'package:shiroha_quiz/ui/assistant/workspace_pages.dart';
 import 'package:shiroha_quiz/ui/theme/app_theme.dart';
 import 'package:shiroha_quiz/ui/pages/question_list_screen.dart';
+import 'package:shiroha_quiz/ui/pages/main_screen.dart';
 
+import '../../support/activity_widget_dependencies.dart';
 import '../../support/fixture_project_summaries.dart';
 import '../../support/in_memory_recent_library_files.dart';
 
@@ -224,6 +229,24 @@ final class _PendingRead<T> {
 
 typedef _PendingListRead<T> = _PendingRead<List<T>>;
 
+final class _UnusedMainPorts extends Fake
+    implements AppearanceSettingsPort, ExamMutationPersistencePort {}
+
+final class _SpaceRouteObserver extends NavigatorObserver {
+  int pushedPages = 0;
+  int poppedPages = 0;
+
+  @override
+  void didPush(Route<dynamic> route, Route<dynamic>? previousRoute) {
+    if (route is PageRoute) pushedPages++;
+  }
+
+  @override
+  void didPop(Route<dynamic> route, Route<dynamic>? previousRoute) {
+    if (route is PageRoute) poppedPages++;
+  }
+}
+
 final class _CountingFileLibraryController extends FileLibraryController {
   _CountingFileLibraryController(super.facade);
 
@@ -386,6 +409,9 @@ final class _Folders extends Fake implements LibraryFolderRepositoryPort {
 final class _Projects extends Fake implements ProjectRepository {
   bool failReads = false;
   _PendingListRead<Project>? pendingProjects;
+  Completer<void>? detachGate;
+  final pendingDetails = <String, _PendingRead<Project?>>{};
+  final detailReads = <String>[];
   int listReads = 0;
   late _Files library;
   final Map<String, Project> projects = <String, Project>{};
@@ -406,6 +432,10 @@ final class _Projects extends Fake implements ProjectRepository {
 
   @override
   Future<Project?> getProject(String projectId) async {
+    detailReads.add(projectId);
+    if (pendingDetails.remove(projectId) case final pending?) {
+      return pending.read();
+    }
     if (failReads) throw StateError('project read failure');
     return projects[projectId];
   }
@@ -458,8 +488,11 @@ final class _Projects extends Fake implements ProjectRepository {
   Future<void> detachFile({
     required String projectId,
     required String fileId,
-  }) async =>
-      files[projectId]?.remove(fileId);
+  }) async {
+    await detachGate?.future;
+    files[projectId]?.remove(fileId);
+  }
+
   @override
   Future<void> attachBank({
     required String projectId,
@@ -778,6 +811,751 @@ Future<void> _pumpProjectedSuccess(
 }
 
 void main() {
+  group('learning space selection ownership', () {
+    const a = 'project-deep', b = 'project-second';
+    late _Projects projects;
+    late _Files files;
+    late U1WorkspaceFacade facade;
+
+    setUp(() {
+      files = _Files();
+      projects = _Projects();
+      facade = _facade(projects: projects, files: files);
+      projects.projects[b] = Project(
+        projectId: b,
+        displayName: '第二空间',
+        createdAt: DateTime.utc(2026),
+      );
+    });
+
+    _PendingRead<Project?> hold(String id) =>
+        projects.pendingDetails[id] = _PendingRead<Project?>();
+
+    Finder key(String name) => find.byKey(ValueKey(name));
+
+    Future<_SpaceRouteObserver> pumpShell(WidgetTester tester,
+        {bool mobile = false, bool main = false}) async {
+      await tester.binding.setSurfaceSize(
+          mobile ? const Size(390, 844) : const Size(1300, 900));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final observer = _SpaceRouteObserver();
+      final ports = _UnusedMainPorts();
+      final service = _conversationService();
+      final settings = _agentSettingsService();
+      await tester.pumpWidget(MaterialApp(
+        theme: AppTheme.lightTheme,
+        navigatorObservers: [observer],
+        home: main
+            ? activityWidgetDependencies(
+                exam: ports,
+                child: MainScreen(
+                  u1WorkspaceFacade: facade,
+                  conversationService: service,
+                  agentSettingsService: settings,
+                  startAgentTurn: _failedAgentTurn,
+                  appearanceSettings: AppearanceSettingsService(ports),
+                  profileStudyStatsQuery:
+                      ProfileStudyStatsQuery(() async => {}),
+                ))
+            : AssistantWorkspaceShell(
+                facade: facade,
+                conversationService: service,
+                agentSettingsService: settings,
+                startAgentTurn: _failedAgentTurn,
+              ),
+      ));
+      await tester.pumpAndSettle();
+      if (main) {
+        await tester.tap(find.text('助手'));
+        await tester.pumpAndSettle();
+      }
+      return observer;
+    }
+
+    Future<void> openDrawer(WidgetTester tester) async {
+      await tester.tap(key('u1-ux0-open-drawer'));
+      await tester.pumpAndSettle();
+    }
+
+    Future<void> openFromMenu(WidgetTester tester, String id) async {
+      await tester.tap(key('u1-space-menu-$id'));
+      await tester.pumpAndSettle();
+      await tester.tap(key('u1-ux01-space-home-$id'));
+      await tester.pump();
+    }
+
+    test(
+        'stale same-ID read and unrelated failures leave the current detail pending',
+        () async {
+      final spaces = LearningSpacesController(facade);
+      addTearDown(spaces.dispose);
+      final first = hold(a);
+      final older = spaces.select(a);
+      final second = hold(a);
+      final newer = spaces.select(a);
+      final list = projects.pendingProjects = _PendingListRead<Project>();
+      final listRead = spaces.load();
+      files.failReads = true;
+      await spaces.loadUnclassified();
+      first.result.completeError(StateError('old detail'));
+      list.result.completeError(StateError('list'));
+      expect(await older, isFalse);
+      await listRead;
+      expect(spaces.isLoadingDetail, isTrue);
+      expect(spaces.selectedDetail, isNull);
+      expect(spaces.detailErrorMessage, isNull);
+      expect(spaces.unclassifiedErrorMessage, workspaceSafeError);
+      expect(spaces.listErrorMessage, workspaceSafeError);
+      files.failReads = false;
+      second.result.complete(projects.projects[a]);
+      expect(await newer, isTrue);
+      expect(spaces.selectedDetail?.summary.projectId, a);
+      expect(spaces.isLoadingDetail, isFalse);
+      expect(spaces.unclassifiedErrorMessage, workspaceSafeError);
+      expect(spaces.listErrorMessage, workspaceSafeError);
+    });
+
+    test(
+        'older list and unclassified completions preserve their newer results and a detail error',
+        () async {
+      final spaces = LearningSpacesController(facade);
+      addTearDown(spaces.dispose);
+      final list = projects.pendingProjects = _PendingListRead<Project>();
+      final oldList = spaces.load();
+      projects.pendingProjects = null;
+      final fileGate = files.listGate = Completer<void>();
+      final oldAssets = spaces.loadUnclassified();
+      files.listGate = null;
+      final detail = hold(a);
+      final current = spaces.select(a);
+      detail.result.complete(null);
+      expect(await current, isTrue);
+      await spaces.load();
+      await spaces.loadUnclassified();
+      final freshAssets = spaces.unclassifiedAssets;
+      list.result.complete([]);
+      files.failReads = true;
+      fileGate.complete();
+      await Future.wait([oldList, oldAssets]);
+      expect(spaces.spaces.map((s) => s.projectId), containsAll([a, b]));
+      expect(spaces.unclassifiedAssets, same(freshAssets));
+      expect(spaces.unclassifiedErrorMessage, isNull);
+      expect(spaces.detailErrorMessage, '学习空间已不存在');
+    });
+
+    test('disposing while reading suppresses publication on all three views',
+        () async {
+      final spaces = LearningSpacesController(facade);
+      final detail = hold(a);
+      final list = projects.pendingProjects = _PendingListRead<Project>();
+      final filesGate = files.listGate = Completer<void>();
+      final details = spaces.select(a);
+      final reads = [spaces.load(), spaces.loadUnclassified()];
+      spaces.dispose();
+      detail.result.completeError(StateError('late'));
+      list.result.complete([projects.projects[a]!]);
+      filesGate.complete();
+      expect(await details, isFalse);
+      await Future.wait(reads);
+      expect(spaces.spaces, isEmpty);
+      expect(spaces.unclassifiedAssets, isNull);
+      expect(spaces.detailErrorMessage, isNull);
+    });
+
+    for (final action in ['rename', 'attach', 'detach']) {
+      test(
+          'a delayed $action refresh and deletion of A preserve the selected B',
+          () async {
+        final spaces = LearningSpacesController(facade);
+        addTearDown(spaces.dispose);
+        await spaces.select(a);
+        final list = projects.pendingProjects = _PendingListRead<Project>();
+        final mutation = switch (action) {
+          'rename' => spaces.rename(a, '新名称'),
+          'attach' => spaces.attachBank(a, '新题库'),
+          _ => spaces.detachFile(a, 'file-notes'),
+        };
+        await list.started.future;
+        projects.pendingProjects = null;
+        await spaces.select(b);
+        list.result.complete(projects.projects.values.toList());
+        await mutation;
+        expect(await spaces.delete(a), isTrue);
+        expect(spaces.spaces.single.projectId, b);
+        expect(spaces.selectedDetail?.summary.projectId, b);
+        expect(projects.detailReads, [a, b]);
+      });
+    }
+
+    test(
+        'deleting A keeps pending B and discards a pending read of the deleted home',
+        () async {
+      final spaces = LearningSpacesController(facade);
+      addTearDown(spaces.dispose);
+      await spaces.select(a);
+      final second = hold(b);
+      final readingB = spaces.select(b);
+      expect(await spaces.delete(a), isTrue);
+      expect(spaces.isLoadingDetail, isTrue);
+      expect(spaces.selectedProjectId, b);
+      second.result.complete(projects.projects[b]);
+      expect(await readingB, isTrue);
+
+      final deleted = projects.projects[b];
+      final stale = hold(b);
+      final readingDeleted = spaces.select(b);
+      expect(await spaces.delete(b), isTrue);
+      stale.result.complete(deleted);
+      expect(await readingDeleted, isFalse);
+      expect(spaces.selectedProjectId, isNull);
+      expect(spaces.selectedDetail, isNull);
+    });
+
+    for (final (firstId, lastId, oldFails) in [
+      (a, b, false),
+      (b, a, true),
+      (a, a, false)
+    ]) {
+      testWidgets(
+          'mobile list $firstId then $lastId pushes only the latest home',
+          (tester) async {
+        final observer = await pumpShell(tester, mobile: true);
+        await openDrawer(tester);
+        await tester.tap(key('u1-ux01-open-learning-spaces'));
+        await tester.pumpAndSettle();
+        final initialPages = observer.pushedPages;
+        final first = hold(firstId);
+        await tester.tap(key('u1-learning-space-$firstId'));
+        await tester.pump();
+        final last = hold(lastId);
+        await tester.tap(key('u1-learning-space-$lastId'));
+        await tester.pump();
+        expect(first.started.isCompleted && last.started.isCompleted, isTrue);
+        expect(observer.pushedPages, initialPages);
+        last.result.complete(projects.projects[lastId]);
+        await tester.pumpAndSettle();
+        if (oldFails) {
+          first.result.completeError(StateError('late'));
+        } else {
+          first.result.complete(Project(
+              projectId: firstId,
+              displayName: '过期详情',
+              createdAt: DateTime.utc(2026)));
+        }
+        await tester.pumpAndSettle();
+        expect(observer.pushedPages, initialPages + 1);
+        expect(
+            find.text(projects.projects[lastId]!.displayName), findsOneWidget);
+        expect(find.text('过期详情'), findsNothing);
+        expect(find.byType(WorkspaceErrorState), findsNothing);
+        await tester.pageBack();
+        await tester.pumpAndSettle();
+        expect(observer.poppedPages, 1);
+        expect(key('u1-ux0-learning-spaces-list'), findsOneWidget);
+      });
+    }
+
+    testWidgets('mobile back from list drops the unfinished route push',
+        (tester) async {
+      final observer = await pumpShell(tester, mobile: true);
+      await openDrawer(tester);
+      await tester.tap(key('u1-ux01-open-learning-spaces'));
+      await tester.pumpAndSettle();
+      final first = hold(a);
+      await tester.tap(key('u1-learning-space-$a'));
+      await tester.pageBack();
+      first.result.complete(projects.projects[a]);
+      await tester.pumpAndSettle();
+      expect(observer.pushedPages, 2);
+      expect(observer.poppedPages, 1);
+      expect(find.byType(AssistantScreen), findsOneWidget);
+    });
+
+    testWidgets(
+        'late unclassified read cannot cover a current error or its explicit retry',
+        (tester) async {
+      final observer = await pumpShell(tester, mobile: true);
+      await openDrawer(tester);
+      await tester.tap(key('u1-ux01-open-learning-spaces'));
+      await tester.pumpAndSettle();
+      final assets = files.listGate = Completer<void>();
+      await tester.tap(key('u1-ux0-unclassified-view'));
+      final detail = hold(b);
+      await tester.tap(key('u1-learning-space-$b'));
+      detail.result.completeError(StateError('current'));
+      await tester.pumpAndSettle();
+      assets.complete();
+      await tester.pumpAndSettle();
+      expect(observer.pushedPages, 3);
+      expect(key('u1-ux0-error-state'), findsOneWidget);
+      expect(projects.detailReads, [b]);
+      await tester.tap(key('u1-ux0-error-retry'));
+      await tester.pumpAndSettle();
+      expect(projects.detailReads, [b, b]);
+      expect(find.text('第二空间'), findsOneWidget);
+      expect(observer.pushedPages, 3);
+    });
+
+    for (final global in [false, true]) {
+      testWidgets(
+          'drawer close and reopen abandons its old home (global=$global)',
+          (tester) async {
+        final observer = await pumpShell(tester, mobile: true, main: global);
+        await openDrawer(tester);
+        final pending = hold(a);
+        await openFromMenu(tester, a);
+        expect(pending.started.isCompleted, isTrue);
+        await tester.binding.handlePopRoute();
+        await tester.pumpAndSettle();
+        await openDrawer(tester);
+        pending.result.complete(projects.projects[a]);
+        await tester.pumpAndSettle();
+        expect(observer.pushedPages, 1);
+        expect(observer.poppedPages, 0);
+        expect(key('u1-ux01-close-sidebar').hitTestable(), findsOneWidget);
+        await openFromMenu(tester, b);
+        await tester.pumpAndSettle();
+        expect(observer.pushedPages, 2);
+        expect(find.text('第二空间'), findsOneWidget);
+      });
+    }
+
+    for (final mobile in [false, true]) {
+      for (final duringDialog in [false, true]) {
+        testWidgets(
+            'deleting B preserves A home (drawer=$mobile, while dialog=$duringDialog)',
+            (tester) async {
+          final observer =
+              await pumpShell(tester, mobile: mobile, main: mobile);
+          if (mobile) await openDrawer(tester);
+          final pending = hold(a);
+          await openFromMenu(tester, a);
+          await tester.tap(key('u1-space-menu-$b'));
+          await tester.pumpAndSettle();
+          await tester.tap(key('u1-space-delete-$b'));
+          await tester.pumpAndSettle();
+          final dialog = find.byType(AlertDialog);
+          expect(dialog, findsOneWidget);
+          if (duringDialog) {
+            pending.result.complete(projects.projects[a]);
+            await tester.pumpAndSettle();
+            expect(dialog.hitTestable(), findsOneWidget);
+            expect(observer.pushedPages, 1);
+          }
+          final reload = projects.pendingProjects = _PendingListRead<Project>();
+          await tester
+              .tap(find.descendant(of: dialog, matching: find.text('删除')));
+          await tester.pump();
+          expect(reload.started.isCompleted, isTrue);
+          if (!duringDialog) pending.result.complete(projects.projects[a]);
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 450));
+          final home = find.byType(LearningSpaceHomeWorkspace);
+          final displayedDuringRefresh = tester
+              .widgetList<LearningSpaceHomeWorkspace>(home)
+              .map((w) => w.projectId)
+              .toList();
+          reload.result.complete(projects.projects.values.toList());
+          await tester.pumpAndSettle();
+          expect(displayedDuringRefresh, [a]);
+          expect(projects.projects.containsKey(b), isFalse);
+          expect(projects.detailReads, [a]);
+          expect(tester.widget<LearningSpaceHomeWorkspace>(home).projectId, a);
+          expect(observer.pushedPages, mobile ? 2 : 1);
+          expect(observer.poppedPages, 0);
+          if (mobile) {
+            await tester.pageBack();
+            await tester.pumpAndSettle();
+            expect(find.byType(AssistantScreen), findsOneWidget);
+            expect(observer.poppedPages, 1);
+          }
+        });
+      }
+    }
+
+    for (final chooseB in [false, true]) {
+      testWidgets('drawer waits for the open menu decision (choose B=$chooseB)',
+          (tester) async {
+        final observer = await pumpShell(tester, mobile: true);
+        await openDrawer(tester);
+        final aRead = hold(a);
+        await openFromMenu(tester, a);
+        await tester.tap(key('u1-space-menu-$b'));
+        await tester.pumpAndSettle();
+        aRead.result.complete(projects.projects[a]);
+        await tester.pumpAndSettle();
+        final bAction = key('u1-ux01-space-home-$b');
+        expect(bAction.hitTestable(), findsOneWidget);
+        expect(observer.pushedPages, 1);
+        if (chooseB) {
+          await tester.tap(bAction);
+        } else {
+          await tester.binding.handlePopRoute();
+        }
+        await tester.pumpAndSettle();
+        expect(
+            tester
+                .widget<LearningSpaceHomeWorkspace>(
+                    find.byType(LearningSpaceHomeWorkspace))
+                .projectId,
+            chooseB ? b : a);
+        expect(observer.pushedPages, 2);
+        expect(observer.poppedPages, 0);
+      });
+    }
+
+    testWidgets(
+        'deleting the pending drawer home does not push the deleted space',
+        (tester) async {
+      final observer = await pumpShell(tester, mobile: true);
+      await openDrawer(tester);
+      final pending = hold(a);
+      await openFromMenu(tester, a);
+      await tester.tap(key('u1-space-menu-$a'));
+      await tester.pumpAndSettle();
+      await tester.tap(key('u1-space-delete-$a'));
+      await tester.pumpAndSettle();
+      pending.result.complete(projects.projects[a]);
+      await tester.pumpAndSettle();
+      await tester.tap(find.descendant(
+          of: find.byType(AlertDialog), matching: find.text('删除')));
+      await tester.pumpAndSettle();
+      expect(key('u1-ux01-close-sidebar').hitTestable(), findsOneWidget);
+      expect(projects.projects.containsKey(a), isFalse);
+      expect(observer.pushedPages, 1);
+      expect(observer.poppedPages, 0);
+    });
+
+    Future<void> advanceRoutes(WidgetTester tester) async {
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 450));
+      await tester.pump();
+    }
+
+    Future<void> displayB(WidgetTester tester, {bool failed = false}) async {
+      final read = hold(b);
+      await openFromMenu(tester, b);
+      if (failed) {
+        read.result.completeError(StateError('B detail'));
+      } else {
+        read.result.complete(projects.projects[b]);
+      }
+      await advanceRoutes(tester);
+    }
+
+    void expectHome(WidgetTester tester, String id, {bool failed = false}) {
+      final home = find.byType(LearningSpaceHomeWorkspace);
+      final workspace = tester.widget<LearningSpaceHomeWorkspace>(home);
+      expect(workspace.projectId, id);
+      expect(workspace.controller.isLoadingDetail, isFalse);
+      expect(workspace.controller.selectedProjectId, id);
+      expect(
+          find.descendant(
+              of: home,
+              matching: key(failed
+                  ? 'u1-ux0-error-retry'
+                  : 'u1-ux01-space-home-workspace')),
+          findsOneWidget);
+      if (failed) {
+        expect(workspace.controller.detailErrorMessage, workspaceSafeError);
+      } else {
+        expect(workspace.controller.selectedDetail?.summary.projectId, id);
+      }
+    }
+
+    for (final (confirm, readyFirst, failedB) in [
+      (true, true, false),
+      (true, true, true),
+      (true, false, false),
+      (false, true, false)
+    ]) {
+      testWidgets(
+          'displayed B and candidate A deletion (confirm=$confirm ready=$readyFirst errorB=$failedB)',
+          (tester) async {
+        await pumpShell(tester);
+        await displayB(tester, failed: failedB);
+        expectHome(tester, b, failed: failedB);
+        final pendingA = hold(a);
+        final originalA = projects.projects[a];
+        await openFromMenu(tester, a);
+        await tester.tap(key('u1-space-menu-$a'));
+        await advanceRoutes(tester);
+        await tester.tap(key('u1-space-delete-$a'));
+        await advanceRoutes(tester);
+        if (readyFirst) {
+          pendingA.result.complete(originalA);
+          await advanceRoutes(tester);
+        }
+        final dialog = find.byType(AlertDialog);
+        expect(dialog.hitTestable(), findsOneWidget);
+        expectHome(tester, b, failed: failedB);
+        await tester.tap(find.descendant(
+            of: dialog, matching: find.text(confirm ? '删除' : '取消')));
+        await advanceRoutes(tester);
+        if (!readyFirst) pendingA.result.complete(originalA);
+        await advanceRoutes(tester);
+        expect(projects.projects.containsKey(a), !confirm);
+        expectHome(tester, confirm ? b : a, failed: confirm && failedB);
+        if (failedB) {
+          await tester.tap(key('u1-ux0-error-retry'));
+          await advanceRoutes(tester);
+          expectHome(tester, b);
+        }
+      });
+    }
+
+    for (final failedB in [false, true]) {
+      testWidgets(
+          'displayed B survives replacing staged A and leaving the tab (errorB=$failedB)',
+          (tester) async {
+        await pumpShell(tester, main: true);
+        await displayB(tester, failed: failedB);
+        final first = hold(a);
+        await openFromMenu(tester, a);
+        await tester.tap(key('u1-space-menu-$b'));
+        await advanceRoutes(tester);
+        first.result.complete(projects.projects[a]);
+        await advanceRoutes(tester);
+        final next = hold(b);
+        await tester.tap(key('u1-ux01-space-home-$b'));
+        await advanceRoutes(tester);
+        expect(next.started.isCompleted, isTrue);
+        await tester.tap(find.descendant(
+            of: find.byType(BottomNavigationBar), matching: find.text('今日')));
+        await advanceRoutes(tester);
+        await tester.tap(find.text('助手'));
+        await advanceRoutes(tester);
+        expectHome(tester, b, failed: failedB);
+        next.result.completeError(StateError('abandoned B'));
+        await advanceRoutes(tester);
+        expectHome(tester, b, failed: failedB);
+        expect(projects.detailReads, [b, a, b]);
+      });
+    }
+
+    testWidgets('deleting displayed B from its settings preserves pending A',
+        (tester) async {
+      await pumpShell(tester);
+      await displayB(tester);
+      await tester.tap(find.text('设置'));
+      await advanceRoutes(tester);
+      final candidate = hold(a);
+      await openFromMenu(tester, a);
+      await advanceRoutes(tester);
+      await tester.tap(find.descendant(
+          of: find.byType(LearningSpaceHomeWorkspace),
+          matching: find.text('删除学习空间')));
+      await advanceRoutes(tester);
+      candidate.result.complete(projects.projects[a]);
+      await advanceRoutes(tester);
+      final dialog = find.byType(AlertDialog);
+      expect(dialog.hitTestable(), findsOneWidget);
+      expectHome(tester, b);
+      await tester.tap(find.descendant(of: dialog, matching: find.text('删除')));
+      await advanceRoutes(tester);
+      expect(projects.projects.containsKey(b), isFalse);
+      expectHome(tester, a);
+    });
+
+    testWidgets(
+        'a write to staged A refreshes the candidate without publishing over B',
+        (tester) async {
+      await pumpShell(tester);
+      await openFromMenu(tester, a);
+      await advanceRoutes(tester);
+      final write = projects.detachGate = Completer<void>();
+      await tester.tap(find.byTooltip('从学习空间移除'));
+      await displayB(tester);
+      final read = hold(a);
+      await openFromMenu(tester, a);
+      await tester.tap(key('u1-space-menu-$b'));
+      await advanceRoutes(tester);
+      read.result.complete(projects.projects[a]);
+      await advanceRoutes(tester);
+      expectHome(tester, b);
+      write.complete();
+      await advanceRoutes(tester);
+      expect(projects.files[a], isEmpty);
+      expectHome(tester, b);
+      await tester.binding.handlePopRoute();
+      await advanceRoutes(tester);
+      expectHome(tester, a);
+      expect(find.text('尚未关联文件'), findsOneWidget);
+      expect(projects.detailReads, [a, b, a, a]);
+    });
+
+    for (final fails in [false, true]) {
+      testWidgets(
+          'a pending B refresh cannot replace committed A (failure=$fails)',
+          (tester) async {
+        projects.files[b] = {'file-notes'};
+        await pumpShell(tester);
+        await displayB(tester);
+        final write = projects.detachGate = Completer<void>();
+        await tester.tap(find.byTooltip('从学习空间移除'));
+        final readA = hold(a);
+        await openFromMenu(tester, a);
+        final refreshB = hold(b);
+        write.complete();
+        await advanceRoutes(tester);
+        expect(refreshB.started.isCompleted, isTrue);
+        readA.result.complete(projects.projects[a]);
+        await advanceRoutes(tester);
+        expectHome(tester, a);
+        if (fails) {
+          refreshB.result.completeError(StateError('abandoned refresh'));
+        } else {
+          refreshB.result.complete(projects.projects[b]);
+        }
+        await advanceRoutes(tester);
+        expectHome(tester, a);
+        expect(find.text('notes.md'), findsOneWidget);
+      });
+    }
+
+    test('same-entry same-project reads publish only the latest candidate',
+        () async {
+      final spaces = LearningSpacesController(facade);
+      addTearDown(spaces.dispose);
+      await spaces.select(b);
+      final intent = spaces.beginNavigation();
+      final first = hold(a);
+      final old = spaces.openHome(a,
+          navigation: intent,
+          canOpen: () => true,
+          open: () => fail('old navigation opened'));
+      final second = hold(a);
+      var opened = 0;
+      final latest = spaces.openHome(a,
+          navigation: intent, canOpen: () => true, open: () => opened++);
+      first.result.completeError(StateError('stale same-project failure'));
+      await old;
+      expect(spaces.selectedProjectId, b);
+      expect(spaces.selectedDetail?.summary.projectId, b);
+      second.result.complete(projects.projects[a]);
+      await latest;
+      expect(opened, 1);
+      expect(spaces.selectedProjectId, a);
+    });
+
+    test(
+        'a route that rejects a ready candidate preserves the displayed snapshot',
+        () async {
+      final spaces = LearningSpacesController(facade);
+      addTearDown(spaces.dispose);
+      await spaces.select(b);
+      final displayed = spaces.selectedDetail;
+      final pending = hold(a);
+      final opening = spaces.openHome(a,
+          navigation: spaces.beginNavigation(),
+          canOpen: () => false,
+          open: () => fail('departed route opened'));
+      pending.result.completeError(StateError('abandoned candidate'));
+      await opening;
+      expect(spaces.selectedProjectId, b);
+      expect(spaces.selectedDetail, same(displayed));
+      expect(spaces.detailErrorMessage, isNull);
+      expect(spaces.isLoadingDetail, isFalse);
+    });
+
+    testWidgets('a space write refresh keeps the open B menu actionable',
+        (tester) async {
+      await pumpShell(tester);
+      await openFromMenu(tester, a);
+      await tester.pumpAndSettle();
+      final write = projects.detachGate = Completer<void>();
+      await tester.tap(find.byTooltip('从学习空间移除'));
+      await tester.tap(key('u1-space-menu-$b'));
+      await tester.pumpAndSettle();
+      final menuAction = key('u1-ux01-space-home-$b');
+      final reload = projects.pendingProjects = _PendingListRead<Project>();
+      write.complete();
+      await tester.pump();
+      await tester.pump();
+      expect(reload.started.isCompleted, isTrue);
+      expect(menuAction.hitTestable(), findsOneWidget);
+      await tester.tap(menuAction);
+      await tester.pump();
+      final readsDuringRefresh = projects.detailReads.toList();
+      reload.result.complete(projects.projects.values.toList());
+      await tester.pumpAndSettle();
+      expect(readsDuringRefresh, [a, b]);
+      expect(projects.detailReads, [a, b]);
+      expect(projects.files[a], isEmpty);
+      expect(
+          tester
+              .widget<LearningSpaceHomeWorkspace>(
+                  find.byType(LearningSpaceHomeWorkspace))
+              .projectId,
+          b);
+    });
+
+    testWidgets(
+        'desktop navigates to the last space and keeps the library on a later failure',
+        (tester) async {
+      await pumpShell(tester);
+      final old = hold(a);
+      await openFromMenu(tester, a);
+      final latest = hold(b);
+      await openFromMenu(tester, b);
+      latest.result.complete(projects.projects[b]);
+      await tester.pumpAndSettle();
+      old.result.complete(projects.projects[a]);
+      await tester.pumpAndSettle();
+      expect(
+          tester
+              .widget<LearningSpaceHomeWorkspace>(
+                  find.byType(LearningSpaceHomeWorkspace))
+              .projectId,
+          b);
+      final leaving = hold(a);
+      await openFromMenu(tester, a);
+      await tester.tap(key('u1-ux01-open-file-library'));
+      leaving.result.completeError(StateError('late'));
+      await tester.pumpAndSettle();
+      expect(find.byType(FileLibraryWorkspace), findsOneWidget);
+      expect(find.byType(WorkspaceErrorState), findsNothing);
+    });
+
+    testWidgets(
+        'opening and returning from a file cancels an earlier sidebar home',
+        (tester) async {
+      await pumpShell(tester);
+      await tester.tap(key('u1-ux01-open-file-library'));
+      await tester.pumpAndSettle();
+      final pending = hold(a);
+      await openFromMenu(tester, a);
+      await tester.tap(key('u1-ux01-file-file-notes'));
+      await tester.pumpAndSettle();
+      expect(find.text('文件详情'), findsOneWidget);
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      pending.result.complete(projects.projects[a]);
+      await tester.pumpAndSettle();
+      expect(find.byType(FileLibraryWorkspace), findsOneWidget);
+      expect(find.byType(LearningSpaceHomeWorkspace), findsNothing);
+    });
+
+    testWidgets(
+        'hiding and restoring the Assistant tab drops the pending desktop selection',
+        (tester) async {
+      await pumpShell(tester, main: true);
+      await tester.tap(key('u1-ux01-open-learning-spaces'));
+      await tester.pumpAndSettle();
+      final pending = hold(a);
+      await tester.tap(key('u1-learning-space-$a'));
+      await tester.tap(find.descendant(
+          of: find.byType(BottomNavigationBar), matching: find.text('今日')));
+      await tester.pumpAndSettle();
+      pending.result.complete(projects.projects[a]);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('助手'));
+      await tester.pumpAndSettle();
+      expect(key('u1-ux0-learning-spaces-list'), findsOneWidget);
+      expect(find.byType(LearningSpaceHomeWorkspace), findsNothing);
+    });
+  });
+
   group('wide desktop return to Assistant', () {
     final composer = find.byKey(const ValueKey('u1-ux0-composer'));
     final library = find.byKey(const ValueKey('u1-ux01-open-file-library'));

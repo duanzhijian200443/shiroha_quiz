@@ -12,6 +12,15 @@ const String workspaceSafeError = '暂时无法读取学习空间数据，请稍
 
 typedef LearningSpaceDeleteGuard = String? Function(String projectId);
 
+typedef _SpaceSnapshot = ({LearningSpaceDetail? detail, String? error});
+
+class _OpeningHome {
+  _OpeningHome(this.projectId);
+
+  final String projectId;
+  int revision = 0;
+}
+
 class LearningSpacesController extends ChangeNotifier {
   LearningSpacesController(
     this.facade, {
@@ -23,96 +32,231 @@ class LearningSpacesController extends ChangeNotifier {
 
   List<LearningSpaceSummary> spaces = const <LearningSpaceSummary>[];
   List<QuestionBankSummary> availableBanks = const <QuestionBankSummary>[];
-  LearningSpaceDetail? selectedDetail;
   UnclassifiedAssets? unclassifiedAssets;
-  bool isLoading = false;
-  String? errorMessage;
+  bool isLoadingList = false;
+  String? listErrorMessage;
+  bool isLoadingUnclassified = false;
+  String? unclassifiedErrorMessage;
+
+  int _listRequest = 0;
+  int _unclassifiedRequest = 0;
+  int _selection = 0;
+  int _detailRequest = 0;
+  int _navigation = 0;
+  Completer<void>? _spaceAction;
+  _OpeningHome? _openingHome;
+  String? _selectedProjectId;
+  _SpaceSnapshot? _snapshot;
+  bool isLoadingDetail = false;
+  bool _disposed = false;
+
+  String? get selectedProjectId => _selectedProjectId;
+  LearningSpaceDetail? get selectedDetail => _snapshot?.detail;
+  String? get detailErrorMessage => _snapshot?.error;
+  bool get hasOpeningHome => _openingHome != null;
 
   McpWorkspaceProjection get mcpProjection => facade.mcpProjection;
 
+  bool get hasSpaceAction => _spaceAction != null;
+
+  /// Holds the current entry while its space menu or confirmation owns input.
+  /// The callback releases only that menu, even if another opened meanwhile.
+  VoidCallback holdSpaceAction() {
+    _finishSpaceAction();
+    final action = _spaceAction = Completer<void>();
+    return () {
+      if (identical(_spaceAction, action)) _finishSpaceAction();
+    };
+  }
+
+  void _finishSpaceAction() {
+    final action = _spaceAction;
+    _spaceAction = null;
+    action?.complete();
+  }
+
+  int beginNavigation() {
+    final intent = ++_navigation;
+    _openingHome = null;
+    _finishSpaceAction();
+    return intent;
+  }
+
+  bool ownsNavigation(int intent) => !_disposed && intent == _navigation;
+
   Future<void> load() async {
-    isLoading = true;
-    errorMessage = null;
+    if (_disposed) return;
+    final request = ++_listRequest;
+    isLoadingList = true;
+    listErrorMessage = null;
     notifyListeners();
+    if (_disposed || request != _listRequest) return;
     try {
-      spaces = await facade.listLearningSpaces();
-      availableBanks = await facade.listQuestionBanks();
+      final loadedSpaces = await facade.listLearningSpaces();
+      if (_disposed || request != _listRequest) return;
+      spaces = loadedSpaces;
+      final banks = await facade.listQuestionBanks();
+      if (_disposed || request != _listRequest) return;
+      availableBanks = banks;
     } catch (_) {
-      errorMessage = workspaceSafeError;
-    } finally {
-      isLoading = false;
-      notifyListeners();
+      if (_disposed || request != _listRequest) return;
+      listErrorMessage = workspaceSafeError;
     }
+    isLoadingList = false;
+    notifyListeners();
   }
 
   Future<void> loadUnclassified() async {
+    if (_disposed) return;
+    final request = ++_unclassifiedRequest;
+    isLoadingUnclassified = true;
+    unclassifiedErrorMessage = null;
+    notifyListeners();
+    if (_disposed || request != _unclassifiedRequest) return;
     try {
-      unclassifiedAssets = await facade.getUnclassifiedAssets();
-      errorMessage = null;
+      final assets = await facade.getUnclassifiedAssets();
+      if (_disposed || request != _unclassifiedRequest) return;
+      unclassifiedAssets = assets;
     } catch (_) {
-      errorMessage = workspaceSafeError;
+      if (_disposed || request != _unclassifiedRequest) return;
+      unclassifiedErrorMessage = workspaceSafeError;
     }
+    isLoadingUnclassified = false;
     notifyListeners();
   }
 
-  Future<void> select(String projectId) async {
-    isLoading = true;
-    errorMessage = null;
-    notifyListeners();
+  /// Selects or retries the detail in the already displayed workspace.
+  Future<bool> select(String projectId) async {
+    if (_disposed) return false;
+    if (hasOpeningHome) beginNavigation();
+    final selection = ++_selection;
+    _selectedProjectId = projectId;
+    await _refreshSelected(projectId);
+    return !_disposed && selection == _selection;
+  }
+
+  Future<_SpaceSnapshot> _readSnapshot(String projectId) async {
     try {
-      selectedDetail = await facade.getLearningSpace(projectId);
-      if (selectedDetail == null) errorMessage = '学习空间已不存在';
+      final detail = await facade.getLearningSpace(projectId);
+      return (detail: detail, error: detail == null ? '学习空间已不存在' : null);
     } catch (_) {
-      errorMessage = workspaceSafeError;
-    } finally {
-      isLoading = false;
-      notifyListeners();
+      return (detail: null, error: workspaceSafeError);
     }
+  }
+
+  Future<void> _refreshSelected(String projectId) async {
+    final request = ++_detailRequest;
+    isLoadingDetail = true;
+    _snapshot = null;
+    notifyListeners();
+    if (_disposed || request != _detailRequest) return;
+    final snapshot = await _readSnapshot(projectId);
+    if (_disposed || request != _detailRequest) return;
+    _snapshot = snapshot;
+    isLoadingDetail = false;
+    notifyListeners();
+  }
+
+  /// Stages a candidate independently of the home the user is still viewing.
+  /// Publishes its success or retryable error and opens it in the same turn.
+  Future<void> openHome(
+    String projectId, {
+    required int navigation,
+    required bool Function() canOpen,
+    required VoidCallback open,
+  }) async {
+    if (!ownsNavigation(navigation)) return;
+    final opening = _openingHome = _OpeningHome(projectId);
+    late _SpaceSnapshot candidate;
+    late int revision;
+    do {
+      revision = opening.revision;
+      candidate = await _readSnapshot(projectId);
+      while (identical(_openingHome, opening) && _spaceAction != null) {
+        await _spaceAction!.future;
+      }
+      if (!identical(_openingHome, opening)) return;
+      // A write to this target can finish while its menu holds navigation.
+    } while (revision != opening.revision);
+
+    _openingHome = null;
+    if (!canOpen()) return;
+    ++_selection;
+    ++_detailRequest;
+    _selectedProjectId = projectId;
+    _snapshot = candidate;
+    isLoadingDetail = false;
+    open();
+    if (!_disposed) notifyListeners();
   }
 
   Future<LearningSpaceSummary?> create(String displayName) async {
+    if (_disposed) return null;
+    final navigation = _navigation;
     try {
       final created = await facade.createLearningSpace(displayName);
       await load();
       return created;
     } catch (_) {
-      errorMessage = '无法创建学习空间，请检查名称后重试';
-      notifyListeners();
+      if (ownsNavigation(navigation)) {
+        listErrorMessage = '无法创建学习空间，请检查名称后重试';
+        notifyListeners();
+      }
       return null;
     }
   }
 
-  Future<bool> rename(String projectId, String displayName) async {
-    try {
-      await facade.renameLearningSpace(
-        projectId: projectId,
-        displayName: displayName,
+  Future<bool> rename(String projectId, String displayName) => _mutateDetail(
+        projectId,
+        () => facade.renameLearningSpace(
+          projectId: projectId,
+          displayName: displayName,
+        ),
+        failureMessage: '无法重命名学习空间，请检查名称后重试',
       );
-      await load();
-      await select(projectId);
-      return true;
-    } catch (_) {
-      errorMessage = '无法重命名学习空间，请检查名称后重试';
-      notifyListeners();
-      return false;
+
+  Future<bool> confirmDelete(
+      String projectId, Future<bool?> Function() ask) async {
+    if (_disposed) return false;
+    final release = holdSpaceAction();
+    try {
+      if (await ask() != true) return false;
+      // An unrelated deletion can refresh its lists after the dialog closes.
+      if (_openingHome?.projectId != projectId) release();
+      return await delete(projectId);
+    } finally {
+      release();
     }
   }
 
   Future<bool> delete(String projectId) async {
+    if (_disposed) return false;
+    final navigation = _navigation;
     final blockedMessage = deleteGuard?.call(projectId);
     if (blockedMessage != null) {
-      errorMessage = blockedMessage;
+      listErrorMessage = blockedMessage;
       notifyListeners();
       return false;
     }
     try {
       await facade.deleteLearningSpace(projectId);
-      selectedDetail = null;
+      if (_disposed) return true;
+      if (_openingHome?.projectId == projectId) _openingHome = null;
+      if (_selectedProjectId == projectId) {
+        ++_selection;
+        ++_detailRequest;
+        _selectedProjectId = null;
+        _snapshot = null;
+        isLoadingDetail = false;
+      }
+      spaces = spaces.where((space) => space.projectId != projectId).toList();
       await load();
       return true;
     } catch (_) {
-      errorMessage = '无法删除学习空间，请稍后重试';
-      notifyListeners();
+      if (ownsNavigation(navigation)) {
+        listErrorMessage = '无法删除学习空间，请稍后重试';
+        notifyListeners();
+      }
       return false;
     }
   }
@@ -139,18 +283,41 @@ class LearningSpacesController extends ChangeNotifier {
 
   Future<bool> _mutateDetail(
     String projectId,
-    Future<void> Function() action,
-  ) async {
+    Future<void> Function() action, {
+    String failureMessage = '无法更新关联，请稍后重试',
+  }) async {
+    if (_disposed) return false;
+    final selection = _selection;
     try {
       await action();
+      if (_disposed) return true;
+      final opening = _openingHome;
+      if (opening != null && opening.projectId == projectId) ++opening.revision;
+      final visibleSelection = _selection;
       await load();
-      await select(projectId);
+      if (!_disposed &&
+          visibleSelection == _selection &&
+          selectedProjectId == projectId) {
+        await _refreshSelected(projectId);
+      }
       return true;
     } catch (_) {
-      errorMessage = '无法更新关联，请稍后重试';
-      notifyListeners();
+      if (!_disposed &&
+          selection == _selection &&
+          selectedProjectId == projectId) {
+        listErrorMessage = failureMessage;
+        notifyListeners();
+      }
       return false;
     }
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _openingHome = null;
+    _finishSpaceAction();
+    super.dispose();
   }
 }
 
