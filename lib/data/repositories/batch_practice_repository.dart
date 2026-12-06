@@ -267,33 +267,52 @@ final class BatchPracticeRepository
       });
 
   @override
-  Future<BatchPracticeSession> revealItem(BatchPracticeSession session,
-          String itemId, PracticeJudgement judgement,
-          {int? durationMs}) =>
-      _change(session, {BatchPracticePhase.answering}, (txn, current) async {
-        final item = _item(current, itemId);
-        if (current.mode != PracticeMode.immediate ||
-            item.settled ||
-            item.invalid ||
-            item.payload == null ||
-            (item.revealed &&
-                !(current.strategy == PracticeStrategy.smart &&
-                    item.view?.canJudgeShortAnswerAsText == true &&
-                    item.finalCorrect == null &&
-                    (item.original == PracticeVerdict.none ||
-                        item.original == PracticeVerdict.failed)))) {
-          throw _conflict;
-        }
-        await _updateItem(txn, itemId, {
-          'revealed': 1,
-          if (!item.revealed && durationMs != null)
-            'duration_ms': durationMs.clamp(0, 86400000),
-          'original': judgement.verdict.name,
-          'feedback': String.fromCharCodes(judgement.feedback.runes.take(2048)),
-          'final_correct': _correctness(judgement.verdict),
-        });
-        return {};
+  Future<BatchPracticeSession> revealItem(
+      BatchPracticeSession session, String itemId, PracticeJudgement judgement,
+      {int? durationMs}) {
+    late final BatchPracticeItem revealed;
+    return _change(session, {BatchPracticePhase.answering},
+        (txn, current) async {
+      final item = _item(current, itemId);
+      if (current.mode != PracticeMode.immediate ||
+          item.settled ||
+          item.invalid ||
+          item.payload == null ||
+          (item.revealed &&
+              !(current.strategy == PracticeStrategy.smart &&
+                  item.view?.canJudgeShortAnswerAsText == true &&
+                  item.finalCorrect == null &&
+                  (item.original == PracticeVerdict.none ||
+                      item.original == PracticeVerdict.failed)))) {
+        throw _conflict;
+      }
+      var feedback = String.fromCharCodes(judgement.feedback.runes.take(2048));
+      final correctness = _correctness(judgement.verdict);
+      final updated = await _updateItem(txn, itemId, {
+        'revealed': 1,
+        if (!item.revealed && durationMs != null)
+          'duration_ms': durationMs.clamp(0, 86400000),
+        'original': judgement.verdict.name,
+        'feedback': feedback,
+        'final_correct': correctness,
       });
+      if (updated != 1) throw _conflict;
+      if (feedback.isNotEmpty) {
+        // SQLite drivers can replace unpaired surrogates in model feedback.
+        final stored = await txn.query(_items,
+            columns: ['feedback'], where: 'id=?', whereArgs: [itemId]);
+        feedback = stored.single['feedback'] as String;
+      }
+      revealed = _updatedAnswer(item,
+          payload: item.payload,
+          ticket: item.ticket,
+          reveal: (verdict: judgement.verdict, feedback: feedback),
+          finalCorrect: correctness == null ? null : correctness == 1);
+      return {};
+    },
+        afterAdvance: (current) => _advancedSession(current,
+            updateItem: (item) => item.id == itemId ? revealed : item));
+  }
 
   @override
   Future<BatchPracticeSession> savePhoto(
@@ -654,7 +673,10 @@ final class BatchPracticeRepository
       },
           afterAdvance: (current) => _advancedSession(current,
               updateItem: (item) => item.id == itemId
-                  ? _updatedAnswer(item, payload: payload, ticket: item.ticket)
+                  ? _updatedAnswer(item,
+                      payload: payload,
+                      ticket: item.ticket,
+                      finalCorrect: item.finalCorrect)
                   : item));
 
   // The first read already reconciled the sources and their revision in this
@@ -680,7 +702,8 @@ final class BatchPracticeRepository
   BatchPracticeItem _updatedAnswer(BatchPracticeItem item,
           {required String? payload,
           required String? ticket,
-          bool? finalCorrect,
+          required bool? finalCorrect,
+          PracticeJudgement? reveal,
           int? manualGrade,
           BatchAiState? aiState}) =>
       BatchPracticeItem(
@@ -691,11 +714,11 @@ final class BatchPracticeRepository
           modality: item.modality,
           payload: payload,
           invalid: item.invalid,
-          revealed: item.revealed,
+          revealed: reveal != null || item.revealed,
           settled: item.settled,
-          original: item.original,
-          feedback: item.feedback,
-          finalCorrect: finalCorrect ?? item.finalCorrect,
+          original: reveal?.verdict ?? item.original,
+          feedback: reveal?.feedback ?? item.feedback,
+          finalCorrect: finalCorrect,
           manualGrade: manualGrade ?? item.manualGrade,
           aiState: aiState ?? item.aiState,
           ticket: ticket);
