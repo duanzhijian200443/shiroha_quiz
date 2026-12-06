@@ -48,6 +48,7 @@ import 'package:shiroha_quiz/ui/assistant/workspace_pages.dart';
 import 'package:shiroha_quiz/ui/theme/app_theme.dart';
 import 'package:shiroha_quiz/ui/pages/question_list_screen.dart';
 
+import '../../support/fixture_project_summaries.dart';
 import '../../support/in_memory_recent_library_files.dart';
 
 const _sha = 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad';
@@ -398,6 +399,10 @@ final class _Projects extends Fake implements ProjectRepository {
     if (failReads) throw StateError('project read failure');
     return projects.values.toList();
   }
+
+  @override
+  Future<List<ProjectWithCounts>> listProjectsWithCounts() async =>
+      fixtureProjectSummaries(await listProjects(), files: files, banks: banks);
 
   @override
   Future<Project?> getProject(String projectId) async {

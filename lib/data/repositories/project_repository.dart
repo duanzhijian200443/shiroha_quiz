@@ -56,6 +56,28 @@ class SqliteProjectRepository implements ProjectRepository {
   }
 
   @override
+  Future<List<ProjectWithCounts>> listProjectsWithCounts() async {
+    final db = await _databaseHelper.database;
+    final rows = await db.rawQuery('''
+      SELECT p.project_id, p.display_name, p.created_at,
+             (SELECT COUNT(*) FROM $_projectFilesTable
+              WHERE project_id = p.project_id) AS file_count,
+             (SELECT COUNT(*) FROM $_projectBanksTable
+              WHERE project_id = p.project_id) AS bank_count
+      FROM $_projectsTable AS p
+      ORDER BY p.created_at ASC, p.project_id ASC
+    ''');
+    return [
+      for (final row in rows)
+        (
+          project: _fromRow(row),
+          fileCount: row['file_count']! as int,
+          bankCount: row['bank_count']! as int,
+        ),
+    ];
+  }
+
+  @override
   Future<Project?> getProject(String projectId) async {
     final db = await _databaseHelper.database;
     final rows = await db.query(

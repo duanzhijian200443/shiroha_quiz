@@ -19,6 +19,8 @@ library;
 
 import '../../domain/projects/project.dart';
 
+typedef ProjectWithCounts = ({Project project, int fileCount, int bankCount});
+
 abstract interface class ProjectRepository {
   /// Persists one new project. Fails with
   /// [ProjectRepositoryFailure.projectAlreadyExists] when [project.projectId]
@@ -27,6 +29,10 @@ abstract interface class ProjectRepository {
 
   /// All projects ordered by creation time, then project id.
   Future<List<Project>> listProjects();
+
+  /// All projects in creation-time and id order, with file and bank relation
+  /// counts from the same snapshot. Unresolved bank names count as relations.
+  Future<List<ProjectWithCounts>> listProjectsWithCounts();
 
   /// One project by stable id, or null when absent.
   Future<Project?> getProject(String projectId);

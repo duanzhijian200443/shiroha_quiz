@@ -1,0 +1,22 @@
+import 'package:shiroha_quiz/application/projects/project_repository.dart';
+import 'package:shiroha_quiz/domain/projects/project.dart';
+
+List<ProjectWithCounts> fixtureProjectSummaries(
+  Iterable<Project> projects, {
+  Map<String, Set<String>> files = const {},
+  Map<String, Set<String>> banks = const {},
+}) {
+  final ordered = projects.toList()
+    ..sort((left, right) {
+      final created = left.createdAt.compareTo(right.createdAt);
+      return created != 0 ? created : left.projectId.compareTo(right.projectId);
+    });
+  return [
+    for (final project in ordered)
+      (
+        project: project,
+        fileCount: files[project.projectId]?.length ?? 0,
+        bankCount: banks[project.projectId]?.length ?? 0,
+      ),
+  ];
+}

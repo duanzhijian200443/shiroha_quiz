@@ -107,6 +107,8 @@ final class _EmptyFolders extends Fake implements LibraryFolderRepositoryPort {
 final class _EmptyProjects extends Fake implements ProjectRepository {
   @override
   Future<List<Project>> listProjects() async => const <Project>[];
+  @override
+  Future<List<ProjectWithCounts>> listProjectsWithCounts() async => const [];
 }
 
 final class _EmptyQuestions extends Fake implements StudyQuestionQueryPort {
