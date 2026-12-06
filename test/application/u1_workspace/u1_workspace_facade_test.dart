@@ -5,6 +5,7 @@ import 'package:shiroha_quiz/application/file_library/file_library_ports.dart';
 import 'package:shiroha_quiz/application/file_library/library_file_deletion.dart';
 import 'package:shiroha_quiz/application/file_library/library_folder_repository.dart';
 import 'package:shiroha_quiz/application/file_library/library_folder_service.dart';
+import 'package:shiroha_quiz/application/parsed_artifacts/current_artifact_read_admission.dart';
 import 'package:shiroha_quiz/application/parsed_artifacts/parsed_artifact_lifecycle.dart';
 import 'package:shiroha_quiz/application/projects/project_repository.dart';
 import 'package:shiroha_quiz/application/projects/project_service.dart';
@@ -16,6 +17,7 @@ import 'package:shiroha_quiz/application/u1_workspace/u1_workspace_facade.dart';
 import 'package:shiroha_quiz/core/database/database_helper.dart';
 import 'package:shiroha_quiz/data/repositories/library_file_repository.dart';
 import 'package:shiroha_quiz/data/repositories/project_repository.dart';
+import 'package:shiroha_quiz/data/repositories/question_repository.dart';
 import 'package:shiroha_quiz/domain/assets/library_file.dart';
 import 'package:shiroha_quiz/domain/assets/library_folder.dart';
 import 'package:shiroha_quiz/domain/assets/parsed_artifact.dart';
@@ -403,7 +405,7 @@ void main() {
   late U1WorkspaceFacade facade;
 
   U1WorkspaceFacade buildFacade(LibraryFileRepositoryPort repository,
-      {ProjectRepository? projectRepository}) {
+      {ProjectRepository? projectRepository, StudyQuestionQueryPort? banks}) {
     return U1WorkspaceFacade(
       projectService: ProjectService(
         repository: projectRepository ?? projects,
@@ -416,15 +418,16 @@ void main() {
         folderIdFactory: () => 'folder-new',
       ),
       studyQueryService: StudyQueryService(
-        questionQuery: _QuestionPort(const <QuestionBankSummary>[
-          QuestionBankSummary(
-            bankName: 'existing-bank',
-            folderName: '未分类',
-            questionCount: 3,
-            dueCount: 1,
-            masteredCount: 1,
-          ),
-        ]),
+        questionQuery: banks ??
+            _QuestionPort(const <QuestionBankSummary>[
+              QuestionBankSummary(
+                bankName: 'existing-bank',
+                folderName: '未分类',
+                questionCount: 3,
+                dueCount: 1,
+                masteredCount: 1,
+              ),
+            ]),
         metricsQuery: _MetricsPort(),
       ),
       parsedArtifactLifecycle: lifecycle,
@@ -638,6 +641,153 @@ void main() {
       await addSpace(id, 3);
     }
     await checkList([...firstFive, ...extraIds]);
+  });
+
+  test('space detail batches only its linked metadata on SQLite', () async {
+    final events = <SqfliteLoggerEvent>[];
+    await _openObservedDatabase(events.add);
+    final db = await DatabaseHelper.instance.database;
+    final library = LibraryFileRepository();
+    final sqliteFacade = buildFacade(library,
+        projectRepository: SqliteProjectRepository(),
+        banks: QuestionRepository());
+    final space = await sqliteFacade.createLearningSpace('Synthetic');
+    final linked = <LibraryFile>[];
+
+    for (var i = 0; i < 1024; i++) {
+      await library.save(_file('outside-$i', 9));
+    }
+    // This key satisfies SQLite's non-empty check but fails F0 row decoding.
+    await db.update('library_files', {'storage_key': '..'},
+        where: 'file_id = ?', whereArgs: ['outside-0']);
+    final questions = db.batch();
+    for (var i = 0; i <= 100; i++) {
+      questions.insert('questions', {
+        'id': 'question-$i',
+        'type': 0,
+        'content': 'Synthetic question',
+        'standard_answer': 'A',
+        'created_at': 1,
+        'bank_name': 'bank-${i.toString().padLeft(3, '0')}',
+      });
+    }
+    await questions.commit(noResult: true);
+    await db.insert('bank_folders',
+        {'bank_name': 'bank-100', 'folder_name': 'Synthetic folder'});
+    for (final name in ['missing-bank', 'bank-100']) {
+      await sqliteFacade.attachBank(projectId: space.projectId, bankName: name);
+    }
+
+    for (final (count, sizes) in [
+      (0, <int>[]),
+      (256, [256]),
+      (257, [256, 1]),
+    ]) {
+      while (linked.length < count) {
+        final i = linked.length;
+        final id = 'linked-${(257 - i).toString().padLeft(3, '0')}';
+        final file = _file(id, i % 5);
+        await library.save(file);
+        await sqliteFacade.attachFile(projectId: space.projectId, fileId: id);
+        linked.add(file);
+      }
+      events.clear();
+      final detail = (await sqliteFacade.getLearningSpace(space.projectId))!;
+      expect(events, everyElement(isA<_SqlRead>()));
+      final reads = events.cast<_SqlRead>().toList();
+      final fileReads = reads.where((e) => e.sql.contains('library_files'));
+      final boundIds =
+          fileReads.map((e) => (e.arguments as List).cast<String>());
+      expect(boundIds.map((ids) => ids.length), sizes);
+      expect(boundIds.expand((ids) => ids),
+          unorderedEquals(linked.map((file) => file.fileId)));
+      for (final query in fileReads) {
+        expect(query.sql, contains('file_id IN ('));
+        final placeholders = '?'.allMatches(query.sql).length;
+        expect(query.arguments, hasLength(placeholders));
+        expect(query.result, hasLength(placeholders));
+        final plan = await db.rawQuery('EXPLAIN QUERY PLAN ${query.sql}',
+            (query.arguments as List).cast<Object?>());
+        final steps = plan.map((row) => row['detail']).join('\n');
+        expect(steps, contains('SEARCH library_files'));
+        expect(steps, contains('file_id=?'));
+      }
+      final bankReads = reads.where((e) => e.sql.contains('FROM questions q'));
+      expect(bankReads.map((e) => e.result!.length), [101, 1]);
+      expect(detail.summary.bankCount, 2);
+      expect(detail.banks.map((b) => (b.bankName, b.summary?.folderName)),
+          [('bank-100', 'Synthetic folder'), ('missing-bank', null)]);
+      expect(detail.banks.last.isMissing, isTrue);
+      final expected = List.of(linked)
+        ..sort((a, b) {
+          final time = b.createdAt.compareTo(a.createdAt);
+          return time != 0 ? time : a.fileId.compareTo(b.fileId);
+        });
+      expect(detail.summary.fileCount, count);
+      expect(
+          detail.files.map((f) =>
+              (f.fileId, f.displayName, f.mimeType, f.sizeBytes, f.createdAt)),
+          expected.map((f) =>
+              (f.fileId, f.displayName, f.mimeType, f.sizeBytes, f.createdAt)));
+      expect(detail.files.clear, throwsUnsupportedError);
+    }
+
+    // Model an id whose file disappeared after the project relation was read.
+    await db.execute('PRAGMA foreign_keys = OFF');
+    try {
+      await db.insert('project_files',
+          {'project_id': space.projectId, 'file_id': 'unavailable'});
+    } finally {
+      await db.execute('PRAGMA foreign_keys = ON');
+    }
+    final detail = (await sqliteFacade.getLearningSpace(space.projectId))!;
+    expect(detail.summary.fileCount, 258);
+    expect(detail.files, hasLength(257));
+    expect(detail.files.map((file) => file.fileId),
+        isNot(contains('unavailable')));
+
+    // The last linked id falls in batch two. Its failure rejects the detail.
+    await db.update('library_files', {'storage_key': '../invalid'},
+        where: 'file_id = ?', whereArgs: ['linked-257']);
+    await expectLater(
+        sqliteFacade.getLearningSpace(space.projectId), throwsFormatException);
+  });
+
+  test('batch file lookups check read admission before each SQL statement',
+      () async {
+    final reads = <_SqlRead>[];
+    await _openObservedDatabase((event) {
+      if (event is _SqlRead && event.sql.contains('library_files')) {
+        reads.add(event);
+      }
+    });
+    final library = LibraryFileRepository();
+    final existing = _file('existing', 1);
+    await library.save(existing);
+    reads.clear();
+    final found = await CurrentArtifactReadAdmission.run(
+        () {}, () => library.findByIds(['existing', 'missing', 'existing']));
+    expect(found, [existing]);
+    expect(reads.single.arguments, ['existing', 'missing']);
+
+    reads.clear();
+    final revoked = StateError('Synthetic read revoked');
+    final ids = List.generate(257, (i) => 'file-$i');
+    await expectLater(
+      CurrentArtifactReadAdmission.run(() {
+        if (reads.isNotEmpty) throw revoked;
+      }, () => library.findByIds(ids)),
+      throwsA(same(revoked)),
+    );
+    expect(reads.single.arguments, hasLength(256));
+
+    await DatabaseHelper.instance.close();
+    await expectLater(
+      CurrentArtifactReadAdmission.run(() {}, () => library.findByIds(ids)),
+      throwsA(isA<DatabaseRuntimeException>().having(
+          (e) => e.failure, 'failure', DatabaseRuntimeFailure.unavailable)),
+    );
+    expect(DatabaseHelper.instance.alreadyOpenDatabase, isNull);
   });
 
   test('projects aggregate counts and preserve dangling bank references',

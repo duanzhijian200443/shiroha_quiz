@@ -184,6 +184,13 @@ SQLite statement, ordered by creation time and then Project ID, both ascending.
 Empty spaces have zero counts. Each space counts its own file and bank links
 independently, including bank names absent from the catalog.
 
+Learning Space detail looks up file metadata in bounded batches of linked
+IDs. Files appear newest first, with ascending file ID breaking ties. The
+summary counts the file links read for the space. If a file is missing when
+its batch is read, the detail omits that file. Invalid metadata for a linked
+file fails the detail read. The bank catalog resolves linked names
+independently and keeps unresolved names visible.
+
 The Learning Space “添加文件” picker reads the global File Library and excludes
 the target space’s existing file relations. The picker leaves the Library's
 current folder, view and search intact. A failed query has its own error state.

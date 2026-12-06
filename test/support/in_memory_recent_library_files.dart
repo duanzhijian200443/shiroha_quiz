@@ -1,9 +1,15 @@
 import 'package:shiroha_quiz/application/file_library/file_library_ports.dart';
 import 'package:shiroha_quiz/domain/assets/library_file.dart';
 
-/// Both metadata reads use the fixture's own file catalog and read behavior.
+/// Uses each fixture's catalog and ID lookup behavior for metadata reads.
 mixin InMemoryRecentLibraryFiles implements LibraryFileRepositoryPort {
   Future<List<LibraryFile>> readFixtureFiles();
+
+  @override
+  Future<List<LibraryFile>> findByIds(Iterable<String> fileIds) async => [
+        for (final id in fileIds.toSet())
+          if (await findById(id) case final file?) file,
+      ];
 
   @override
   Future<List<LibraryFile>> findAll() => readFixtureFiles();

@@ -8,6 +8,10 @@ abstract interface class LibraryFileRepositoryPort {
 
   Future<LibraryFile?> findById(String fileId);
 
+  /// Returns one metadata record per matching ID, in unspecified order.
+  /// Missing IDs are omitted and an invalid matching row fails the read.
+  Future<List<LibraryFile>> findByIds(Iterable<String> fileIds);
+
   Future<List<LibraryFile>> findAll();
 
   /// Returns at most [limit] files, newest first and then by ascending file ID.

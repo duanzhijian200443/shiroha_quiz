@@ -1,3 +1,5 @@
+import 'dart:math';
+
 import 'package:sqflite/sqflite.dart';
 
 import '../../application/file_library/file_library_ports.dart';
@@ -19,6 +21,7 @@ class LibraryFileRepository
   final DatabaseHelper _databaseHelper;
 
   static const String _table = 'library_files';
+  static const int _fileIdBatchSize = 256;
 
   /// Persists one metadata row. Fails (with zero writes) when [file] is
   /// invalid or the row already exists.
@@ -30,6 +33,29 @@ class LibraryFileRepository
 
   @override
   Future<LibraryFile?> findById(String fileId) async {
+    final rows = await _queryByFileId('file_id = ?', [fileId], limit: 1);
+    return rows.isEmpty ? null : _fromRow(rows.single);
+  }
+
+  @override
+  Future<List<LibraryFile>> findByIds(Iterable<String> fileIds) async {
+    final ids = fileIds.toSet().toList(growable: false);
+    final files = <LibraryFile>[];
+    for (var start = 0; start < ids.length; start += _fileIdBatchSize) {
+      final batch =
+          ids.sublist(start, min(start + _fileIdBatchSize, ids.length));
+      final placeholders = List.filled(batch.length, '?').join(',');
+      final rows = await _queryByFileId('file_id IN ($placeholders)', batch);
+      files.addAll(rows.map(_fromRow));
+    }
+    return files;
+  }
+
+  Future<List<Map<String, Object?>>> _queryByFileId(
+    String where,
+    List<String> ids, {
+    int? limit,
+  }) async {
     final db = CurrentArtifactReadAdmission.isScoped
         ? _databaseHelper.alreadyOpenDatabase
         : await _databaseHelper.database;
@@ -37,14 +63,7 @@ class LibraryFileRepository
       throw const DatabaseRuntimeException(DatabaseRuntimeFailure.unavailable);
     }
     CurrentArtifactReadAdmission.check();
-    final rows = await db.query(
-      _table,
-      where: 'file_id = ?',
-      whereArgs: <Object?>[fileId],
-      limit: 1,
-    );
-    if (rows.isEmpty) return null;
-    return _fromRow(rows.single);
+    return db.query(_table, where: where, whereArgs: ids, limit: limit);
   }
 
   @override

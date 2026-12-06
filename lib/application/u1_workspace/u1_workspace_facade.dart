@@ -60,12 +60,10 @@ final class U1WorkspaceFacade {
 
     final fileIds = await _projectService.listProjectFileIds(projectId);
     final bankNames = await _projectService.listProjectBankNames(projectId);
-    final files = <LibraryFileSummary>[];
-    for (final fileId in fileIds) {
-      final file = await _fileRepository.findById(fileId);
-      if (file != null) files.add(_fileSummary(file));
-    }
-    files.sort(_newestFileFirst);
+    final files = (await _fileRepository.findByIds(fileIds))
+        .map(_fileSummary)
+        .toList()
+      ..sort(_newestFileFirst);
 
     final catalog = <String, QuestionBankSummary>{
       for (final bank in await listQuestionBanks()) bank.bankName: bank,
