@@ -12,7 +12,7 @@ import '../../domain/ai_config/shiroha_capability_registry.dart';
 /// Model Registry `modelRef` — the id space is identical, so stored agent
 /// configurations keep resolving without a codec migration.
 final class RegistryAgentProfileRepository
-    implements AgentProfileCatalogPort, AgentProviderProfileResolverPort {
+    implements AgentProfileLookupPort, AgentProviderProfileResolverPort {
   const RegistryAgentProfileRepository({
     required AiConfigServiceRepositoryPort aiConfigRepository,
   }) : _aiConfigRepository = aiConfigRepository;
@@ -34,6 +34,18 @@ final class RegistryAgentProfileRepository
       return byModel != 0 ? byModel : left.profileId.compareTo(right.profileId);
     });
     return List<AgentProfileSummary>.unmodifiable(summaries);
+  }
+
+  @override
+  Future<AgentProfileSummary?> readMainProfile(String profileId) async {
+    final model = await _readAvailableModel(profileId);
+    if (model == null) return null;
+    return _summaryFor(model);
+  }
+
+  Future<AiModelRecord?> _readAvailableModel(String profileId) async {
+    final model = await _aiConfigRepository.store.readModel(profileId.trim());
+    return model?.availability == AiModelAvailability.available ? model : null;
   }
 
   Future<AgentProfileSummary> _summaryFor(AiModelRecord model) async {
@@ -69,11 +81,8 @@ final class RegistryAgentProfileRepository
 
   @override
   Future<AgentProviderProfile?> resolveMainProfile(String profileId) async {
-    final modelRef = profileId.trim();
-    final model = await _aiConfigRepository.store.readModel(modelRef);
-    if (model == null || model.availability != AiModelAvailability.available) {
-      return null;
-    }
+    final model = await _readAvailableModel(profileId);
+    if (model == null) return null;
     final provider =
         await _aiConfigRepository.store.readProvider(model.providerId);
     if (provider == null) {

@@ -79,10 +79,15 @@ config re-encoding occurs. Before save and runtime provider creation, the
 selected model must provide `textInput + textOutput + toolCalling` and pass the
 separate exact DeepSeek Responses transport compatibility contract.
 
-The runtime transport allowlist remains unchanged and fail-closed:
-`deepseek-v4-flash` is supported; a discovered `deepseek-flash` is reported as
-transport-incompatible during configuration and is not silently renamed. This
-amendment does not expand Agent protocol capability.
+Send and retry read the current Agent configuration and check the selected
+primary model's availability, provider and capabilities before starting a Turn.
+For a new User Message this check precedes persistence. An unavailable optional
+fallback leaves a compatible primary eligible. The settings editor still lists
+the catalog and shows a missing or incompatible configured fallback.
+
+Preflight reads metadata only. Runtime resolves the configuration and hydrates
+credentials afresh for the actual Turn. The exact current and legacy DeepSeek
+model IDs are maintained in the [Provider and Model Registry contract](../architecture/ai-config-provider-model-registry.md).
 
 ## 4. Conversation turn lifecycle
 
