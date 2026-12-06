@@ -181,16 +181,28 @@ final class AgentRetrievalToolProjection {
           'result': <String, Object?>{'hits': hits, 'issues': issues},
         });
 
-    var encoded = encode();
-    while (utf8.encode(encoded).length > _maxResultBytes && hits.isNotEmpty) {
-      hits.removeLast();
-      encoded = encode();
+    // Even a discarded entry must surface an encoding failure.
+    final encoded = encode();
+    var excess = utf8.encode(encoded).length - _maxResultBytes;
+    if (excess <= 0) {
+      return (json: encoded, fileContentAbsent: hits.isEmpty);
     }
-    while (utf8.encode(encoded).length > _maxResultBytes && issues.isNotEmpty) {
-      issues.removeLast();
-      encoded = encode();
+
+    final entryEncoder = JsonUtf8Encoder();
+    while (excess > 0) {
+      final entries = hits.isNotEmpty ? hits : issues;
+      final removed = entries.removeLast();
+      if (hits.isEmpty && issues.isEmpty) break;
+      if (entries.isNotEmpty) excess--; // The preceding comma disappears too.
+      // A JSON string needs at least one UTF-8 byte per original UTF-16 unit.
+      // A single large field can already account for the entire excess.
+      if (removed.values
+          .any((value) => value is String && value.length >= excess)) {
+        break;
+      }
+      excess -= entryEncoder.convert(removed).length;
     }
-    return (json: encoded, fileContentAbsent: hits.isEmpty);
+    return (json: encode(), fileContentAbsent: hits.isEmpty);
   }
 
   String _failure(String code) => jsonEncode(<String, Object?>{
