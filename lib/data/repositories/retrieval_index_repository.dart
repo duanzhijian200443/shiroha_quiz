@@ -502,25 +502,46 @@ bool _matchesBuild(
 Future<bool> _matchesIndexedChunks(
     Transaction txn, String buildId, List<RetrievalChunk> chunks,
     {void Function()? check}) async {
-  // An unconstrained external-content FTS query mirrors retrieval_chunks.
-  // The v21 columnsize table records indexed rowids, even for zero tokens.
-  final rows = await txn.rawQuery('''
-    SELECT c.*, d.id AS indexed_rowid FROM retrieval_chunks c
-    LEFT JOIN retrieval_chunks_fts_docsize d ON d.id = c.rowid
-    WHERE c.build_id = ? ORDER BY c.ordinal ASC LIMIT ?
-  ''', [buildId, chunks.length + 1]);
-  check?.call();
-  if (rows.length != chunks.length) return false;
-  for (var i = 0; i < rows.length; i++) {
-    final row = rows[i];
-    if (row['indexed_rowid'] == null ||
-        !_chunkValues(buildId, chunks[i])
-            .entries
-            .every((e) => row[e.key] == e.value)) {
-      return false;
+  const pageSize = 256;
+  var matched = 0;
+  String? lastHeading;
+  String? projectedHeading;
+  while (true) {
+    final remaining = chunks.length - matched;
+    final lastPage = remaining <= pageSize;
+    final expectedRows = lastPage ? remaining : pageSize;
+    // The final read also looks for a surplus row, even for an empty build.
+    // Each verified ordinal equals its position in the manifest.
+    final after = matched == 0 ? '' : 'AND c.ordinal > ?';
+    final rows = await txn.rawQuery('''
+      SELECT c.*, d.id AS indexed_rowid FROM retrieval_chunks c
+      LEFT JOIN retrieval_chunks_fts_docsize d ON d.id = c.rowid
+      WHERE c.build_id = ? $after ORDER BY c.ordinal LIMIT ?
+    ''', [
+      buildId,
+      if (matched > 0) matched - 1,
+      lastPage ? remaining + 1 : pageSize
+    ]);
+    check?.call();
+    if (rows.length != expectedRows) return false;
+    for (final row in rows) {
+      // The FTS5 columnsize entry proves membership even for zero-token rows.
+      if (row['indexed_rowid'] == null) return false;
+      final chunk = chunks[matched];
+      final heading = chunk.heading ?? '';
+      if (heading != lastHeading) {
+        projectedHeading = lexicalProjection(heading);
+        lastHeading = heading;
+      }
+      final expected =
+          _chunkValues(buildId, chunk, projectedHeading: projectedHeading);
+      if (!expected.entries.every((e) => row[e.key] == e.value)) return false;
+      matched++;
     }
+    if (lastPage) return true;
+    // Comparing this page can consume the request's remaining deadline.
+    check?.call();
   }
-  return true;
 }
 
 String _chunkDigest(List<RetrievalChunk> chunks) => sha256
@@ -541,7 +562,8 @@ String _buildId(RetrievalArtifactSnapshot file, String chunkerVersion,
         ].join('\n')))
         .toString();
 
-Map<String, Object?> _chunkValues(String buildId, RetrievalChunk chunk) {
+Map<String, Object?> _chunkValues(String buildId, RetrievalChunk chunk,
+    {String? projectedHeading}) {
   final start = chunk.sourceRef.start;
   final end = chunk.sourceRef.end;
   return {
@@ -551,7 +573,7 @@ Map<String, Object?> _chunkValues(String buildId, RetrievalChunk chunk) {
     'kind': chunk.kind.name,
     'locator': chunk.locator,
     'safe_heading': chunk.heading,
-    'heading': lexicalProjection(chunk.heading ?? ''),
+    'heading': projectedHeading ?? lexicalProjection(chunk.heading ?? ''),
     'body': lexicalProjection(chunk.content),
     'safe_content': chunk.content,
     'content_hash': chunk.contentHash,

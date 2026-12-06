@@ -22,8 +22,8 @@ void main() {
   setUp(DatabaseHelper.resetRuntimeProfileForTesting);
   tearDown(DatabaseHelper.resetRuntimeProfileForTesting);
 
-  for (final count in [0, 256, 257, 513]) {
-    test('cold build bounds runtime batches for $count chunks', () async {
+  for (final count in [0, 255, 256, 257, 512, 513]) {
+    test('build batches and exact reuse reads for $count chunks', () async {
       final probe = _observeRuntime();
       final db = await openSyntheticRetrievalDatabase();
       addTearDown(db.close);
@@ -35,10 +35,11 @@ void main() {
           RetrievalBuildEffect.derivedCache);
       expect(probe.individualChunkCalls, 0);
       expect(probe.chunkInserts, count);
-      expect(probe.chunkBatchSizes, [
+      final pageSizes = [
         for (var offset = 0; offset < count; offset += 256)
           (count - offset).clamp(0, 256)
-      ]);
+      ];
+      expect(probe.chunkBatchSizes, pageSizes);
       expect(probe.batchNoResults, everyElement(isTrue));
       final rows = await db.query('retrieval_chunks', orderBy: 'ordinal');
       expect(rows.length, count);
@@ -78,6 +79,8 @@ void main() {
       expect(await _ensure(repo, snapshot, chunks),
           RetrievalBuildEffect.unchanged);
       expect(probe.chunkInserts, 0);
+      final checkPageSizes = count == 0 ? [0] : pageSizes;
+      expect(probe.chunkCheckPageSizes, checkPageSizes);
       if (count > 256) {
         await db
             .delete('retrieval_chunks', where: 'ordinal = ?', whereArgs: [256]);
@@ -92,6 +95,23 @@ void main() {
         expect(await _ensure(repo, snapshot, chunks),
             RetrievalBuildEffect.unchanged);
       }
+      // Keep the advertised count and digest intact; only a tail read can
+      // distinguish this build from the verified manifest.
+      await db.execute('''
+        INSERT INTO retrieval_chunks (chunk_id, build_id, ordinal, kind, locator,
+          heading, body, safe_content, content_hash, part_ordinal, window_ordinal)
+        SELECT 'surplus', build_id, ?, 'paragraph', 'extra', '', 'extra',
+          'extra', ?, 0, 0 FROM retrieval_index_heads WHERE file_id = ?
+      ''', [count + 5, 'e' * 64, snapshot.fileId]);
+      probe.reset();
+      expect(await _ensure(repo, snapshot, chunks),
+          RetrievalBuildEffect.derivedCache);
+      expect(probe.chunkCheckPageSizes, [
+        ...checkPageSizes.take(checkPageSizes.length - 1),
+        checkPageSizes.last + 1,
+      ]);
+      expect(await _ensure(repo, snapshot, chunks),
+          RetrievalBuildEffect.unchanged);
     });
   }
 
@@ -107,6 +127,7 @@ void main() {
     final hits = (await _search(repo, snapshot)).hits.map(retrievalHitValues);
     for (final change in <String, Object?>{
       'heading': 'spurious',
+      'safe_heading': null,
       'body': 'spurious',
       'part_ordinal': 7,
       'window_ordinal': 7,
@@ -175,26 +196,39 @@ void main() {
     expect(matches, 1);
   });
 
-  test('zero-token chunk has an indexed row and reuses its build', () async {
+  test('later zero-token row needs its own FTS entry for reuse and cleanup',
+      () async {
     final db = await openSyntheticRetrievalDatabase();
     addTearDown(db.close);
     final repo = SqliteRetrievalIndexRepository();
     final snapshot = syntheticRetrievalSnapshot();
     final chunks = [
-      _chunk(
-          id: 'punctuation',
-          artifact: snapshot.artifactId,
-          revision: snapshot.revision,
-          ordinal: 0,
-          heading: '',
-          content: '…')
+      for (var i = 0; i < 257; i++)
+        _chunk(
+            id: 'punctuation-$i',
+            artifact: snapshot.artifactId,
+            revision: snapshot.revision,
+            ordinal: i,
+            heading: '',
+            content: '…')
     ];
     expect(await _ensure(repo, snapshot, chunks),
         RetrievalBuildEffect.derivedCache);
-    expect(await db.query('retrieval_chunks_fts_docsize'), hasLength(1));
+    expect(await db.query('retrieval_chunks_fts_docsize'), hasLength(257));
     expect((await _search(repo, snapshot)).hits, isEmpty);
     expect(
         await _ensure(repo, snapshot, chunks), RetrievalBuildEffect.unchanged);
+    await db.execute('''
+      INSERT INTO retrieval_chunks_fts(retrieval_chunks_fts,rowid,heading,body)
+      SELECT 'delete',rowid,heading,body FROM retrieval_chunks WHERE ordinal = 256
+    ''');
+    final before = await _cacheRows(db);
+    await expectLater(
+        _ensure(repo, snapshot, chunks),
+        throwsA(isA<RetrievalException>().having(
+            (e) => e.failure, 'failure', RetrievalFailure.internalError)));
+    expect(await _cacheRows(db), before);
+    expect(await db.query('retrieval_chunks_fts_docsize'), hasLength(256));
   });
 
   test(
