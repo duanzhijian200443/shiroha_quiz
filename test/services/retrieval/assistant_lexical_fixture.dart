@@ -30,3 +30,27 @@ const heldOutUnanswerable = [
   (query: '钛泵如何校温？', allowedFiles: <String>[]),
   (query: '资料中提过密封圈的售价吗？', allowedFiles: ['pump']),
 ];
+
+// Independent bookbinding judgments. This corpus runs in its own database so
+// neither the frozen corpus nor the earlier holdouts acquire new FTS rows.
+const bindingDocuments = {
+  'press': '# 装帧记录\n\n压合前把两张衬纸叠平，然后用木板均匀施压。\n\n成品出架后用棉布隔层。',
+  'shelf': '# 品名索引\n\nRILL 是这册的代号，索引只列书架号。',
+};
+
+const bindingAnswer = '把两张衬纸叠平，然后用木板均匀施压';
+const bindingDirectory = '索引只列书架号';
+const bindingAnswers = [
+  (id: 'binding-mixed', query: 'RILL 装帧时应该怎样叠放衬纸再施压？'),
+  (id: 'binding-chinese', query: '代号，装帧时应该怎样叠放衬纸再施压？'),
+];
+const bindingControls = [
+  (id: 'true-directory', query: 'RILL 索引列的是书架号吗？'),
+  (id: 'exact-term', query: 'RILL'),
+];
+// Both queries have the same one allowed strict index hit. The second also
+// shares a real subject AND material with the manual, which contains no price.
+const bindingUnanswerable = [
+  (id: 'binding-freight', query: 'RILL 每米棉布的运费是多少？'),
+  (id: 'binding-price', query: 'RILL 装帧用的衬纸每张售价是多少？'),
+];

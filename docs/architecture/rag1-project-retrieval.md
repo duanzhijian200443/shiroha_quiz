@@ -139,6 +139,81 @@ labels. They never expose absolute paths, storage keys, SQLite rowids, sidecar
 paths, raw fallback data, provider DTOs, or internal diagnostics. Query, token,
 file, limit, hit-byte, and result-byte bounds are implementation parameters.
 
+### Proposal only — supplementary candidates after a weak strict hit (inactive)
+
+The [offline study](../../test/services/retrieval/assistant_lexical_candidate_study.dart)
+concerns only a Built-in Agent turn already granted `retrieve_file_content`.
+Activation would require a candidate that meets both retrieval-quality and
+no-answer criteria and a separate implementation satisfying the tests below.
+The active rules above still govern all callers.
+
+**Candidate selection.** Use the admitted query and raw strict rows before
+any byte clipping. The study takes the longest contiguous Chinese run (first
+on ties) and requires at least three distinct projected bigrams. A nonempty
+strict ranking is weak only if no strict body or nearest heading contains
+any of those terms. A raw miss takes the existing zero-hit route exclusively.
+For a weak hit, quote and OR the distinct bigrams once using the same index.
+Strict and zero-hit rankings each use the requested limit (1–20). The weak
+supplement reads at most 20 raw candidates from the same selected files. The
+transient union holds at most 40 rows. Each path uses at most two ranking
+MATCH statements under the original 200-scalar, 32-token and 64-file limits.
+
+The study compares strict-first append with placing corroborated supplemental
+rows first. In the latter, two different source parts in the same verified
+generation must match different, non-overlapping query bigrams in their own
+text. Promote only rows with direct text evidence in that source. Each arm
+retains SQLite order by BM25, file ID, chunk ordinal and chunk ID. Keep the
+first occurrence of each (file ID, artifact ID, revision, chunk ID) in the
+ordered union. Preserve its provenance and its originating `lexicalScore`
+(negative raw BM25 for that expression). For a fused list, the study defines
+`score` as the reciprocal of its one-based merged position and leaves
+`embeddingScore` null. A single-arm result keeps its original scores. This
+avoids comparing BM25 values across expressions. Apply the requested final
+limit and then the 6,000-byte UTF-8 hit and 24,000-byte aggregate prefix
+bounds in merged order. An empty clipped prefix cannot trigger another read.
+
+**Proposed production admission.** The first SQLite transaction would retain
+the nonempty strict rows privately and freeze the complete original selected
+file set, each verified (file ID, artifact ID, revision, payload digest),
+exact visible build ID and the open connection with its `total_changes()` and
+`data_version`. Include files with no hit. Any per-file failure disallows the
+weak route, with the original strict-only partial-result rules. An ordinary
+unsupported-part exclusion alongside a verified build is still admissible.
+
+After that transaction ends, Application would recheck the live Built-in
+principal, turn, Conversation/scope, latest User, approved files, current
+attachments/Project membership and original provider recipient. The next
+short exclusive transaction must use the same open connection and recheck
+every original tuple and build. Any F1 drift discards both rankings with
+`sourceChanged` for the affected file. A withdrawn/replaced build does the
+same with `indexBuildFailed`. Even with identical tuples and heads, a changed
+counter can reflect revocation queued after the live check. **Skip the
+supplement and discard the entire strict body in that case**, including on
+a known unrelated write. A changed/unavailable connection or missing witness
+also withholds both bodies. Changes to in-memory turn or recipient authority
+must invalidate admission even when SQLite counters match. Check that live
+authority, cancellation and deadline after the last await immediately before
+the single supplemental MATCH, then again after it returns. Rejection,
+interruption or a failed supplement cannot republish saved strict content.
+
+The capability's release, projection and actual Runtime provider-dispatch
+checks would still govern both bodies. Recheck the original live authorization
+at egress, including content already retained by a private continuation. On
+denial, cancellation or expiry, send neither body. Withhold a continuation
+request that may already contain the denied file content. Preserve every
+confirmed index-cache effect and any unknown effect through all outcomes.
+
+**Required integration evidence for a future implementation (NOT RUN).**
+
+| Boundary | Required observation on a nonempty weak strict result |
+| --- | --- |
+| Application grant | Revoke or change the turn, latest User, attachment, Project membership or provider before/during live revalidation. No second MATCH and neither body reaches the recipient. |
+| SQLite admission | Queue a detach/grant change after successful revalidation. Cover connection replacement, same- and other-connection writes, and an unrelated write with identical F1/builds. Skip the second MATCH and withhold the original body. |
+| Original selection | Change a matching or nonmatching selected F1 tuple, or withdraw/replace its head. Discard the entire result with the corresponding per-file issue. Cover initial partial build failure and verified unsupported-part exclusion independently. |
+| Interruption / effects | Cancel or expire while queued, during the last revision await, and during/after MATCH. Count actual ranking statements and check release and already-committed/unknown cache receipts. |
+| Outbound | Revoke after SQL and before encoding or transport dispatch. Exercise the production request assembly and serialization path with a recording fake provider/transport. Inspect the requests actually admitted, including repeated same-provider calls with retained history, cancellation and timeout. Neither route may send revoked text. |
+| Compatibility | Exercise a strong strict hit, a raw miss, clipping to empty, invalid/oversize input, scope and byte limits. Verify the default service, external P6 and RAG-2 complete-top-k fallback use their original strict contracts. |
+
 ## 5. Agent egress permission
 
 Local retrieval does not authorize provider egress. Attachments, Project

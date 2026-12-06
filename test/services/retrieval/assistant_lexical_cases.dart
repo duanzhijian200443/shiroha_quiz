@@ -17,6 +17,7 @@ import 'package:shiroha_quiz/domain/retrieval/retrieval_chunk.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import '../../data/repositories/support/retrieval_index_fixture.dart';
+import 'assistant_lexical_candidate_study.dart';
 import 'assistant_lexical_fixture.dart';
 import 'lexical_quality_fixture.dart';
 import 'semantic_quality_baseline.dart';
@@ -87,6 +88,19 @@ void registerAssistantLexicalCases({
       }
       await turn.attach(docs.keys.toList());
     }
+
+    registerCandidateStudy(
+        prepare: prepare,
+        search: (query) async => (await turn.search(query)).output!,
+        indexUnselected: (file, markdown, term) async {
+          await ingest(file, markdown);
+          final result = await service().retrieve(
+              scope: RetrievalFilesScope([file]), query: term, limit: 1);
+          expect(result.rankedHits.single.fileId, file);
+        },
+        probe: () => probe,
+        matchCount: () => matches,
+        strictOrder: _strictTop3);
 
     test(
         'retains the published strict ordering and improves the natural question',
