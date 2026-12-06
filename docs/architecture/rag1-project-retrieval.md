@@ -65,6 +65,14 @@ own FTS5 columnsize entry, including rows with zero tokens. An unconstrained
 external-content query reads from `retrieval_chunks` and cannot establish
 index membership.
 
+Exact validation uses the build's ordinal index to read up to 256 expected
+rows per page in the same transaction. The final page requests one extra row
+to detect surplus content, including for an empty build or a full final page.
+Only the preceding heading's lexical projection is reused within this check.
+Every chunk's body is projected individually. The complete-top-k fallback
+rechecks live access, cancellation and deadline after each page read and ranks
+in that same read transaction.
+
 A missing chunk or a changed projection triggers a rebuild in the existing
 transaction. Before cascading deletes for that file, every surviving content
 row in its builds must have an indexed row. Replaying the delete trigger for

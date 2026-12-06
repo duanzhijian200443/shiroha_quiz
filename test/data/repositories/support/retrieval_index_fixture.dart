@@ -18,6 +18,7 @@ final class RetrievalRuntimeProbe {
   int chunkInserts = 0;
   int individualChunkCalls = 0;
   final List<int> chunkBatchSizes = [];
+  final List<int> chunkCheckPageSizes = [];
   final List<bool> batchNoResults = [];
   void Function()? afterChunkBatch;
   void Function(int? transactionId)? afterQuery;
@@ -34,6 +35,14 @@ final class RetrievalRuntimeProbe {
               final args = event.arguments;
               if (args is! Map) return;
               if (event.method == 'query') {
+                final result = event.result;
+                if (result is Map) {
+                  final columns = result['columns'] as List;
+                  if (columns.contains('indexed_rowid') &&
+                      columns.contains('ordinal')) {
+                    chunkCheckPageSizes.add((result['rows'] as List).length);
+                  }
+                }
                 inspectQuery?.call(args['sql'] as String);
                 afterQuery?.call(args['transactionId'] as int?);
               }
@@ -64,6 +73,7 @@ final class RetrievalRuntimeProbe {
     chunkInserts = 0;
     individualChunkCalls = 0;
     chunkBatchSizes.clear();
+    chunkCheckPageSizes.clear();
     batchNoResults.clear();
   }
 }
