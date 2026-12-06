@@ -31,6 +31,7 @@ import 'package:shiroha_quiz/ui/assistant/assistant_screen.dart';
 import 'package:shiroha_quiz/ui/assistant/conversation_controller.dart';
 import 'package:shiroha_quiz/ui/assistant/workspace_controller.dart';
 
+import '../../support/in_memory_agent_profiles.dart';
 import '../../support/in_memory_recent_library_files.dart';
 
 final class _MemoryConversations extends Fake
@@ -128,10 +129,9 @@ final class _AgentConfigStore implements AgentConfigStorePort {
   Future<void> writeAgentConfig(String encodedConfig) async {}
 }
 
-final class _AgentProfiles implements AgentProfileCatalogPort {
+final class _AgentProfiles with InMemoryAgentProfiles {
   @override
-  Future<List<AgentProfileSummary>> listMainProfiles() async =>
-      <AgentProfileSummary>[
+  List<AgentProfileSummary> get profiles => <AgentProfileSummary>[
         AgentProfileSummary(
           profileId: 'profile-test',
           displayName: 'Test Profile',

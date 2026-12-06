@@ -760,13 +760,8 @@ final class ConversationController extends ChangeNotifier {
 
   Future<AgentTurnFailure?> _loadConfigurationFailure() async {
     try {
-      final snapshot = await _agentSettingsService.load();
-      return switch (snapshot.state) {
-        AgentSettingsState.ready => null,
-        AgentSettingsState.unconfigured => AgentTurnFailure.agentUnconfigured,
-        AgentSettingsState.profileUnavailable =>
-          AgentTurnFailure.profileUnavailable,
-      };
+      await _agentSettingsService.validatePrimaryProfile();
+      return null;
     } on AgentConfigException catch (error) {
       return switch (error.failure) {
         AgentConfigFailure.unconfigured ||

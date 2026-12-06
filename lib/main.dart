@@ -486,7 +486,7 @@ void runShirohaQuiz({
         final agentProfileRepository = RegistryAgentProfileRepository(
           aiConfigRepository: engineRepository.configServiceRepository,
         );
-        final agentSettingsService = AgentSettingsService(
+        final agentSettingsService = AgentSettingsService.forTurns(
           configStore: agentConfigStore,
           profileCatalog: agentProfileRepository,
           transportCompatibility:

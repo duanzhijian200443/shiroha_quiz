@@ -25,7 +25,12 @@ import 'package:shiroha_quiz/domain/study_plan/study_plan_draft.dart';
 import 'package:shiroha_quiz/domain/study_plan/study_plan_values.dart';
 import 'package:shiroha_quiz/ui/assistant/conversation_controller.dart';
 
+import '../../support/in_memory_agent_profiles.dart';
+import 'conversation_preflight_cases.dart';
+
 void main() {
+  registerConversationPreflightTests();
+
   test(
       'pure text isolates notifications while semantic events remain immediate',
       () async {
@@ -445,6 +450,34 @@ void main() {
       expect(controller.isDraft, isTrue);
       expect(controller.isSending, isFalse);
       expect(controller.canRetry, isFalse);
+    });
+
+    test('deletion during retry preflight cannot start another Turn', () async {
+      final repository = _MemoryRepository();
+      final store = _ConfigStore(_ConfigStore.readyConfig, null);
+      final first = _TurnHarness();
+      final targets = <String>[];
+      final controller = _controller(repository, settingsStore: store,
+          start: ({required conversationId, required userMessageId}) {
+        targets.add(userMessageId);
+        return first.session;
+      });
+      expect(await controller.send('original'), isTrue);
+      first.complete(
+          const AgentTurnFailed(AgentTurnFailure.temporarilyUnavailable));
+      await _flush();
+      expect(controller.canRetry, isTrue);
+      repository.deleteGate = Completer<void>();
+      final deleting = controller.deleteActiveConversation();
+      store.readGate = Completer<void>();
+      final retrying = controller.retryLastTurn();
+      repository.deleteGate!.complete();
+      expect(await deleting, isTrue);
+      store.readGate!.complete();
+      expect(await retrying, isFalse);
+      expect(targets, ['message-1']);
+      expect(repository.messages, isEmpty);
+      expect(controller.isDraft, isTrue);
     });
 
     test(
@@ -2549,7 +2582,7 @@ final class _ConfigStore implements AgentConfigStorePort {
   );
 
   String? encoded;
-  final Completer<void>? readGate;
+  Completer<void>? readGate;
 
   @override
   Future<String?> readAgentConfig() async {
@@ -2563,10 +2596,9 @@ final class _ConfigStore implements AgentConfigStorePort {
   }
 }
 
-final class _Profiles implements AgentProfileCatalogPort {
+final class _Profiles with InMemoryAgentProfiles {
   @override
-  Future<List<AgentProfileSummary>> listMainProfiles() async =>
-      <AgentProfileSummary>[
+  List<AgentProfileSummary> get profiles => <AgentProfileSummary>[
         AgentProfileSummary(
           profileId: 'profile-1',
           displayName: 'Main',

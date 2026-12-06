@@ -145,6 +145,12 @@ abstract interface class AgentProfileCatalogPort {
   Future<List<AgentProfileSummary>> listMainProfiles();
 }
 
+/// Reads only the named available model's metadata, without credentials.
+abstract interface class AgentProfileLookupPort
+    implements AgentProfileCatalogPort {
+  Future<AgentProfileSummary?> readMainProfile(String profileId);
+}
+
 abstract interface class AgentProviderProfileResolverPort {
   Future<AgentProviderProfile?> resolveMainProfile(String profileId);
 }
@@ -193,6 +199,17 @@ final class AgentSettingsSnapshot {
 }
 
 final class AgentSettingsService {
+  /// Production Turn wiring requires both point reads and transport validation.
+  const AgentSettingsService.forTurns({
+    required AgentConfigStorePort configStore,
+    required AgentProfileLookupPort profileCatalog,
+    required AgentTransportCompatibilityPort transportCompatibility,
+  }) : this(
+          configStore: configStore,
+          profileCatalog: profileCatalog,
+          transportCompatibility: transportCompatibility,
+        );
+
   const AgentSettingsService({
     required AgentConfigStorePort configStore,
     required AgentProfileCatalogPort profileCatalog,
@@ -207,6 +224,35 @@ final class AgentSettingsService {
   final AgentProfileCatalogPort _profileCatalog;
   final AgentTransportCompatibilityPort? _transportCompatibility;
   final AgentConfigCodec _codec;
+
+  /// Checks the current primary selection before sending or retrying a Turn.
+  Future<void> validatePrimaryProfile() async {
+    try {
+      final encoded = await _configStore.readAgentConfig();
+      if (encoded == null) {
+        throw const AgentConfigException(AgentConfigFailure.unconfigured);
+      }
+      final config = _codec.decode(encoded);
+      final lookup = _profileCatalog;
+      if (lookup is! AgentProfileLookupPort) {
+        // A catalog-only settings integration cannot admit a Turn.
+        throw const AgentConfigException(
+            AgentConfigFailure.temporarilyUnavailable);
+      }
+      final profile = await lookup.readMainProfile(config.mainProfileId);
+      if (profile == null ||
+          !_compatibility(profile, config.providerKind).compatible) {
+        throw const AgentConfigException(AgentConfigFailure.profileNotFound);
+      }
+    } on AgentConfigException {
+      rethrow;
+    } on AgentProfileException catch (error) {
+      throw _configFailureForProfile(error);
+    } catch (_) {
+      throw const AgentConfigException(
+          AgentConfigFailure.temporarilyUnavailable);
+    }
+  }
 
   Future<AgentSettingsSnapshot> load() async {
     try {

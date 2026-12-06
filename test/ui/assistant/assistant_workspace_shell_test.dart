@@ -55,6 +55,7 @@ import 'package:shiroha_quiz/ui/pages/main_screen.dart';
 
 import '../../support/activity_widget_dependencies.dart';
 import '../../support/fixture_project_summaries.dart';
+import '../../support/in_memory_agent_profiles.dart';
 import '../../support/in_memory_recent_library_files.dart';
 
 const _sha = 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad';
@@ -80,10 +81,9 @@ final class _AgentConfigStore implements AgentConfigStorePort {
   }
 }
 
-final class _AgentProfiles implements AgentProfileCatalogPort {
+final class _AgentProfiles with InMemoryAgentProfiles {
   @override
-  Future<List<AgentProfileSummary>> listMainProfiles() async =>
-      <AgentProfileSummary>[
+  List<AgentProfileSummary> get profiles => <AgentProfileSummary>[
         AgentProfileSummary(
           profileId: 'profile-test',
           displayName: 'Test model',

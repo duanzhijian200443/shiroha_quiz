@@ -86,6 +86,7 @@ import 'package:shiroha_quiz/ui/theme/shiroha_theme_tokens.dart';
 
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'support/in_memory_agent_profiles.dart';
 import 'support/in_memory_recent_library_files.dart';
 
 final class _EmptyFiles extends Fake with InMemoryRecentLibraryFiles {
@@ -210,10 +211,9 @@ final class _ConfiguredAgentConfigStore implements AgentConfigStorePort {
   }
 }
 
-final class _ConfiguredAgentProfiles implements AgentProfileCatalogPort {
+final class _ConfiguredAgentProfiles with InMemoryAgentProfiles {
   @override
-  Future<List<AgentProfileSummary>> listMainProfiles() async =>
-      <AgentProfileSummary>[
+  List<AgentProfileSummary> get profiles => <AgentProfileSummary>[
         AgentProfileSummary(
           profileId: 'profile-test',
           displayName: 'Test model',
