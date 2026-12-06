@@ -354,57 +354,45 @@ class _LearningSpaceMenuState extends State<_LearningSpaceMenu> {
     super.dispose();
   }
 
-  Future<void> _confirmDeleteSpace(VoidCallback release) async {
+  Future<void> _confirmDeleteSpace() async {
     final space = widget.space;
     final controller = widget.controller;
     final conversations = widget.conversationController;
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('删除学习空间？'),
-        content: Text(
-          '将删除学习空间「${space.displayName}」。\n\n'
-          '• 空间内的文件和题库仅解除关联，不会被删除；\n'
-          '• 空间内的对话将保留为历史记录（因原空间删除变为不可用状态），之后仍可移动到全局或其他学习空间；\n'
-          '• 此操作无法撤销。',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text('删除'),
-          ),
-        ],
-      ),
-    );
-    if (confirmed == true) {
-      // An unrelated deletion may continue refreshing after the dialog closes.
-      if (controller.selectedProjectId != space.projectId) release();
-      final success = await controller.delete(space.projectId);
-      release();
-      if (success) {
-        await conversations.refreshAfterProjectDeleted(
-          space.projectId,
-        );
-      }
+    final deleted = await controller.confirmDelete(
+        space.projectId,
+        () => showDialog<bool>(
+              context: context,
+              builder: (context) => AlertDialog(
+                title: const Text('删除学习空间？'),
+                content: Text(
+                  '将删除学习空间「${space.displayName}」。\n\n'
+                  '• 空间内的文件和题库仅解除关联，不会被删除；\n'
+                  '• 空间内的对话将保留为历史记录（因原空间删除变为不可用状态），之后仍可移动到全局或其他学习空间；\n'
+                  '• 此操作无法撤销。',
+                ),
+                actions: [
+                  TextButton(
+                    onPressed: () => Navigator.pop(context, false),
+                    child: const Text('取消'),
+                  ),
+                  FilledButton(
+                    onPressed: () => Navigator.pop(context, true),
+                    child: const Text('删除'),
+                  ),
+                ],
+              ),
+            ));
+    if (deleted) {
+      await conversations.refreshAfterProjectDeleted(space.projectId);
     }
   }
 
   Future<void> _select(String action) async {
-    final release = _releaseMenu;
-    _releaseMenu = null;
-    if (release == null) return;
-    try {
-      if (action == 'home') {
-        widget.onHome(widget.space.projectId);
-      } else if (action == 'delete') {
-        await _confirmDeleteSpace(release);
-      }
-    } finally {
-      release();
+    _dismissMenu();
+    if (action == 'home') {
+      widget.onHome(widget.space.projectId);
+    } else if (action == 'delete') {
+      await _confirmDeleteSpace();
     }
   }
 

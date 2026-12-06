@@ -12,6 +12,15 @@ const String workspaceSafeError = '暂时无法读取学习空间数据，请稍
 
 typedef LearningSpaceDeleteGuard = String? Function(String projectId);
 
+typedef _SpaceSnapshot = ({LearningSpaceDetail? detail, String? error});
+
+class _OpeningHome {
+  _OpeningHome(this.projectId);
+
+  final String projectId;
+  int revision = 0;
+}
+
 class LearningSpacesController extends ChangeNotifier {
   LearningSpacesController(
     this.facade, {
@@ -35,19 +44,16 @@ class LearningSpacesController extends ChangeNotifier {
   int _detailRequest = 0;
   int _navigation = 0;
   Completer<void>? _spaceAction;
-  int? _loadingNavigation;
-  String? _loadingProjectId;
-  String? _settledProjectId;
-  LearningSpaceDetail? _settledDetail;
-  String? _settledDetailError;
+  _OpeningHome? _openingHome;
+  String? _selectedProjectId;
+  _SpaceSnapshot? _snapshot;
+  bool isLoadingDetail = false;
   bool _disposed = false;
 
-  bool get isLoadingDetail => _loadingProjectId != null;
-  String? get selectedProjectId => _loadingProjectId ?? _settledProjectId;
-  LearningSpaceDetail? get selectedDetail =>
-      isLoadingDetail ? null : _settledDetail;
-  String? get detailErrorMessage =>
-      isLoadingDetail ? null : _settledDetailError;
+  String? get selectedProjectId => _selectedProjectId;
+  LearningSpaceDetail? get selectedDetail => _snapshot?.detail;
+  String? get detailErrorMessage => _snapshot?.error;
+  bool get hasOpeningHome => _openingHome != null;
 
   McpWorkspaceProjection get mcpProjection => facade.mcpProjection;
 
@@ -69,18 +75,10 @@ class LearningSpacesController extends ChangeNotifier {
     action?.complete();
   }
 
-  /// A new destination also abandons a detail read started by the old entry.
-  /// The last settled home remains available if its workspace is still visible.
   int beginNavigation() {
     final intent = ++_navigation;
+    _openingHome = null;
     _finishSpaceAction();
-    if (_loadingNavigation != null) {
-      ++_selection;
-      ++_detailRequest;
-      _loadingNavigation = null;
-      _loadingProjectId = null;
-      if (!_disposed) notifyListeners();
-    }
     return intent;
   }
 
@@ -127,45 +125,69 @@ class LearningSpacesController extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Returns true for the current choice, including its retryable read error.
-  Future<bool> select(String projectId, {int? navigation}) async {
-    if (_disposed || (navigation != null && !ownsNavigation(navigation))) {
-      return false;
-    }
+  /// Selects or retries the detail in the already displayed workspace.
+  Future<bool> select(String projectId) async {
+    if (_disposed) return false;
+    if (hasOpeningHome) beginNavigation();
     final selection = ++_selection;
-    await _readDetail(projectId, navigation: navigation);
-    while (navigation != null &&
-        ownsNavigation(navigation) &&
-        selection == _selection) {
-      final action = _spaceAction;
-      if (action == null) break;
-      await action.future;
-    }
-    return !_disposed &&
-        selection == _selection &&
-        (navigation == null || ownsNavigation(navigation));
+    _selectedProjectId = projectId;
+    await _refreshSelected(projectId);
+    return !_disposed && selection == _selection;
   }
 
-  Future<void> _readDetail(String projectId, {int? navigation}) async {
-    final request = ++_detailRequest;
-    _loadingNavigation = navigation;
-    _loadingProjectId = projectId;
-    notifyListeners();
-    if (_disposed || request != _detailRequest) return;
+  Future<_SpaceSnapshot> _readSnapshot(String projectId) async {
     try {
       final detail = await facade.getLearningSpace(projectId);
-      if (_disposed || request != _detailRequest) return;
-      _settledDetail = detail;
-      _settledDetailError = detail == null ? '学习空间已不存在' : null;
+      return (detail: detail, error: detail == null ? '学习空间已不存在' : null);
     } catch (_) {
-      if (_disposed || request != _detailRequest) return;
-      _settledDetail = null;
-      _settledDetailError = workspaceSafeError;
+      return (detail: null, error: workspaceSafeError);
     }
-    _settledProjectId = projectId;
-    _loadingProjectId = null;
-    _loadingNavigation = null;
+  }
+
+  Future<void> _refreshSelected(String projectId) async {
+    final request = ++_detailRequest;
+    isLoadingDetail = true;
+    _snapshot = null;
     notifyListeners();
+    if (_disposed || request != _detailRequest) return;
+    final snapshot = await _readSnapshot(projectId);
+    if (_disposed || request != _detailRequest) return;
+    _snapshot = snapshot;
+    isLoadingDetail = false;
+    notifyListeners();
+  }
+
+  /// Stages a candidate independently of the home the user is still viewing.
+  /// Publishes its success or retryable error and opens it in the same turn.
+  Future<void> openHome(
+    String projectId, {
+    required int navigation,
+    required bool Function() canOpen,
+    required VoidCallback open,
+  }) async {
+    if (!ownsNavigation(navigation)) return;
+    final opening = _openingHome = _OpeningHome(projectId);
+    late _SpaceSnapshot candidate;
+    late int revision;
+    do {
+      revision = opening.revision;
+      candidate = await _readSnapshot(projectId);
+      while (identical(_openingHome, opening) && _spaceAction != null) {
+        await _spaceAction!.future;
+      }
+      if (!identical(_openingHome, opening)) return;
+      // A write to this target can finish while its menu holds navigation.
+    } while (revision != opening.revision);
+
+    _openingHome = null;
+    if (!canOpen()) return;
+    ++_selection;
+    ++_detailRequest;
+    _selectedProjectId = projectId;
+    _snapshot = candidate;
+    isLoadingDetail = false;
+    open();
+    if (!_disposed) notifyListeners();
   }
 
   Future<LearningSpaceSummary?> create(String displayName) async {
@@ -193,6 +215,20 @@ class LearningSpacesController extends ChangeNotifier {
         failureMessage: '无法重命名学习空间，请检查名称后重试',
       );
 
+  Future<bool> confirmDelete(
+      String projectId, Future<bool?> Function() ask) async {
+    if (_disposed) return false;
+    final release = holdSpaceAction();
+    try {
+      if (await ask() != true) return false;
+      // An unrelated deletion can refresh its lists after the dialog closes.
+      if (_openingHome?.projectId != projectId) release();
+      return await delete(projectId);
+    } finally {
+      release();
+    }
+  }
+
   Future<bool> delete(String projectId) async {
     if (_disposed) return false;
     final navigation = _navigation;
@@ -205,16 +241,13 @@ class LearningSpacesController extends ChangeNotifier {
     try {
       await facade.deleteLearningSpace(projectId);
       if (_disposed) return true;
-      if (selectedProjectId == projectId) ++_selection;
-      if (_loadingProjectId == projectId) {
+      if (_openingHome?.projectId == projectId) _openingHome = null;
+      if (_selectedProjectId == projectId) {
+        ++_selection;
         ++_detailRequest;
-        _loadingProjectId = null;
-        _loadingNavigation = null;
-      }
-      if (_settledProjectId == projectId) {
-        _settledProjectId = null;
-        _settledDetail = null;
-        _settledDetailError = null;
+        _selectedProjectId = null;
+        _snapshot = null;
+        isLoadingDetail = false;
       }
       spaces = spaces.where((space) => space.projectId != projectId).toList();
       await load();
@@ -257,11 +290,15 @@ class LearningSpacesController extends ChangeNotifier {
     final selection = _selection;
     try {
       await action();
+      if (_disposed) return true;
+      final opening = _openingHome;
+      if (opening != null && opening.projectId == projectId) ++opening.revision;
+      final visibleSelection = _selection;
       await load();
       if (!_disposed &&
-          selection == _selection &&
+          visibleSelection == _selection &&
           selectedProjectId == projectId) {
-        await _readDetail(projectId, navigation: _loadingNavigation);
+        await _refreshSelected(projectId);
       }
       return true;
     } catch (_) {
@@ -278,6 +315,7 @@ class LearningSpacesController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _openingHome = null;
     _finishSpaceAction();
     super.dispose();
   }

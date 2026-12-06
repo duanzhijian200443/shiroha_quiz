@@ -43,6 +43,10 @@ Non-goals:
 - A space action menu and its delete confirmation defer pending home navigation
   until the user finishes the interaction. Refreshing an existing list keeps
   the open menu actionable for each space still in the list.
+- The displayed home keeps its detail or retryable error while another home
+  is opening. Only a navigation the entry can still perform publishes the
+  candidate's result. Dismissing or replacing that navigation preserves the
+  displayed home.
 - The space list, selected home and unclassified view each own their loading
   and error state. A rename or association change refreshes its original
   home only while that selection is current.

@@ -177,19 +177,16 @@ class _AssistantWorkspaceShellState extends State<AssistantWorkspaceShell> {
     final intent = _spacesController.beginNavigation();
     _pendingSpaceHome = intent;
     final route = ModalRoute.of(context);
-    final current =
-        await _spacesController.select(projectId, navigation: intent);
+    await _spacesController.openHome(
+      projectId,
+      navigation: intent,
+      canOpen: () => mounted && route?.isCurrent == true,
+      open: () => setState(() {
+        _projectId = projectId;
+        _destination = _WorkspaceDestination.learningSpaceHome;
+      }),
+    );
     if (_pendingSpaceHome == intent) _pendingSpaceHome = null;
-    if (!mounted ||
-        !current ||
-        !_spacesController.ownsNavigation(intent) ||
-        route?.isCurrent != true) {
-      return;
-    }
-    setState(() {
-      _projectId = projectId;
-      _destination = _WorkspaceDestination.learningSpaceHome;
-    });
   }
 
   Future<void> _openConversation(String conversationId) async {
@@ -275,10 +272,7 @@ class _AssistantWorkspaceShellState extends State<AssistantWorkspaceShell> {
               projectId: _projectId!,
               onProjectDeleted:
                   _conversationController.refreshAfterProjectDeleted,
-              onDeleted: () => setState(() {
-                _projectId = null;
-                _destination = _WorkspaceDestination.learningSpaces;
-              }),
+              onDeleted: _handleSpacesChanged,
             )
           : LearningSpacesScreen(
               controller: _spacesController,

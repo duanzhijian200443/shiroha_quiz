@@ -494,23 +494,24 @@ class _AssistantScreenState extends State<AssistantScreen> {
     final controller = widget.spacesController;
     final intent = controller.beginNavigation();
     final route = ModalRoute.of(drawerContext);
-    final current = await controller.select(projectId, navigation: intent);
-    if (!mounted ||
-        !drawerContext.mounted ||
-        !widget.showGlobalMenu ||
-        !current ||
-        !controller.ownsNavigation(intent) ||
-        route?.isCurrent != true) {
-      return;
-    }
-    _pushFromDrawer(
-      drawerContext,
-      LearningSpaceHomeWorkspace(
-        controller: controller,
-        fileController: widget.fileController,
-        projectId: projectId,
-        onProjectDeleted:
-            widget.conversationController.refreshAfterProjectDeleted,
+    await controller.openHome(
+      projectId,
+      navigation: intent,
+      canOpen: () =>
+          mounted &&
+          drawerContext.mounted &&
+          widget.showGlobalMenu &&
+          route?.isCurrent == true &&
+          Scaffold.of(drawerContext).isDrawerOpen,
+      open: () => _pushFromDrawer(
+        drawerContext,
+        LearningSpaceHomeWorkspace(
+          controller: controller,
+          fileController: widget.fileController,
+          projectId: projectId,
+          onProjectDeleted:
+              widget.conversationController.refreshAfterProjectDeleted,
+        ),
       ),
     );
   }

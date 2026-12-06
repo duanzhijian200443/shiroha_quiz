@@ -79,20 +79,18 @@ class LearningSpacesScreen extends StatelessWidget {
     if (files == null) return;
     final intent = controller.beginNavigation();
     final route = ModalRoute.of(context);
-    final current = await controller.select(projectId, navigation: intent);
-    if (!current ||
-        !context.mounted ||
-        !controller.ownsNavigation(intent) ||
-        route?.isCurrent != true) {
-      return;
-    }
-    await Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder: (_) => LearningSpaceHomeWorkspace(
-          controller: controller,
-          fileController: files,
-          projectId: projectId,
-          onProjectDeleted: onProjectDeleted,
+    await controller.openHome(
+      projectId,
+      navigation: intent,
+      canOpen: () => context.mounted && route?.isCurrent == true,
+      open: () => Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => LearningSpaceHomeWorkspace(
+            controller: controller,
+            fileController: files,
+            projectId: projectId,
+            onProjectDeleted: onProjectDeleted,
+          ),
         ),
       ),
     );

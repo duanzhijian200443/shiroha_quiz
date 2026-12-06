@@ -1226,6 +1226,238 @@ void main() {
       expect(observer.poppedPages, 0);
     });
 
+    Future<void> advanceRoutes(WidgetTester tester) async {
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 450));
+      await tester.pump();
+    }
+
+    Future<void> displayB(WidgetTester tester, {bool failed = false}) async {
+      final read = hold(b);
+      await openFromMenu(tester, b);
+      if (failed) {
+        read.result.completeError(StateError('B detail'));
+      } else {
+        read.result.complete(projects.projects[b]);
+      }
+      await advanceRoutes(tester);
+    }
+
+    void expectHome(WidgetTester tester, String id, {bool failed = false}) {
+      final home = find.byType(LearningSpaceHomeWorkspace);
+      final workspace = tester.widget<LearningSpaceHomeWorkspace>(home);
+      expect(workspace.projectId, id);
+      expect(workspace.controller.isLoadingDetail, isFalse);
+      expect(workspace.controller.selectedProjectId, id);
+      expect(
+          find.descendant(
+              of: home,
+              matching: key(failed
+                  ? 'u1-ux0-error-retry'
+                  : 'u1-ux01-space-home-workspace')),
+          findsOneWidget);
+      if (failed) {
+        expect(workspace.controller.detailErrorMessage, workspaceSafeError);
+      } else {
+        expect(workspace.controller.selectedDetail?.summary.projectId, id);
+      }
+    }
+
+    for (final (confirm, readyFirst, failedB) in [
+      (true, true, false),
+      (true, true, true),
+      (true, false, false),
+      (false, true, false)
+    ]) {
+      testWidgets(
+          'displayed B and candidate A deletion (confirm=$confirm ready=$readyFirst errorB=$failedB)',
+          (tester) async {
+        await pumpShell(tester);
+        await displayB(tester, failed: failedB);
+        expectHome(tester, b, failed: failedB);
+        final pendingA = hold(a);
+        final originalA = projects.projects[a];
+        await openFromMenu(tester, a);
+        await tester.tap(key('u1-space-menu-$a'));
+        await advanceRoutes(tester);
+        await tester.tap(key('u1-space-delete-$a'));
+        await advanceRoutes(tester);
+        if (readyFirst) {
+          pendingA.result.complete(originalA);
+          await advanceRoutes(tester);
+        }
+        final dialog = find.byType(AlertDialog);
+        expect(dialog.hitTestable(), findsOneWidget);
+        expectHome(tester, b, failed: failedB);
+        await tester.tap(find.descendant(
+            of: dialog, matching: find.text(confirm ? '删除' : '取消')));
+        await advanceRoutes(tester);
+        if (!readyFirst) pendingA.result.complete(originalA);
+        await advanceRoutes(tester);
+        expect(projects.projects.containsKey(a), !confirm);
+        expectHome(tester, confirm ? b : a, failed: confirm && failedB);
+        if (failedB) {
+          await tester.tap(key('u1-ux0-error-retry'));
+          await advanceRoutes(tester);
+          expectHome(tester, b);
+        }
+      });
+    }
+
+    for (final failedB in [false, true]) {
+      testWidgets(
+          'displayed B survives replacing staged A and leaving the tab (errorB=$failedB)',
+          (tester) async {
+        await pumpShell(tester, main: true);
+        await displayB(tester, failed: failedB);
+        final first = hold(a);
+        await openFromMenu(tester, a);
+        await tester.tap(key('u1-space-menu-$b'));
+        await advanceRoutes(tester);
+        first.result.complete(projects.projects[a]);
+        await advanceRoutes(tester);
+        final next = hold(b);
+        await tester.tap(key('u1-ux01-space-home-$b'));
+        await advanceRoutes(tester);
+        expect(next.started.isCompleted, isTrue);
+        await tester.tap(find.descendant(
+            of: find.byType(BottomNavigationBar), matching: find.text('今日')));
+        await advanceRoutes(tester);
+        await tester.tap(find.text('助手'));
+        await advanceRoutes(tester);
+        expectHome(tester, b, failed: failedB);
+        next.result.completeError(StateError('abandoned B'));
+        await advanceRoutes(tester);
+        expectHome(tester, b, failed: failedB);
+        expect(projects.detailReads, [b, a, b]);
+      });
+    }
+
+    testWidgets('deleting displayed B from its settings preserves pending A',
+        (tester) async {
+      await pumpShell(tester);
+      await displayB(tester);
+      await tester.tap(find.text('设置'));
+      await advanceRoutes(tester);
+      final candidate = hold(a);
+      await openFromMenu(tester, a);
+      await advanceRoutes(tester);
+      await tester.tap(find.descendant(
+          of: find.byType(LearningSpaceHomeWorkspace),
+          matching: find.text('删除学习空间')));
+      await advanceRoutes(tester);
+      candidate.result.complete(projects.projects[a]);
+      await advanceRoutes(tester);
+      final dialog = find.byType(AlertDialog);
+      expect(dialog.hitTestable(), findsOneWidget);
+      expectHome(tester, b);
+      await tester.tap(find.descendant(of: dialog, matching: find.text('删除')));
+      await advanceRoutes(tester);
+      expect(projects.projects.containsKey(b), isFalse);
+      expectHome(tester, a);
+    });
+
+    testWidgets(
+        'a write to staged A refreshes the candidate without publishing over B',
+        (tester) async {
+      await pumpShell(tester);
+      await openFromMenu(tester, a);
+      await advanceRoutes(tester);
+      final write = projects.detachGate = Completer<void>();
+      await tester.tap(find.byTooltip('从学习空间移除'));
+      await displayB(tester);
+      final read = hold(a);
+      await openFromMenu(tester, a);
+      await tester.tap(key('u1-space-menu-$b'));
+      await advanceRoutes(tester);
+      read.result.complete(projects.projects[a]);
+      await advanceRoutes(tester);
+      expectHome(tester, b);
+      write.complete();
+      await advanceRoutes(tester);
+      expect(projects.files[a], isEmpty);
+      expectHome(tester, b);
+      await tester.binding.handlePopRoute();
+      await advanceRoutes(tester);
+      expectHome(tester, a);
+      expect(find.text('尚未关联文件'), findsOneWidget);
+      expect(projects.detailReads, [a, b, a, a]);
+    });
+
+    for (final fails in [false, true]) {
+      testWidgets(
+          'a pending B refresh cannot replace committed A (failure=$fails)',
+          (tester) async {
+        projects.files[b] = {'file-notes'};
+        await pumpShell(tester);
+        await displayB(tester);
+        final write = projects.detachGate = Completer<void>();
+        await tester.tap(find.byTooltip('从学习空间移除'));
+        final readA = hold(a);
+        await openFromMenu(tester, a);
+        final refreshB = hold(b);
+        write.complete();
+        await advanceRoutes(tester);
+        expect(refreshB.started.isCompleted, isTrue);
+        readA.result.complete(projects.projects[a]);
+        await advanceRoutes(tester);
+        expectHome(tester, a);
+        if (fails) {
+          refreshB.result.completeError(StateError('abandoned refresh'));
+        } else {
+          refreshB.result.complete(projects.projects[b]);
+        }
+        await advanceRoutes(tester);
+        expectHome(tester, a);
+        expect(find.text('notes.md'), findsOneWidget);
+      });
+    }
+
+    test('same-entry same-project reads publish only the latest candidate',
+        () async {
+      final spaces = LearningSpacesController(facade);
+      addTearDown(spaces.dispose);
+      await spaces.select(b);
+      final intent = spaces.beginNavigation();
+      final first = hold(a);
+      final old = spaces.openHome(a,
+          navigation: intent,
+          canOpen: () => true,
+          open: () => fail('old navigation opened'));
+      final second = hold(a);
+      var opened = 0;
+      final latest = spaces.openHome(a,
+          navigation: intent, canOpen: () => true, open: () => opened++);
+      first.result.completeError(StateError('stale same-project failure'));
+      await old;
+      expect(spaces.selectedProjectId, b);
+      expect(spaces.selectedDetail?.summary.projectId, b);
+      second.result.complete(projects.projects[a]);
+      await latest;
+      expect(opened, 1);
+      expect(spaces.selectedProjectId, a);
+    });
+
+    test(
+        'a route that rejects a ready candidate preserves the displayed snapshot',
+        () async {
+      final spaces = LearningSpacesController(facade);
+      addTearDown(spaces.dispose);
+      await spaces.select(b);
+      final displayed = spaces.selectedDetail;
+      final pending = hold(a);
+      final opening = spaces.openHome(a,
+          navigation: spaces.beginNavigation(),
+          canOpen: () => false,
+          open: () => fail('departed route opened'));
+      pending.result.completeError(StateError('abandoned candidate'));
+      await opening;
+      expect(spaces.selectedProjectId, b);
+      expect(spaces.selectedDetail, same(displayed));
+      expect(spaces.detailErrorMessage, isNull);
+      expect(spaces.isLoadingDetail, isFalse);
+    });
+
     testWidgets('a space write refresh keeps the open B menu actionable',
         (tester) async {
       await pumpShell(tester);

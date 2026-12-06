@@ -791,6 +791,7 @@ class _LearningSpaceHomeWorkspaceState
         if (mounted &&
             widget.projectId == projectId &&
             widget.controller.selectedProjectId == previous &&
+            !widget.controller.hasOpeningHome &&
             !widget.controller.isLoadingDetail) {
           widget.controller.select(projectId);
         }
@@ -827,30 +828,32 @@ class _LearningSpaceHomeWorkspaceState
 
   Future<void> _delete() async {
     final projectId = widget.projectId;
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('删除学习空间？'),
-        content: const Text(
-          '将删除学习空间及其关联。\n\n'
-          '• 空间内的文件和题库仅解除关联，不会被删除；\n'
-          '• 空间内的对话将保留为历史记录（因原空间删除变为不可用状态），之后仍可移动到全局或其他学习空间；\n'
-          '• 此操作无法撤销。',
-        ),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(context, false),
-              child: const Text('取消')),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text('删除'),
-          ),
-        ],
-      ),
-    );
-    if (confirmed != true || !mounted || widget.projectId != projectId) return;
     final notifyDeletion = widget.onProjectDeleted;
-    if (!await widget.controller.delete(projectId)) return;
+    final deleted = await widget.controller.confirmDelete(projectId, () async {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('删除学习空间？'),
+          content: const Text(
+            '将删除学习空间及其关联。\n\n'
+            '• 空间内的文件和题库仅解除关联，不会被删除；\n'
+            '• 空间内的对话将保留为历史记录（因原空间删除变为不可用状态），之后仍可移动到全局或其他学习空间；\n'
+            '• 此操作无法撤销。',
+          ),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(context, false),
+                child: const Text('取消')),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('删除'),
+            ),
+          ],
+        ),
+      );
+      return confirmed == true && mounted && widget.projectId == projectId;
+    });
+    if (!deleted) return;
     // The shell may already have navigated away when the project list refreshed.
     await notifyDeletion?.call(projectId);
     if (!mounted || widget.projectId != projectId) return;
