@@ -1049,7 +1049,7 @@ import '../../domain/content/content_node.dart'
       for (final requiredComposition in const <String>[
         'SqliteAgentConfigStore',
         'RegistryAgentProfileRepository',
-        'AgentSettingsService',
+        'AgentSettingsService.forTurns(',
         'AgentRuntimeConfigResolver',
         'ModuleComposer().compose(buildDefaultModules(',
         'DeepSeekResponsesProvider',

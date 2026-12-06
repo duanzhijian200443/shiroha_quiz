@@ -186,6 +186,24 @@ void main() {
     );
   });
 
+  test('catalog-only settings remain usable and never enumerate for a Turn',
+      () async {
+    final catalog = _ProfileCatalog([summary]);
+    final settings = AgentSettingsService(
+      configStore: _ConfigStore(encoded: codec.encode(config)),
+      profileCatalog: catalog,
+    );
+    expect((await settings.load()).state, AgentSettingsState.ready);
+    expect(catalog.listCalls, 1);
+    await expectLater(
+        settings.validatePrimaryProfile(),
+        throwsA(
+          isA<AgentConfigException>().having((error) => error.failure,
+              'failure', AgentConfigFailure.temporarilyUnavailable),
+        ));
+    expect(catalog.listCalls, 1);
+  });
+
   test('missing or deleted fallback profile keeps primary usable', () async {
     final configWithFallback = AgentConfig(
       providerKind: AgentProviderKind.deepSeekResponses,
@@ -298,16 +316,21 @@ void main() {
       configStore: _ConfigStore(failure: StateError('SENSITIVE_MARKER')),
       profileCatalog: _ProfileCatalog(<AgentProfileSummary>[summary]),
     );
-    await expectLater(
-      unavailableSettings.load(),
-      throwsA(
-        isA<AgentConfigException>().having(
-          (error) => error.failure,
-          'failure',
-          AgentConfigFailure.temporarilyUnavailable,
+    for (final check in [
+      unavailableSettings.load,
+      unavailableSettings.validatePrimaryProfile
+    ]) {
+      await expectLater(
+        check(),
+        throwsA(
+          isA<AgentConfigException>().having(
+            (error) => error.failure,
+            'failure',
+            AgentConfigFailure.temporarilyUnavailable,
+          ),
         ),
-      ),
-    );
+      );
+    }
 
     final corruptRuntime = AgentRuntimeConfigResolver(
       configStore: _ConfigStore(encoded: codec.encode(config)),
