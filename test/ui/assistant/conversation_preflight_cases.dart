@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shiroha_quiz/application/agent/agent_config.dart';
@@ -17,6 +18,7 @@ import 'package:shiroha_quiz/data/repositories/ai_config_store.dart';
 import 'package:shiroha_quiz/data/repositories/conversation_repository.dart';
 import 'package:shiroha_quiz/data/repositories/registry_agent_profile_repository.dart';
 import 'package:shiroha_quiz/domain/ai_config/ai_config_contracts.dart';
+import 'package:shiroha_quiz/domain/conversations/conversation_message.dart';
 import 'package:shiroha_quiz/services/agent/deepseek_agent_model_compatibility_adapter.dart';
 import 'package:shiroha_quiz/ui/assistant/conversation_controller.dart';
 // ignore: depend_on_referenced_packages
@@ -72,6 +74,17 @@ void registerConversationPreflightTests() {
           configStore: configStore ?? configs,
           profileCatalog: profiles,
           transportCompatibility: compatibility,
+        );
+
+    ShirohaAgentRuntime runtimeWith(AgentProviderFactory providerFactory) =>
+        ShirohaAgentRuntime(
+          conversationService: conversations,
+          agentSurface: AgentSurface(const []),
+          configResolver: AgentRuntimeConfigResolver(
+              configStore: configs,
+              profileResolver: profiles,
+              transportCompatibility: compatibility),
+          providerFactory: providerFactory,
         );
 
     ConversationController controller(AgentTurnStarter start,
@@ -280,6 +293,149 @@ void registerConversationPreflightTests() {
       expect(credentials.reads, isEmpty);
     });
 
+    test('registry point reads preserve SQLite query failures', () async {
+      await addModel('main', 'deepseek-flash');
+      final db = await DatabaseHelper.instance.database;
+      await db.execute(
+          'CREATE TEMP VIEW ai_providers AS SELECT * FROM missing_fixture_table');
+      await expectLater(
+          profiles.readMainProfile('main'), throwsA(isA<DatabaseException>()));
+      await expectLater(profiles.resolveMainProfile('main'),
+          throwsA(isA<DatabaseException>()));
+      expect(credentials.reads, isEmpty);
+    });
+
+    final longName = {'display_name': 'x' * 201};
+    for (final (record, table, key, id, invalidFields) in [
+      ('model name', 'ai_models', 'model_ref', 'backup', longName),
+      ('provider name', 'ai_providers', 'provider_id', 'backup-ds', longName),
+      (
+        'model timestamp',
+        'ai_models',
+        'model_ref',
+        'backup',
+        {'first_seen_at': 1.5}
+      ),
+      (
+        'provider label type',
+        'ai_providers',
+        'provider_id',
+        'backup-ds',
+        {
+          'display_name': Uint8List.fromList([120])
+        }
+      ),
+    ]) {
+      group('undecodable $record row', () {
+        setUp(() async {
+          await addModel('main', 'deepseek-flash');
+          await addProvider('backup-ds', AiProviderKind.deepseek);
+          await addModel('backup', 'deepseek-v4-pro', provider: 'backup-ds');
+          credentials.available.addAll(['ds', 'backup-ds']);
+          // These rows satisfy SQLite's constraints but cannot form a registry record.
+          final db = await DatabaseHelper.instance.database;
+          expect(
+              await db.update(table, invalidFields,
+                  where: '$key = ?', whereArgs: [id]),
+              1);
+          expect(
+              (await db.rawQuery('PRAGMA integrity_check'))
+                  .single
+                  .values
+                  .single,
+              'ok');
+        });
+
+        test('settings reject a save while the selection contains corrupt data',
+            () async {
+          final saved = config('main', fallback: 'backup');
+          await configs.writeAgentConfig(saved);
+          final service = settings();
+          await expectLater(service.load(), throwsA(isA<AiConfigException>()));
+          await expectLater(
+              service.save(const AgentConfigCodec().decode(config('main'))),
+              throwsA(isA<AiConfigException>()));
+          expect(await configs.readAgentConfig(), saved);
+          expect(credentials.reads, isEmpty);
+        });
+
+        test('a corrupt primary is rejected before writing a User message',
+            () async {
+          await configs.writeAgentConfig(config('backup', fallback: 'main'));
+          final ui = controller((
+                  {required conversationId, required userMessageId}) =>
+              fail('corrupt primary started a Turn'));
+          expect(await ui.send('keep draft'), isFalse);
+          expect(ui.turnFailure, AgentTurnFailure.profileUnavailable);
+          expect(await conversations.listRecentConversations(), isEmpty);
+          await expectLater(
+              profiles.resolveMainProfile('backup'),
+              throwsA(isA<AgentProfileException>().having(
+                  (error) => error.failure,
+                  'failure',
+                  AgentProfileFailure.dataCorrupt)));
+          expect(credentials.reads, isEmpty);
+        });
+
+        for (final (scenario, fallback, failFirst) in const [
+          ('send with the corrupt fallback selected', 'backup', false),
+          ('retry with the corrupt fallback selected', 'backup', true),
+          ('retry with no fallback selected', null, true),
+        ]) {
+          test(scenario, () async {
+            await configs.writeAgentConfig(config('main', fallback: fallback));
+            final provider = _OfflineReply(failFirst: failFirst);
+            final resolvedProfiles = <(String, String?)>[];
+            final runtime = runtimeWith((resolved) {
+              resolvedProfiles.add((
+                resolved.profile.profileId,
+                resolved.fallbackProfile?.profileId
+              ));
+              return provider;
+            });
+            final targets = <String>[];
+            late AgentTurnSession session;
+            final ui =
+                controller(({required conversationId, required userMessageId}) {
+              targets.add(userMessageId);
+              return session = runtime.startTurn(
+                  conversationId: conversationId, userMessageId: userMessageId);
+            });
+            Future<List<ConversationMessage>> storedMessages() async =>
+                (await conversations.loadConversation(conversationId: 'thread'))
+                    .messages;
+
+            expect(await ui.send('synthetic question'), isTrue);
+            if (failFirst) {
+              expect(
+                  await session.result,
+                  isA<AgentTurnFailed>().having(
+                      (result) => result.failure,
+                      'primary provider failure',
+                      AgentTurnFailure.rateLimited));
+              final user = (await storedMessages()).single;
+              expect((user.role, user.messageId),
+                  (ConversationMessageRole.user, 'msg-1'));
+              expect(provider.calls, 1);
+              await _until(ui, () => ui.canRetry);
+              expect(await ui.retryLastTurn(), isTrue);
+            }
+            expect(await session.result, isA<AgentTurnSuccess>());
+            await _until(ui, () => ui.activeThread!.messages.length == 2);
+            final attempts = failFirst ? 2 : 1;
+            expect(provider.calls, attempts);
+            expect(resolvedProfiles, List.filled(attempts, ('main', null)));
+            expect(credentials.reads, List.filled(attempts, 'ds'));
+            expect(targets, List.filled(attempts, 'msg-1'));
+            expect((await storedMessages()).map((m) => (m.role, m.messageId)), [
+              (ConversationMessageRole.user, 'msg-1'),
+              (ConversationMessageRole.assistant, 'msg-2'),
+            ]);
+          });
+        }
+      });
+    }
+
     test(
         'runtime rereads the selection and credentials after legacy v1 preflight',
         () async {
@@ -291,18 +447,10 @@ void registerConversationPreflightTests() {
       v1['schema_version'] = 1;
       await configs.writeAgentConfig(jsonEncode(v1));
       final actualProfiles = <String>[];
-      final runtime = ShirohaAgentRuntime(
-        conversationService: conversations,
-        agentSurface: AgentSurface(const []),
-        configResolver: AgentRuntimeConfigResolver(
-            configStore: configs,
-            profileResolver: profiles,
-            transportCompatibility: compatibility),
-        providerFactory: (resolved) {
-          actualProfiles.add(resolved.profile.profileId);
-          return _OfflineReply();
-        },
-      );
+      final runtime = runtimeWith((resolved) {
+        actualProfiles.add(resolved.profile.profileId);
+        return _OfflineReply();
+      });
       late AgentTurnSession session;
       final targets = <String>[];
       final ui =
@@ -388,6 +536,10 @@ final class _SwitchAfterRead implements AgentConfigStorePort {
 }
 
 final class _OfflineReply implements AgentProviderPort {
+  _OfflineReply({this.failFirst = false});
+  final bool failFirst;
+  int calls = 0;
+
   @override
   final capabilities = const AgentProviderCapabilities(
       functionTools: true, nativeWebSearch: false);
@@ -395,6 +547,10 @@ final class _OfflineReply implements AgentProviderPort {
   @override
   Stream<AgentProviderEvent> stream(AgentProviderRequest request,
       AgentCancellationToken cancellationToken) async* {
+    calls++;
+    if (failFirst && calls == 1) {
+      throw const AgentProviderException(AgentProviderFailure.rateLimited);
+    }
     yield AgentProviderTextDelta('Done');
     yield AgentProviderCompleted('reply');
   }

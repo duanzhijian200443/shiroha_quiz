@@ -451,20 +451,26 @@ Future<void> _upsertModel(
   }
 }
 
+// Non-STRICT SQLite columns can hold values outside the record's Dart type.
+T _recordField<T>(Object? value) {
+  if (value is T) return value;
+  throw const AiConfigException(AiConfigFailure.dataCorrupt);
+}
+
 AiProviderRecord _providerFromRow(Map<String, Object?> row) => AiProviderRecord(
-      providerId: row['provider_id']! as String,
+      providerId: _recordField<String>(row['provider_id']),
       kind: AiProviderKind.parse(row['provider_kind']),
-      displayName: row['display_name']! as String,
-      baseUrl: row['base_url']! as String,
+      displayName: _recordField<String>(row['display_name']),
+      baseUrl: _recordField<String>(row['base_url']),
       state: AiProviderState.parse(row['state']),
-      revision: row['revision']! as int,
-      createdAt: row['created_at']! as int,
-      updatedAt: row['updated_at']! as int,
+      revision: _recordField<int>(row['revision']),
+      createdAt: _recordField<int>(row['created_at']),
+      updatedAt: _recordField<int>(row['updated_at']),
       lastConnectionStatus:
           AiOperationStatus.parse(row['last_connection_status']),
-      lastConnectionAt: row['last_connection_at'] as int?,
+      lastConnectionAt: _recordField<int?>(row['last_connection_at']),
       lastSyncStatus: AiOperationStatus.parse(row['last_sync_status']),
-      lastSyncAt: row['last_sync_at'] as int?,
+      lastSyncAt: _recordField<int?>(row['last_sync_at']),
     );
 
 Map<String, Object?> _providerToRow(AiProviderRecord value) =>
@@ -485,13 +491,13 @@ Map<String, Object?> _providerToRow(AiProviderRecord value) =>
 
 AiModelRecord _modelFromRow(Map<String, Object?> row) => AiModelRecord(
       origin: AiModelOrigin.parse(row['origin']),
-      modelRef: row['model_ref']! as String,
-      providerId: row['provider_id']! as String,
-      canonicalModelId: row['canonical_model_id']! as String,
-      displayName: row['display_name']! as String,
+      modelRef: _recordField<String>(row['model_ref']),
+      providerId: _recordField<String>(row['provider_id']),
+      canonicalModelId: _recordField<String>(row['canonical_model_id']),
+      displayName: _recordField<String>(row['display_name']),
       availability: AiModelAvailability.parse(row['availability']),
-      firstSeenAt: row['first_seen_at']! as int,
-      lastSeenAt: row['last_seen_at']! as int,
+      firstSeenAt: _recordField<int>(row['first_seen_at']),
+      lastSeenAt: _recordField<int>(row['last_seen_at']),
     );
 
 Map<String, Object?> _modelToRow(AiModelRecord value) => <String, Object?>{

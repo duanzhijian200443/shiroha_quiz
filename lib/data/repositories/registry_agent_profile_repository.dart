@@ -24,7 +24,7 @@ final class RegistryAgentProfileRepository
     final summaries = <AgentProfileSummary>[];
     for (final model in await _aiConfigRepository.store.listModels()) {
       if (model.availability != AiModelAvailability.available) continue;
-      summaries.add(await _summaryFor(model));
+      summaries.add(await _summaryFor(model, await _providerFor(model)));
     }
     summaries.sort((left, right) {
       final byProvider = (left.providerDisplayName ?? '')
@@ -38,22 +38,42 @@ final class RegistryAgentProfileRepository
 
   @override
   Future<AgentProfileSummary?> readMainProfile(String profileId) async {
-    final model = await _readAvailableModel(profileId);
-    if (model == null) return null;
-    return _summaryFor(model);
+    final records = await _readAvailableProfile(profileId);
+    if (records == null) return null;
+    final (model, provider) = records;
+    return _summaryFor(model, provider);
   }
 
-  Future<AiModelRecord?> _readAvailableModel(String profileId) async {
-    final model = await _aiConfigRepository.store.readModel(profileId.trim());
-    return model?.availability == AiModelAvailability.available ? model : null;
+  Future<(AiModelRecord, AiProviderRecord)?> _readAvailableProfile(
+      String profileId) async {
+    try {
+      final model = await _aiConfigRepository.store.readModel(profileId.trim());
+      if (model == null ||
+          model.availability != AiModelAvailability.available) {
+        return null;
+      }
+      return (model, await _providerFor(model));
+    } on AiConfigException catch (error) {
+      // Constructors validate persisted values, just as they validate new input.
+      if (error.failure != AiConfigFailure.invalidInput &&
+          error.failure != AiConfigFailure.dataCorrupt) {
+        rethrow;
+      }
+      throw const AgentProfileException(AgentProfileFailure.dataCorrupt);
+    }
   }
 
-  Future<AgentProfileSummary> _summaryFor(AiModelRecord model) async {
+  Future<AiProviderRecord> _providerFor(AiModelRecord model) async {
     final provider =
         await _aiConfigRepository.store.readProvider(model.providerId);
     if (provider == null) {
       throw const AgentProfileException(AgentProfileFailure.dataCorrupt);
     }
+    return provider;
+  }
+
+  Future<AgentProfileSummary> _summaryFor(
+      AiModelRecord model, AiProviderRecord provider) async {
     return AgentProfileSummary(
       profileId: model.modelRef,
       displayName: model.displayName,
@@ -81,13 +101,9 @@ final class RegistryAgentProfileRepository
 
   @override
   Future<AgentProviderProfile?> resolveMainProfile(String profileId) async {
-    final model = await _readAvailableModel(profileId);
-    if (model == null) return null;
-    final provider =
-        await _aiConfigRepository.store.readProvider(model.providerId);
-    if (provider == null) {
-      throw const AgentProfileException(AgentProfileFailure.dataCorrupt);
-    }
+    final records = await _readAvailableProfile(profileId);
+    if (records == null) return null;
+    final (model, provider) = records;
     // Runtime-only credential hydration from the S0 authority; the plaintext
     // never enters any DTO, log, or persisted value outside this bounded
     // profile value whose string representation is REDACTED.
