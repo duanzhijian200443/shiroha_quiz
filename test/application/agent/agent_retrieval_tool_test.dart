@@ -232,6 +232,31 @@ void main() {
         limit: 20);
   });
 
+  test('retains the longest prefix with uneven multibyte tails', () async {
+    final shortHits = [
+      for (var i = 0; i < 7; i++) _hit(i, heading: 'heading-$i')
+    ];
+    final chineseTail = '界' * 80000;
+    await expectLegacyWire(
+        _Index(hits: [...shortHits, _hit(7, heading: 'heading-7$chineseTail')]),
+        keptHits: 7,
+        keptIssues: 0);
+
+    const escaped = '问题😀"\\\n\u0000';
+    await expectLegacyWire(
+        _Index(
+          hits: [
+            ...shortHits,
+            _hit(7, heading: escaped * 7000),
+            for (var i = 8; i < 20; i++) _hit(i, heading: '尾😀"'),
+          ],
+          sourceChangedFileIds: ['问题😀'],
+        ),
+        keptHits: 7,
+        keptIssues: 1,
+        limit: 20);
+  });
+
   test('unencodable tail scores retain the original execution evidence',
       () async {
     for (final (score, lexicalScore) in [

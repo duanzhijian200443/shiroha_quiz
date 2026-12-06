@@ -176,33 +176,57 @@ final class AgentRetrievalToolProjection {
       for (final issue in result.perFileIssues)
         <String, Object?>{'file_id': issue.fileId, 'code': issue.code.name}
     ];
-    String encode() => jsonEncode(<String, Object?>{
+    String encode(List<Map<String, Object?>> keptHits,
+            List<Map<String, Object?>> keptIssues) =>
+        jsonEncode(<String, Object?>{
           'ok': true,
-          'result': <String, Object?>{'hits': hits, 'issues': issues},
+          'result': <String, Object?>{'hits': keptHits, 'issues': keptIssues},
         });
 
+    // Each UTF-16 unit of the JSON contributes between one and three UTF-8 bytes.
+    bool fits(String wire) =>
+        wire.length <= _maxResultBytes ~/ 3 ||
+        (wire.length <= _maxResultBytes &&
+            utf8.encode(wire).length <= _maxResultBytes);
+
     // Even a discarded entry must surface an encoding failure.
-    final encoded = encode();
-    var excess = utf8.encode(encoded).length - _maxResultBytes;
-    if (excess <= 0) {
+    final encoded = encode(hits, issues);
+    if (fits(encoded)) {
       return (json: encoded, fileContentAbsent: hits.isEmpty);
     }
 
-    final entryEncoder = JsonUtf8Encoder();
-    while (excess > 0) {
-      final entries = hits.isNotEmpty ? hits : issues;
-      final removed = entries.removeLast();
-      if (hits.isEmpty && issues.isEmpty) break;
-      if (entries.isNotEmpty) excess--; // The preceding comma disappears too.
-      // A JSON string needs at least one UTF-8 byte per original UTF-16 unit.
-      // A single large field can already account for the entire excess.
-      if (removed.values
-          .any((value) => value is String && value.length >= excess)) {
-        break;
+    // Keeping issues first is equivalent to dropping trailing hits first.
+    String encodePrefix(int count) {
+      if (count <= issues.length) {
+        return encode(const [], issues.sublist(0, count));
       }
-      excess -= entryEncoder.convert(removed).length;
+      return encode(hits.sublist(0, count - issues.length), issues);
     }
-    return (json: encode(), fileContentAbsent: hits.isEmpty);
+
+    final total = hits.length + issues.length;
+    var rejected = total;
+    var dropped = 1;
+    var kept = total - dropped;
+    var candidate = encodePrefix(kept);
+    // Try dropping just the tail. Double the cut until a prefix fits.
+    while (!fits(candidate)) {
+      rejected = kept;
+      dropped = (dropped * 2).clamp(0, total);
+      kept = total - dropped;
+      candidate = encodePrefix(kept);
+    }
+    // Every added entry grows the wire. Find the longest fitting prefix.
+    while (rejected - kept > 1) {
+      final middle = (kept + rejected) ~/ 2;
+      final probe = encodePrefix(middle);
+      if (fits(probe)) {
+        kept = middle;
+        candidate = probe;
+      } else {
+        rejected = middle;
+      }
+    }
+    return (json: candidate, fileContentAbsent: kept <= issues.length);
   }
 
   String _failure(String code) => jsonEncode(<String, Object?>{
