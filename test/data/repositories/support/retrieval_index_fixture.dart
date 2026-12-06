@@ -25,6 +25,8 @@ final class RetrievalRuntimeProbe {
   void Function()? afterChunkBatch;
   void Function(int? transactionId)? afterQuery;
   void Function(String sql)? inspectQuery;
+  // Optional observer for the synthetic lexical study, before DTO byte limits.
+  void Function(List<Map<String, Object?>> rows)? inspectRankedRows;
   void Function()? onLastCheckRowRead;
 
   DatabaseFactory wrap(DatabaseFactory delegate) {
@@ -38,9 +40,19 @@ final class RetrievalRuntimeProbe {
               final args = event.arguments;
               if (args is! Map) return;
               if (event.method == 'query') {
+                final sql = args['sql'] as String;
                 final result = event.result;
                 if (result is Map) {
                   final columns = result['columns'] as List;
+                  if (inspectRankedRows != null &&
+                      sql.contains('retrieval_chunks_fts MATCH ?') &&
+                      sql.contains('AS raw_rank')) {
+                    final names = columns.cast<String>();
+                    inspectRankedRows!([
+                      for (final row in result['rows'] as List)
+                        Map.fromIterables(names, (row as List).cast<Object?>())
+                    ]);
+                  }
                   if (columns.contains('indexed_rowid') &&
                       columns.contains('ordinal')) {
                     final rows = result['rows'] as List;
@@ -56,7 +68,7 @@ final class RetrievalRuntimeProbe {
                     }
                   }
                 }
-                inspectQuery?.call(args['sql'] as String);
+                inspectQuery?.call(sql);
                 afterQuery?.call(args['transactionId'] as int?);
               }
               if (_isChunkInsert(args)) {
