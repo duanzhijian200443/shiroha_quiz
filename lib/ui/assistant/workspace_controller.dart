@@ -23,96 +23,178 @@ class LearningSpacesController extends ChangeNotifier {
 
   List<LearningSpaceSummary> spaces = const <LearningSpaceSummary>[];
   List<QuestionBankSummary> availableBanks = const <QuestionBankSummary>[];
-  LearningSpaceDetail? selectedDetail;
   UnclassifiedAssets? unclassifiedAssets;
-  bool isLoading = false;
-  String? errorMessage;
+  bool isLoadingList = false;
+  String? listErrorMessage;
+  bool isLoadingUnclassified = false;
+  String? unclassifiedErrorMessage;
+
+  int _listRequest = 0;
+  int _unclassifiedRequest = 0;
+  int _selection = 0;
+  int _detailRequest = 0;
+  int _navigation = 0;
+  int? _loadingNavigation;
+  String? _loadingProjectId;
+  String? _settledProjectId;
+  LearningSpaceDetail? _settledDetail;
+  String? _settledDetailError;
+  bool _disposed = false;
+
+  bool get isLoadingDetail => _loadingProjectId != null;
+  String? get selectedProjectId => _loadingProjectId ?? _settledProjectId;
+  LearningSpaceDetail? get selectedDetail =>
+      isLoadingDetail ? null : _settledDetail;
+  String? get detailErrorMessage =>
+      isLoadingDetail ? null : _settledDetailError;
 
   McpWorkspaceProjection get mcpProjection => facade.mcpProjection;
 
-  Future<void> load() async {
-    isLoading = true;
-    errorMessage = null;
-    notifyListeners();
-    try {
-      spaces = await facade.listLearningSpaces();
-      availableBanks = await facade.listQuestionBanks();
-    } catch (_) {
-      errorMessage = workspaceSafeError;
-    } finally {
-      isLoading = false;
-      notifyListeners();
+  /// A new destination also abandons a detail read started by the old entry.
+  /// The last settled home remains available if its workspace is still visible.
+  int beginNavigation() {
+    final intent = ++_navigation;
+    if (_loadingNavigation != null) {
+      ++_selection;
+      ++_detailRequest;
+      _loadingNavigation = null;
+      _loadingProjectId = null;
+      if (!_disposed) notifyListeners();
     }
+    return intent;
+  }
+
+  bool ownsNavigation(int intent) => !_disposed && intent == _navigation;
+
+  Future<void> load() async {
+    if (_disposed) return;
+    final request = ++_listRequest;
+    isLoadingList = true;
+    listErrorMessage = null;
+    notifyListeners();
+    if (_disposed || request != _listRequest) return;
+    try {
+      final loadedSpaces = await facade.listLearningSpaces();
+      if (_disposed || request != _listRequest) return;
+      spaces = loadedSpaces;
+      final banks = await facade.listQuestionBanks();
+      if (_disposed || request != _listRequest) return;
+      availableBanks = banks;
+    } catch (_) {
+      if (_disposed || request != _listRequest) return;
+      listErrorMessage = workspaceSafeError;
+    }
+    isLoadingList = false;
+    notifyListeners();
   }
 
   Future<void> loadUnclassified() async {
+    if (_disposed) return;
+    final request = ++_unclassifiedRequest;
+    isLoadingUnclassified = true;
+    unclassifiedErrorMessage = null;
+    notifyListeners();
+    if (_disposed || request != _unclassifiedRequest) return;
     try {
-      unclassifiedAssets = await facade.getUnclassifiedAssets();
-      errorMessage = null;
+      final assets = await facade.getUnclassifiedAssets();
+      if (_disposed || request != _unclassifiedRequest) return;
+      unclassifiedAssets = assets;
     } catch (_) {
-      errorMessage = workspaceSafeError;
+      if (_disposed || request != _unclassifiedRequest) return;
+      unclassifiedErrorMessage = workspaceSafeError;
     }
+    isLoadingUnclassified = false;
     notifyListeners();
   }
 
-  Future<void> select(String projectId) async {
-    isLoading = true;
-    errorMessage = null;
-    notifyListeners();
-    try {
-      selectedDetail = await facade.getLearningSpace(projectId);
-      if (selectedDetail == null) errorMessage = '学习空间已不存在';
-    } catch (_) {
-      errorMessage = workspaceSafeError;
-    } finally {
-      isLoading = false;
-      notifyListeners();
+  /// Returns true for the current choice, including its retryable read error.
+  Future<bool> select(String projectId, {int? navigation}) async {
+    if (_disposed || (navigation != null && !ownsNavigation(navigation))) {
+      return false;
     }
+    final selection = ++_selection;
+    await _readDetail(projectId, navigation: navigation);
+    return !_disposed && selection == _selection;
+  }
+
+  Future<void> _readDetail(String projectId, {int? navigation}) async {
+    final request = ++_detailRequest;
+    _loadingNavigation = navigation;
+    _loadingProjectId = projectId;
+    notifyListeners();
+    if (_disposed || request != _detailRequest) return;
+    try {
+      final detail = await facade.getLearningSpace(projectId);
+      if (_disposed || request != _detailRequest) return;
+      _settledDetail = detail;
+      _settledDetailError = detail == null ? '学习空间已不存在' : null;
+    } catch (_) {
+      if (_disposed || request != _detailRequest) return;
+      _settledDetail = null;
+      _settledDetailError = workspaceSafeError;
+    }
+    _settledProjectId = projectId;
+    _loadingProjectId = null;
+    _loadingNavigation = null;
+    notifyListeners();
   }
 
   Future<LearningSpaceSummary?> create(String displayName) async {
+    if (_disposed) return null;
+    final navigation = _navigation;
     try {
       final created = await facade.createLearningSpace(displayName);
       await load();
       return created;
     } catch (_) {
-      errorMessage = '无法创建学习空间，请检查名称后重试';
-      notifyListeners();
+      if (ownsNavigation(navigation)) {
+        listErrorMessage = '无法创建学习空间，请检查名称后重试';
+        notifyListeners();
+      }
       return null;
     }
   }
 
-  Future<bool> rename(String projectId, String displayName) async {
-    try {
-      await facade.renameLearningSpace(
-        projectId: projectId,
-        displayName: displayName,
+  Future<bool> rename(String projectId, String displayName) => _mutateDetail(
+        projectId,
+        () => facade.renameLearningSpace(
+          projectId: projectId,
+          displayName: displayName,
+        ),
+        failureMessage: '无法重命名学习空间，请检查名称后重试',
       );
-      await load();
-      await select(projectId);
-      return true;
-    } catch (_) {
-      errorMessage = '无法重命名学习空间，请检查名称后重试';
-      notifyListeners();
-      return false;
-    }
-  }
 
   Future<bool> delete(String projectId) async {
+    if (_disposed) return false;
+    final navigation = _navigation;
     final blockedMessage = deleteGuard?.call(projectId);
     if (blockedMessage != null) {
-      errorMessage = blockedMessage;
+      listErrorMessage = blockedMessage;
       notifyListeners();
       return false;
     }
     try {
       await facade.deleteLearningSpace(projectId);
-      selectedDetail = null;
+      if (_disposed) return true;
+      if (selectedProjectId == projectId) ++_selection;
+      if (_loadingProjectId == projectId) {
+        ++_detailRequest;
+        _loadingProjectId = null;
+        _loadingNavigation = null;
+      }
+      if (_settledProjectId == projectId) {
+        _settledProjectId = null;
+        _settledDetail = null;
+        _settledDetailError = null;
+      }
+      spaces = spaces.where((space) => space.projectId != projectId).toList();
       await load();
       return true;
     } catch (_) {
-      errorMessage = '无法删除学习空间，请稍后重试';
-      notifyListeners();
+      if (ownsNavigation(navigation)) {
+        listErrorMessage = '无法删除学习空间，请稍后重试';
+        notifyListeners();
+      }
       return false;
     }
   }
@@ -139,18 +221,35 @@ class LearningSpacesController extends ChangeNotifier {
 
   Future<bool> _mutateDetail(
     String projectId,
-    Future<void> Function() action,
-  ) async {
+    Future<void> Function() action, {
+    String failureMessage = '无法更新关联，请稍后重试',
+  }) async {
+    if (_disposed) return false;
+    final selection = _selection;
     try {
       await action();
       await load();
-      await select(projectId);
+      if (!_disposed &&
+          selection == _selection &&
+          selectedProjectId == projectId) {
+        await _readDetail(projectId, navigation: _loadingNavigation);
+      }
       return true;
     } catch (_) {
-      errorMessage = '无法更新关联，请稍后重试';
-      notifyListeners();
+      if (!_disposed &&
+          selection == _selection &&
+          selectedProjectId == projectId) {
+        listErrorMessage = failureMessage;
+        notifyListeners();
+      }
       return false;
     }
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    super.dispose();
   }
 }
 

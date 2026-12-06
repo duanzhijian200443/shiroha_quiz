@@ -34,6 +34,8 @@ class LearningSpacesScreen extends StatelessWidget {
       onCreateProject!();
       return;
     }
+    final intent = controller.beginNavigation();
+    final route = ModalRoute.of(context);
     final input = TextEditingController();
     final name = await showDialog<String>(
       context: context,
@@ -58,9 +60,14 @@ class LearningSpacesScreen extends StatelessWidget {
       ),
     );
     input.dispose();
-    if (name == null || name.isEmpty) return;
+    if (name == null || name.isEmpty || !context.mounted) return;
     final created = await controller.create(name);
-    if (created != null && context.mounted) _open(context, created.projectId);
+    if (created != null &&
+        context.mounted &&
+        controller.ownsNavigation(intent) &&
+        route?.isCurrent == true) {
+      await _open(context, created.projectId);
+    }
   }
 
   Future<void> _open(BuildContext context, String projectId) async {
@@ -70,15 +77,21 @@ class LearningSpacesScreen extends StatelessWidget {
     }
     final files = fileController;
     if (files == null) return;
-    await controller.select(projectId);
-    if (!context.mounted) return;
+    final intent = controller.beginNavigation();
+    final route = ModalRoute.of(context);
+    final current = await controller.select(projectId, navigation: intent);
+    if (!current ||
+        !context.mounted ||
+        !controller.ownsNavigation(intent) ||
+        route?.isCurrent != true) {
+      return;
+    }
     await Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => LearningSpaceHomeWorkspace(
           controller: controller,
           fileController: files,
           projectId: projectId,
-          onDeleted: () => Navigator.maybePop(context),
           onProjectDeleted: onProjectDeleted,
         ),
       ),
@@ -87,19 +100,29 @@ class LearningSpacesScreen extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    return PopScope(
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) controller.beginNavigation();
+      },
+      child: _buildScaffold(context),
+    );
+  }
+
+  Widget _buildScaffold(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
         title: const Text('学习空间'),
         actions: [
           TextButton(
             key: const ValueKey<String>('u1-open-legacy-library'),
-            onPressed: () => Navigator.of(context).push(
-              MaterialPageRoute<void>(
+            onPressed: () {
+              controller.beginNavigation();
+              Navigator.of(context).push(MaterialPageRoute<void>(
                   builder: (_) => DataCenterScreen(
                         practiceCommands: practiceCommands,
                         questionListQuery: questionListQuery,
-                      )),
-            ),
+                      )));
+            },
             child: const Text('按旧分类浏览'),
           ),
         ],
@@ -107,7 +130,7 @@ class LearningSpacesScreen extends StatelessWidget {
       body: AnimatedBuilder(
         animation: controller,
         builder: (context, _) {
-          if (controller.isLoading && controller.spaces.isEmpty) {
+          if (controller.isLoadingList && controller.spaces.isEmpty) {
             return const Center(child: CircularProgressIndicator());
           }
           return RefreshIndicator(
@@ -161,8 +184,14 @@ class LearningSpacesScreen extends StatelessWidget {
                     title: const Text('查看未归类内容'),
                     trailing: const Icon(Icons.chevron_right),
                     onTap: () async {
+                      final intent = controller.beginNavigation();
+                      final route = ModalRoute.of(context);
                       await controller.loadUnclassified();
-                      if (!context.mounted) return;
+                      if (!context.mounted ||
+                          !controller.ownsNavigation(intent) ||
+                          route?.isCurrent != true) {
+                        return;
+                      }
                       await Navigator.of(context).push(
                         MaterialPageRoute<void>(
                           builder: (_) => _UnclassifiedAssetsScreen(
@@ -173,7 +202,7 @@ class LearningSpacesScreen extends StatelessWidget {
                     },
                   ),
                 ),
-                if (controller.errorMessage case final error?)
+                if (controller.listErrorMessage case final error?)
                   Padding(
                     padding: const EdgeInsets.only(top: 16),
                     child: Text(error),
@@ -199,14 +228,17 @@ class _UnclassifiedAssetsScreen extends StatelessWidget {
           animation: controller,
           builder: (context, _) {
             final assets = controller.unclassifiedAssets;
+            if (controller.isLoadingUnclassified) {
+              return const Center(child: CircularProgressIndicator());
+            }
+            final error = controller.unclassifiedErrorMessage;
+            if (error != null) {
+              return WorkspaceErrorState(
+                message: error,
+                onRetry: controller.loadUnclassified,
+              );
+            }
             if (assets == null) {
-              final error = controller.errorMessage;
-              if (error != null) {
-                return WorkspaceErrorState(
-                  message: error,
-                  onRetry: controller.loadUnclassified,
-                );
-              }
               return const Center(child: CircularProgressIndicator());
             }
             return ListView(

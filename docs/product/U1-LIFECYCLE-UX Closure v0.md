@@ -36,6 +36,13 @@ Non-goals:
   1. `进入主页` (`home`): Navigates to Learning Space home workspace.
   2. `删除学习空间` (`delete`): Shows confirmation dialog and executes deletion on confirmation.
 - **Hit Targets**: Full card header is touch/mouse accessible for expand/collapse; `...` menu has its own hit target.
+- Opening a home from the desktop sidebar, mobile drawer or space list follows
+  the latest tap, including a second tap on the same space. Leaving the entry,
+  closing its drawer or switching away from the Assistant cancels the pending
+  navigation. A current read failure opens the home's retry action.
+- The space list, selected home and unclassified view each own their loading
+  and error state. A rename or association change refreshes its original
+  home only while that selection is current.
 
 ---
 
@@ -51,6 +58,7 @@ Non-goals:
   - Learning space is removed from the list;
   - If expanded, collapses smoothly;
   - If current workspace was viewing the deleted space home, falls back safely to default workspace without dangling state;
+  - Deleting a different space preserves the selected home and its pending read.
   - Lists and cache refresh safely.
   - Confirmed deletion invalidates the selected Conversation's old scope, retry
     binding and transient file approval. The Assistant re-reads that Conversation

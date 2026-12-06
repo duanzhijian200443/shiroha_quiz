@@ -218,7 +218,7 @@ class GlobalSidebar extends StatelessWidget {
                   ),
               const Divider(height: 28),
               const _SidebarLabel('学习空间'),
-              if (controller.isLoading)
+              if (controller.isLoadingList)
                 const Center(child: CircularProgressIndicator())
               else if (controller.spaces.isEmpty)
                 const ListTile(
@@ -357,7 +357,7 @@ class GlobalSidebar extends StatelessWidget {
                 onOpenMcp,
                 key: const ValueKey<String>('u1-ux01-open-mcp'),
               ),
-              if (controller.errorMessage case final error?)
+              if (controller.listErrorMessage case final error?)
                 ListTile(
                   leading: const Icon(Icons.error_outline),
                   title: Text(error),
