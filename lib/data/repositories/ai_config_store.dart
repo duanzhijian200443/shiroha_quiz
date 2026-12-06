@@ -512,7 +512,7 @@ Map<String, Object?> _modelToRow(AiModelRecord value) => <String, Object?>{
     };
 
 AiCapabilityClaim _claimFromRow(Map<String, Object?> row) => AiCapabilityClaim(
-      modelRef: row['model_ref']! as String,
+      modelRef: _recordField<String>(row['model_ref']),
       capability: AiModelCapability.parse(row['capability']),
       source: AiCapabilityClaimSource.parse(row['source']),
       support: switch (row['support']) {
@@ -520,7 +520,7 @@ AiCapabilityClaim _claimFromRow(Map<String, Object?> row) => AiCapabilityClaim(
         'unsupported' => AiCapabilitySupport.unsupported,
         _ => throw const AiConfigException(AiConfigFailure.dataCorrupt),
       },
-      assertedAt: row['asserted_at']! as int,
+      assertedAt: _recordField<int>(row['asserted_at']),
     );
 
 Map<String, Object?> _claimToRow(AiCapabilityClaim value) => <String, Object?>{

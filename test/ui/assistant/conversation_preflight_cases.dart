@@ -293,17 +293,21 @@ void registerConversationPreflightTests() {
       expect(credentials.reads, isEmpty);
     });
 
-    test('registry point reads preserve SQLite query failures', () async {
-      await addModel('main', 'deepseek-flash');
-      final db = await DatabaseHelper.instance.database;
-      await db.execute(
-          'CREATE TEMP VIEW ai_providers AS SELECT * FROM missing_fixture_table');
-      await expectLater(
-          profiles.readMainProfile('main'), throwsA(isA<DatabaseException>()));
-      await expectLater(profiles.resolveMainProfile('main'),
-          throwsA(isA<DatabaseException>()));
-      expect(credentials.reads, isEmpty);
-    });
+    for (final table in ['ai_providers', 'ai_model_capability_claims']) {
+      test('registry preserves SQLite query failures from $table', () async {
+        await addModel('main', 'deepseek-flash');
+        credentials.available.add('ds');
+        final db = await DatabaseHelper.instance.database;
+        await db.execute(
+            'CREATE TEMP VIEW $table AS SELECT * FROM missing_fixture_table');
+        await expectLater(profiles.readMainProfile('main'),
+            throwsA(isA<DatabaseException>()));
+        expect(credentials.reads, isEmpty);
+        await expectLater(profiles.resolveMainProfile('main'),
+            throwsA(isA<DatabaseException>()));
+        expect(credentials.reads, table == 'ai_providers' ? isEmpty : ['ds']);
+      });
+    }
 
     final longName = {'display_name': 'x' * 201};
     for (final (record, table, key, id, invalidFields) in [
@@ -325,7 +329,15 @@ void registerConversationPreflightTests() {
           'display_name': Uint8List.fromList([120])
         }
       ),
+      (
+        'capability claim timestamp',
+        'ai_model_capability_claims',
+        'model_ref',
+        'backup',
+        {'asserted_at': 1.5}
+      ),
     ]) {
+      final isClaim = table == 'ai_model_capability_claims';
       group('undecodable $record row', () {
         setUp(() async {
           await addModel('main', 'deepseek-flash');
@@ -334,6 +346,15 @@ void registerConversationPreflightTests() {
           credentials.available.addAll(['ds', 'backup-ds']);
           // These rows satisfy SQLite's constraints but cannot form a registry record.
           final db = await DatabaseHelper.instance.database;
+          if (isClaim) {
+            await db.insert(table, {
+              'model_ref': 'backup',
+              'capability': 'textInput',
+              'source': 'providerOfficial',
+              'support': 'supported',
+              'asserted_at': 1,
+            });
+          }
           expect(
               await db.update(table, invalidFields,
                   where: '$key = ?', whereArgs: [id]),
@@ -344,6 +365,7 @@ void registerConversationPreflightTests() {
                   .values
                   .single,
               'ok');
+          expect(await db.rawQuery('PRAGMA foreign_key_check'), isEmpty);
         });
 
         test('settings reject a save while the selection contains corrupt data',
@@ -351,10 +373,14 @@ void registerConversationPreflightTests() {
           final saved = config('main', fallback: 'backup');
           await configs.writeAgentConfig(saved);
           final service = settings();
-          await expectLater(service.load(), throwsA(isA<AiConfigException>()));
+          final failure = isClaim
+              ? isA<AgentConfigException>().having((e) => e.failure, 'failure',
+                  AgentConfigFailure.profileIncomplete)
+              : isA<AiConfigException>();
+          await expectLater(service.load(), throwsA(failure));
           await expectLater(
               service.save(const AgentConfigCodec().decode(config('main'))),
-              throwsA(isA<AiConfigException>()));
+              throwsA(failure));
           expect(await configs.readAgentConfig(), saved);
           expect(credentials.reads, isEmpty);
         });
@@ -368,22 +394,30 @@ void registerConversationPreflightTests() {
           expect(await ui.send('keep draft'), isFalse);
           expect(ui.turnFailure, AgentTurnFailure.profileUnavailable);
           expect(await conversations.listRecentConversations(), isEmpty);
+          expect(credentials.reads, isEmpty);
           await expectLater(
               profiles.resolveMainProfile('backup'),
               throwsA(isA<AgentProfileException>().having(
                   (error) => error.failure,
                   'failure',
                   AgentProfileFailure.dataCorrupt)));
-          expect(credentials.reads, isEmpty);
+          expect(credentials.reads, isClaim ? ['backup-ds'] : isEmpty);
         });
 
-        for (final (scenario, fallback, failFirst) in const [
-          ('send with the corrupt fallback selected', 'backup', false),
-          ('retry with the corrupt fallback selected', 'backup', true),
-          ('retry with no fallback selected', null, true),
+        for (final (scenario, selections) in <(String, List<String?>)>[
+          ('send with the corrupt fallback selected', ['backup']),
+          ('retry with the corrupt fallback selected', ['backup', 'backup']),
+          ('retry with no fallback selected', [null, null]),
+          if (isClaim)
+            (
+              'retry the same User after clearing the fallback',
+              ['backup', null]
+            ),
         ]) {
           test(scenario, () async {
-            await configs.writeAgentConfig(config('main', fallback: fallback));
+            await configs
+                .writeAgentConfig(config('main', fallback: selections.first));
+            final failFirst = selections.length == 2;
             final provider = _OfflineReply(failFirst: failFirst);
             final resolvedProfiles = <(String, String?)>[];
             final runtime = runtimeWith((resolved) {
@@ -405,6 +439,8 @@ void registerConversationPreflightTests() {
                 (await conversations.loadConversation(conversationId: 'thread'))
                     .messages;
 
+            await settings().validatePrimaryProfile();
+            expect(credentials.reads, isEmpty);
             expect(await ui.send('synthetic question'), isTrue);
             if (failFirst) {
               expect(
@@ -418,14 +454,27 @@ void registerConversationPreflightTests() {
                   (ConversationMessageRole.user, 'msg-1'));
               expect(provider.calls, 1);
               await _until(ui, () => ui.canRetry);
+              if (selections.last != selections.first) {
+                await configs.writeAgentConfig(
+                    config('main', fallback: selections.last));
+                await expectLater(
+                    store.listClaims('backup'),
+                    throwsA(isA<AiConfigException>().having((e) => e.failure,
+                        'failure', AiConfigFailure.dataCorrupt)));
+              }
               expect(await ui.retryLastTurn(), isTrue);
             }
             expect(await session.result, isA<AgentTurnSuccess>());
             await _until(ui, () => ui.activeThread!.messages.length == 2);
-            final attempts = failFirst ? 2 : 1;
+            final attempts = selections.length;
             expect(provider.calls, attempts);
             expect(resolvedProfiles, List.filled(attempts, ('main', null)));
-            expect(credentials.reads, List.filled(attempts, 'ds'));
+            expect(credentials.reads, [
+              for (final selection in selections) ...[
+                'ds',
+                if (isClaim && selection != null) 'backup-ds',
+              ],
+            ]);
             expect(targets, List.filled(attempts, 'msg-1'));
             expect((await storedMessages()).map((m) => (m.role, m.messageId)), [
               (ConversationMessageRole.user, 'msg-1'),
