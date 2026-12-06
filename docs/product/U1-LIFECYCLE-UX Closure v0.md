@@ -40,6 +40,9 @@ Non-goals:
   the latest tap, including a second tap on the same space. Leaving the entry,
   closing its drawer or switching away from the Assistant cancels the pending
   navigation. A current read failure opens the home's retry action.
+- A space action menu and its delete confirmation defer pending home navigation
+  until the user finishes the interaction. Refreshing an existing list keeps
+  the open menu actionable for each space still in the list.
 - The space list, selected home and unclassified view each own their loading
   and error state. A rename or association change refreshes its original
   home only while that selection is current.

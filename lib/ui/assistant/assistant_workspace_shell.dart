@@ -100,6 +100,7 @@ class _AssistantWorkspaceShellState extends State<AssistantWorkspaceShell> {
     final pending = _pendingSpaceHome;
     if (ModalRoute.isCurrentOf(context) == false &&
         pending != null &&
+        !_spacesController.hasSpaceAction &&
         _spacesController.ownsNavigation(pending)) {
       _spacesController.beginNavigation();
     }

@@ -409,6 +409,7 @@ final class _Folders extends Fake implements LibraryFolderRepositoryPort {
 final class _Projects extends Fake implements ProjectRepository {
   bool failReads = false;
   _PendingListRead<Project>? pendingProjects;
+  Completer<void>? detachGate;
   final pendingDetails = <String, _PendingRead<Project?>>{};
   final detailReads = <String>[];
   int listReads = 0;
@@ -487,8 +488,11 @@ final class _Projects extends Fake implements ProjectRepository {
   Future<void> detachFile({
     required String projectId,
     required String fileId,
-  }) async =>
-      files[projectId]?.remove(fileId);
+  }) async {
+    await detachGate?.future;
+    files[projectId]?.remove(fileId);
+  }
+
   @override
   Future<void> attachBank({
     required String projectId,
@@ -1115,6 +1119,144 @@ void main() {
         expect(find.text('第二空间'), findsOneWidget);
       });
     }
+
+    for (final mobile in [false, true]) {
+      for (final duringDialog in [false, true]) {
+        testWidgets(
+            'deleting B preserves A home (drawer=$mobile, while dialog=$duringDialog)',
+            (tester) async {
+          final observer =
+              await pumpShell(tester, mobile: mobile, main: mobile);
+          if (mobile) await openDrawer(tester);
+          final pending = hold(a);
+          await openFromMenu(tester, a);
+          await tester.tap(key('u1-space-menu-$b'));
+          await tester.pumpAndSettle();
+          await tester.tap(key('u1-space-delete-$b'));
+          await tester.pumpAndSettle();
+          final dialog = find.byType(AlertDialog);
+          expect(dialog, findsOneWidget);
+          if (duringDialog) {
+            pending.result.complete(projects.projects[a]);
+            await tester.pumpAndSettle();
+            expect(dialog.hitTestable(), findsOneWidget);
+            expect(observer.pushedPages, 1);
+          }
+          final reload = projects.pendingProjects = _PendingListRead<Project>();
+          await tester
+              .tap(find.descendant(of: dialog, matching: find.text('删除')));
+          await tester.pump();
+          expect(reload.started.isCompleted, isTrue);
+          if (!duringDialog) pending.result.complete(projects.projects[a]);
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 450));
+          final home = find.byType(LearningSpaceHomeWorkspace);
+          final displayedDuringRefresh = tester
+              .widgetList<LearningSpaceHomeWorkspace>(home)
+              .map((w) => w.projectId)
+              .toList();
+          reload.result.complete(projects.projects.values.toList());
+          await tester.pumpAndSettle();
+          expect(displayedDuringRefresh, [a]);
+          expect(projects.projects.containsKey(b), isFalse);
+          expect(projects.detailReads, [a]);
+          expect(tester.widget<LearningSpaceHomeWorkspace>(home).projectId, a);
+          expect(observer.pushedPages, mobile ? 2 : 1);
+          expect(observer.poppedPages, 0);
+          if (mobile) {
+            await tester.pageBack();
+            await tester.pumpAndSettle();
+            expect(find.byType(AssistantScreen), findsOneWidget);
+            expect(observer.poppedPages, 1);
+          }
+        });
+      }
+    }
+
+    for (final chooseB in [false, true]) {
+      testWidgets('drawer waits for the open menu decision (choose B=$chooseB)',
+          (tester) async {
+        final observer = await pumpShell(tester, mobile: true);
+        await openDrawer(tester);
+        final aRead = hold(a);
+        await openFromMenu(tester, a);
+        await tester.tap(key('u1-space-menu-$b'));
+        await tester.pumpAndSettle();
+        aRead.result.complete(projects.projects[a]);
+        await tester.pumpAndSettle();
+        final bAction = key('u1-ux01-space-home-$b');
+        expect(bAction.hitTestable(), findsOneWidget);
+        expect(observer.pushedPages, 1);
+        if (chooseB) {
+          await tester.tap(bAction);
+        } else {
+          await tester.binding.handlePopRoute();
+        }
+        await tester.pumpAndSettle();
+        expect(
+            tester
+                .widget<LearningSpaceHomeWorkspace>(
+                    find.byType(LearningSpaceHomeWorkspace))
+                .projectId,
+            chooseB ? b : a);
+        expect(observer.pushedPages, 2);
+        expect(observer.poppedPages, 0);
+      });
+    }
+
+    testWidgets(
+        'deleting the pending drawer home does not push the deleted space',
+        (tester) async {
+      final observer = await pumpShell(tester, mobile: true);
+      await openDrawer(tester);
+      final pending = hold(a);
+      await openFromMenu(tester, a);
+      await tester.tap(key('u1-space-menu-$a'));
+      await tester.pumpAndSettle();
+      await tester.tap(key('u1-space-delete-$a'));
+      await tester.pumpAndSettle();
+      pending.result.complete(projects.projects[a]);
+      await tester.pumpAndSettle();
+      await tester.tap(find.descendant(
+          of: find.byType(AlertDialog), matching: find.text('删除')));
+      await tester.pumpAndSettle();
+      expect(key('u1-ux01-close-sidebar').hitTestable(), findsOneWidget);
+      expect(projects.projects.containsKey(a), isFalse);
+      expect(observer.pushedPages, 1);
+      expect(observer.poppedPages, 0);
+    });
+
+    testWidgets('a space write refresh keeps the open B menu actionable',
+        (tester) async {
+      await pumpShell(tester);
+      await openFromMenu(tester, a);
+      await tester.pumpAndSettle();
+      final write = projects.detachGate = Completer<void>();
+      await tester.tap(find.byTooltip('从学习空间移除'));
+      await tester.tap(key('u1-space-menu-$b'));
+      await tester.pumpAndSettle();
+      final menuAction = key('u1-ux01-space-home-$b');
+      final reload = projects.pendingProjects = _PendingListRead<Project>();
+      write.complete();
+      await tester.pump();
+      await tester.pump();
+      expect(reload.started.isCompleted, isTrue);
+      expect(menuAction.hitTestable(), findsOneWidget);
+      await tester.tap(menuAction);
+      await tester.pump();
+      final readsDuringRefresh = projects.detailReads.toList();
+      reload.result.complete(projects.projects.values.toList());
+      await tester.pumpAndSettle();
+      expect(readsDuringRefresh, [a, b]);
+      expect(projects.detailReads, [a, b]);
+      expect(projects.files[a], isEmpty);
+      expect(
+          tester
+              .widget<LearningSpaceHomeWorkspace>(
+                  find.byType(LearningSpaceHomeWorkspace))
+              .projectId,
+          b);
+    });
 
     testWidgets(
         'desktop navigates to the last space and keeps the library on a later failure',

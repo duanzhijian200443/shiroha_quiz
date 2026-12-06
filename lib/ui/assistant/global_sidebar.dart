@@ -69,42 +69,6 @@ class GlobalSidebar extends StatelessWidget {
     }
   }
 
-  Future<void> _confirmDeleteSpace(
-    BuildContext context,
-    LearningSpaceSummary space,
-  ) async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('删除学习空间？'),
-        content: Text(
-          '将删除学习空间「${space.displayName}」。\n\n'
-          '• 空间内的文件和题库仅解除关联，不会被删除；\n'
-          '• 空间内的对话将保留为历史记录（因原空间删除变为不可用状态），之后仍可移动到全局或其他学习空间；\n'
-          '• 此操作无法撤销。',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text('删除'),
-          ),
-        ],
-      ),
-    );
-    if (confirmed == true) {
-      final success = await controller.delete(space.projectId);
-      if (success) {
-        await conversationController.refreshAfterProjectDeleted(
-          space.projectId,
-        );
-      }
-    }
-  }
-
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
@@ -218,7 +182,7 @@ class GlobalSidebar extends StatelessWidget {
                   ),
               const Divider(height: 28),
               const _SidebarLabel('学习空间'),
-              if (controller.isLoadingList)
+              if (controller.isLoadingList && controller.spaces.isEmpty)
                 const Center(child: CircularProgressIndicator())
               else if (controller.spaces.isEmpty)
                 const ListTile(
@@ -238,52 +202,11 @@ class GlobalSidebar extends StatelessWidget {
                       '${space.bankCount} 个题库 · ${space.fileCount} 个文件',
                       style: TextStyle(color: colors.onSurfaceVariant),
                     ),
-                    trailing: PopupMenuButton<String>(
-                      key: ValueKey<String>('u1-space-menu-${space.projectId}'),
-                      tooltip: '更多操作',
-                      icon: const Icon(Icons.more_horiz_rounded),
-                      onSelected: (action) {
-                        if (action == 'home') {
-                          onOpenSpaceHome(space.projectId);
-                        } else if (action == 'delete') {
-                          _confirmDeleteSpace(context, space);
-                        }
-                      },
-                      itemBuilder: (context) => [
-                        PopupMenuItem<String>(
-                          key: ValueKey<String>(
-                            'u1-ux01-space-home-${space.projectId}',
-                          ),
-                          value: 'home',
-                          child: const Row(
-                            children: [
-                              Icon(Icons.home_outlined, size: 18),
-                              SizedBox(width: 8),
-                              Text('进入主页'),
-                            ],
-                          ),
-                        ),
-                        PopupMenuItem<String>(
-                          key: ValueKey<String>(
-                            'u1-space-delete-${space.projectId}',
-                          ),
-                          value: 'delete',
-                          child: const Row(
-                            children: [
-                              Icon(
-                                Icons.delete_outline_rounded,
-                                size: 18,
-                                color: Colors.red,
-                              ),
-                              SizedBox(width: 8),
-                              Text(
-                                '删除学习空间',
-                                style: TextStyle(color: Colors.red),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ],
+                    trailing: _LearningSpaceMenu(
+                      space: space,
+                      controller: controller,
+                      conversationController: conversationController,
+                      onHome: onOpenSpaceHome,
                     ),
                     onExpansionChanged: (expanded) {
                       if (expanded) {
@@ -396,6 +319,140 @@ class GlobalSidebar extends StatelessWidget {
       trailing: const Icon(Icons.chevron_right_rounded, size: 20),
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
       onTap: onTap,
+    );
+  }
+}
+
+class _LearningSpaceMenu extends StatefulWidget {
+  const _LearningSpaceMenu({
+    required this.space,
+    required this.controller,
+    required this.conversationController,
+    required this.onHome,
+  });
+
+  final LearningSpaceSummary space;
+  final LearningSpacesController controller;
+  final ConversationController conversationController;
+  final ValueChanged<String> onHome;
+
+  @override
+  State<_LearningSpaceMenu> createState() => _LearningSpaceMenuState();
+}
+
+class _LearningSpaceMenuState extends State<_LearningSpaceMenu> {
+  VoidCallback? _releaseMenu;
+
+  void _dismissMenu() {
+    _releaseMenu?.call();
+    _releaseMenu = null;
+  }
+
+  @override
+  void dispose() {
+    _dismissMenu();
+    super.dispose();
+  }
+
+  Future<void> _confirmDeleteSpace(VoidCallback release) async {
+    final space = widget.space;
+    final controller = widget.controller;
+    final conversations = widget.conversationController;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('删除学习空间？'),
+        content: Text(
+          '将删除学习空间「${space.displayName}」。\n\n'
+          '• 空间内的文件和题库仅解除关联，不会被删除；\n'
+          '• 空间内的对话将保留为历史记录（因原空间删除变为不可用状态），之后仍可移动到全局或其他学习空间；\n'
+          '• 此操作无法撤销。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('删除'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true) {
+      // An unrelated deletion may continue refreshing after the dialog closes.
+      if (controller.selectedProjectId != space.projectId) release();
+      final success = await controller.delete(space.projectId);
+      release();
+      if (success) {
+        await conversations.refreshAfterProjectDeleted(
+          space.projectId,
+        );
+      }
+    }
+  }
+
+  Future<void> _select(String action) async {
+    final release = _releaseMenu;
+    _releaseMenu = null;
+    if (release == null) return;
+    try {
+      if (action == 'home') {
+        widget.onHome(widget.space.projectId);
+      } else if (action == 'delete') {
+        await _confirmDeleteSpace(release);
+      }
+    } finally {
+      release();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final id = widget.space.projectId;
+    return PopupMenuButton<String>(
+      key: ValueKey<String>('u1-space-menu-$id'),
+      tooltip: '更多操作',
+      icon: const Icon(Icons.more_horiz_rounded),
+      onOpened: () => _releaseMenu = widget.controller.holdSpaceAction(),
+      onCanceled: _dismissMenu,
+      onSelected: _select,
+      itemBuilder: (context) => [
+        PopupMenuItem<String>(
+          key: ValueKey<String>(
+            'u1-ux01-space-home-$id',
+          ),
+          value: 'home',
+          child: const Row(
+            children: [
+              Icon(Icons.home_outlined, size: 18),
+              SizedBox(width: 8),
+              Text('进入主页'),
+            ],
+          ),
+        ),
+        PopupMenuItem<String>(
+          key: ValueKey<String>(
+            'u1-space-delete-$id',
+          ),
+          value: 'delete',
+          child: const Row(
+            children: [
+              Icon(
+                Icons.delete_outline_rounded,
+                size: 18,
+                color: Colors.red,
+              ),
+              SizedBox(width: 8),
+              Text(
+                '删除学习空间',
+                style: TextStyle(color: Colors.red),
+              ),
+            ],
+          ),
+        ),
+      ],
     );
   }
 }

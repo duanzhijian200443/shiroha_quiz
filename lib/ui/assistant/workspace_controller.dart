@@ -34,6 +34,7 @@ class LearningSpacesController extends ChangeNotifier {
   int _selection = 0;
   int _detailRequest = 0;
   int _navigation = 0;
+  Completer<void>? _spaceAction;
   int? _loadingNavigation;
   String? _loadingProjectId;
   String? _settledProjectId;
@@ -50,10 +51,29 @@ class LearningSpacesController extends ChangeNotifier {
 
   McpWorkspaceProjection get mcpProjection => facade.mcpProjection;
 
+  bool get hasSpaceAction => _spaceAction != null;
+
+  /// Holds the current entry while its space menu or confirmation owns input.
+  /// The callback releases only that menu, even if another opened meanwhile.
+  VoidCallback holdSpaceAction() {
+    _finishSpaceAction();
+    final action = _spaceAction = Completer<void>();
+    return () {
+      if (identical(_spaceAction, action)) _finishSpaceAction();
+    };
+  }
+
+  void _finishSpaceAction() {
+    final action = _spaceAction;
+    _spaceAction = null;
+    action?.complete();
+  }
+
   /// A new destination also abandons a detail read started by the old entry.
   /// The last settled home remains available if its workspace is still visible.
   int beginNavigation() {
     final intent = ++_navigation;
+    _finishSpaceAction();
     if (_loadingNavigation != null) {
       ++_selection;
       ++_detailRequest;
@@ -114,7 +134,16 @@ class LearningSpacesController extends ChangeNotifier {
     }
     final selection = ++_selection;
     await _readDetail(projectId, navigation: navigation);
-    return !_disposed && selection == _selection;
+    while (navigation != null &&
+        ownsNavigation(navigation) &&
+        selection == _selection) {
+      final action = _spaceAction;
+      if (action == null) break;
+      await action.future;
+    }
+    return !_disposed &&
+        selection == _selection &&
+        (navigation == null || ownsNavigation(navigation));
   }
 
   Future<void> _readDetail(String projectId, {int? navigation}) async {
@@ -249,6 +278,7 @@ class LearningSpacesController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _finishSpaceAction();
     super.dispose();
   }
 }
