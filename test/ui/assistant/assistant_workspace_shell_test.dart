@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
@@ -251,6 +252,13 @@ final class _CountingFileLibraryController extends FileLibraryController {
   _CountingFileLibraryController(super.facade);
 
   int visibleReads = 0;
+  int notifications = 0;
+
+  @override
+  void notifyListeners() {
+    ++notifications;
+    super.notifyListeners();
+  }
 
   @override
   List<LibraryFileSummary> get visibleFiles {
@@ -264,6 +272,7 @@ final class _Files with InMemoryRecentLibraryFiles {
   Completer<void>? listGate;
   _PendingRead<LibraryFile?>? pendingFile;
   int allReads = 0;
+  int detailReads = 0;
   final Map<String, LibraryFile> values = <String, LibraryFile>{};
 
   @override
@@ -281,6 +290,7 @@ final class _Files with InMemoryRecentLibraryFiles {
 
   @override
   Future<LibraryFile?> findById(String fileId) async {
+    ++detailReads;
     if (pendingFile case final pending?) return pending.read();
     if (failReads) throw StateError('file read failure');
     return values[fileId];
@@ -290,21 +300,48 @@ final class _Files with InMemoryRecentLibraryFiles {
   Future<void> save(LibraryFile file) async => values[file.fileId] = file;
 }
 
+final class _FileWrites {
+  int calls = 0;
+  _PendingRead<void>? next;
+
+  Future<void> record() async {
+    ++calls;
+    final pending = next;
+    next = null;
+    if (pending != null) await pending.read();
+  }
+}
+
 final class _Ingestion implements FileIngestionPort {
+  _Ingestion(this.files, this.writes);
+
+  final _Files files;
+  final _FileWrites? writes;
+
   @override
   Future<LibraryFile> ingest({
     required String externalPath,
     required String displayName,
     String? mimeType,
-  }) {
-    throw UnimplementedError();
+  }) async {
+    await writes?.record();
+    return files.values['file-picked'] = LibraryFile(
+      fileId: 'file-picked',
+      displayName: displayName,
+      mimeType: mimeType!,
+      sizeBytes: 3,
+      sha256: _sha,
+      storageKey: 'library/file-picked',
+      createdAt: DateTime.utc(2026),
+    );
   }
 }
 
 final class _Deletion implements LibraryFileDeletionPort {
-  _Deletion(this.files);
+  _Deletion(this.files, {this.writes});
 
   final _Files files;
+  final _FileWrites? writes;
   int calls = 0;
   bool fail = false;
   bool orphan = false;
@@ -313,6 +350,7 @@ final class _Deletion implements LibraryFileDeletionPort {
   @override
   Future<LibraryFileDeletionResult> deleteLibraryFile(String fileId) async {
     calls++;
+    await writes?.record();
     final pendingRelease = release;
     if (pendingRelease != null) await pendingRelease.future;
     if (fail) throw StateError('synthetic delete failure');
@@ -330,9 +368,11 @@ final class _Deletion implements LibraryFileDeletionPort {
 }
 
 final class _Folders extends Fake implements LibraryFolderRepositoryPort {
-  _Folders(this.files);
+  _Folders(this.files, {this.writes});
 
   final _Files files;
+  final _FileWrites? writes;
+  int listReads = 0;
   final Map<String, LibraryFolder> values = <String, LibraryFolder>{};
   final Map<String, String> memberships = <String, String>{};
   _PendingListRead<LibraryFolder>? pendingFolders;
@@ -341,11 +381,13 @@ final class _Folders extends Fake implements LibraryFolderRepositoryPort {
 
   @override
   Future<void> createFolder(LibraryFolder folder) async {
+    await writes?.record();
     values[folder.folderId] = folder;
   }
 
   @override
   Future<List<LibraryFolder>> listFolders() async {
+    ++listReads;
     if (pendingFolders case final pending?) return pending.read();
     return values.values.toList();
   }
@@ -358,6 +400,7 @@ final class _Folders extends Fake implements LibraryFolderRepositoryPort {
     required String folderId,
     required String displayName,
   }) async {
+    await writes?.record();
     final old = values[folderId]!;
     return values[folderId] = LibraryFolder(
       folderId: folderId,
@@ -368,6 +411,7 @@ final class _Folders extends Fake implements LibraryFolderRepositoryPort {
 
   @override
   Future<void> deleteFolder(String folderId) async {
+    await writes?.record();
     values.remove(folderId);
     memberships.removeWhere((_, value) => value == folderId);
   }
@@ -383,11 +427,13 @@ final class _Folders extends Fake implements LibraryFolderRepositoryPort {
     required String fileId,
     required String folderId,
   }) async {
+    await writes?.record();
     memberships[fileId] = folderId;
   }
 
   @override
   Future<void> removeFileFromFolder(String fileId) async {
+    await writes?.record();
     memberships.remove(fileId);
   }
 
@@ -407,6 +453,9 @@ final class _Folders extends Fake implements LibraryFolderRepositoryPort {
 }
 
 final class _Projects extends Fake implements ProjectRepository {
+  _Projects({this.fileWrites});
+
+  final _FileWrites? fileWrites;
   bool failReads = false;
   _PendingListRead<Project>? pendingProjects;
   Completer<void>? detachGate;
@@ -481,6 +530,7 @@ final class _Projects extends Fake implements ProjectRepository {
     required String projectId,
     required String fileId,
   }) async {
+    await fileWrites?.record();
     if (!projects.containsKey(projectId)) {
       throw const ProjectRepositoryException(
           ProjectRepositoryFailure.projectNotFound);
@@ -497,6 +547,7 @@ final class _Projects extends Fake implements ProjectRepository {
     required String projectId,
     required String fileId,
   }) async {
+    await fileWrites?.record();
     await detachGate?.future;
     files[projectId]?.remove(fileId);
   }
@@ -567,6 +618,7 @@ U1WorkspaceFacade _facade({
   _Projects? projects,
   _Folders? folders,
   LibraryFileDeletionPort? deletion,
+  _FileWrites? ingestionWrites,
 }) {
   final resolvedFiles = files ?? _Files();
   resolvedFiles.values['file-notes'] = LibraryFile(
@@ -600,7 +652,7 @@ U1WorkspaceFacade _facade({
       projectIdFactory: () => 'project-created',
     ),
     fileRepository: resolvedFiles,
-    fileIngestion: _Ingestion(),
+    fileIngestion: _Ingestion(resolvedFiles, ingestionWrites),
     folderService: LibraryFolderService(
       repository: resolvedFolders,
       folderIdFactory: () => 'folder-created',
@@ -2058,6 +2110,422 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  group('File Library write ownership', () {
+    const file = 'file-notes';
+    const papers = 'folder-papers';
+    const archive = 'folder-archive';
+    const space = 'project-deep';
+    const otherSpace = 'project-other';
+    late _Files files;
+    late _Folders folders;
+    late _Projects projects;
+    late _FileWrites writes;
+    late U1WorkspaceFacade facade;
+
+    setUp(() {
+      writes = _FileWrites();
+      files = _Files();
+      folders = _Folders(files, writes: writes);
+      projects = _Projects(fileWrites: writes);
+      facade = _facade(
+        files: files,
+        folders: folders,
+        projects: projects,
+        ingestionWrites: writes,
+        deletion: _Deletion(files, writes: writes),
+      );
+      folders.values[archive] = LibraryFolder(
+        folderId: archive,
+        displayName: '归档',
+        createdAt: DateTime.utc(2026),
+      );
+      projects.projects[otherSpace] = Project(
+        projectId: otherSpace,
+        displayName: '第二空间',
+        createdAt: DateTime.utc(2026),
+      );
+    });
+
+    // Every list refresh starts at listFolders; every file detail starts at findById.
+    Object reads() => (folders.listReads, files.detailReads);
+
+    group('controller', () {
+      late _CountingFileLibraryController library;
+      late bool disposed;
+      setUp(() async {
+        disposed = false;
+        library = _CountingFileLibraryController(facade);
+        await library.selectFolder(papers);
+        await library.select(file);
+      });
+      void disposeOwner() {
+        library.dispose();
+        disposed = true;
+      }
+
+      tearDown(() {
+        if (!disposed) disposeOwner();
+      });
+
+      Object projection() => (
+            library.view,
+            library.selectedFolderId,
+            library.currentSelection,
+            library.selectedDetail,
+            library.artifactState,
+            library.lastDeletionResult,
+            library.errorMessage,
+            library.detailErrorMessage,
+            library.listErrorMessage,
+            library.folders,
+            library.files,
+            library.spaces,
+            library.notifications,
+          );
+
+      Future<Object?> relate(String target, {required bool attach}) async {
+        await library.setProjectRelation(
+            fileId: file, projectId: target, attached: attach);
+        return null;
+      }
+
+      final cases =
+          <(String, Future<Object?> Function(), Object?, bool Function())>[
+        (
+          'create folder',
+          () async => (await library.createFolder('新增'))?.displayName,
+          '新增',
+          () => folders.values['folder-created']?.displayName == '新增'
+        ),
+        (
+          'rename folder',
+          () => library.renameFolder(papers, '改名'),
+          true,
+          () => folders.values[papers]?.displayName == '改名'
+        ),
+        (
+          'delete selected folder',
+          () => library.deleteFolder(papers),
+          true,
+          () => !folders.values.containsKey(papers)
+        ),
+        (
+          'move into folder',
+          () => library.moveFile(fileId: file, folderId: archive),
+          true,
+          () => folders.memberships[file] == archive
+        ),
+        (
+          'remove from folder',
+          () => library.moveFile(fileId: file),
+          true,
+          () => !folders.memberships.containsKey(file)
+        ),
+        (
+          'ingest',
+          () => library.ingest(
+              externalPath: 'picked.txt', displayName: 'picked.txt'),
+          true,
+          () => files.values['file-picked']?.displayName == 'picked.txt'
+        ),
+        (
+          'permanently delete',
+          () => library.deleteFile(file),
+          true,
+          () => !files.values.containsKey(file)
+        ),
+        (
+          'attach to space',
+          () => relate(otherSpace, attach: true),
+          null,
+          () => projects.files[otherSpace]?.contains(file) == true
+        ),
+        (
+          'detach from space',
+          () => relate(space, attach: false),
+          null,
+          () => !projects.files[space]!.contains(file)
+        ),
+      ];
+      for (final (name, start, success, committed) in cases) {
+        final failure = success == true ? false : null;
+        for (final fails in [false, true]) {
+          test('$name settles after disposal (failure=$fails)', () async {
+            final gate = writes.next = _PendingRead<void>();
+            final result = start();
+            await gate.started.future;
+            expect(committed(), isFalse);
+            final previous = projection();
+            final previousReads = reads();
+            disposeOwner();
+            if (fails) {
+              gate.result.completeError(StateError('synthetic write failure'));
+            } else {
+              gate.result.complete();
+            }
+            expect(await result, fails ? failure : success);
+            // Also let any uncaught error on a secondary Future reach the test zone.
+            await Future<void>.delayed(Duration.zero);
+            expect(committed(), !fails);
+            expect(await start(), failure);
+            expect(writes.calls, 1);
+            expect(library.isFileDeletionPending(file), isFalse);
+            expect(projection(), previous);
+            expect(reads(), previousReads);
+          });
+        }
+
+        test('$name reports a live failure and retries', () async {
+          final gate = writes.next = _PendingRead<void>();
+          final result = start();
+          await gate.started.future;
+          gate.result.completeError(StateError('synthetic write failure'));
+          expect(await result, failure);
+          expect(library.errorMessage, isNotEmpty);
+          expect(library.errorMessage, isNot(contains('synthetic')));
+          expect(committed(), isFalse);
+          expect(await start(), success);
+          expect(committed(), isTrue);
+          expect(writes.calls, 2);
+          expect(library.errorMessage, isNull);
+        });
+      }
+
+      for (final move in [false, true]) {
+        for (final fails in [false, true]) {
+          test(
+              'in-flight detail refresh settles after disposal (move=$move, failure=$fails)',
+              () async {
+            final detail = files.pendingFile = _PendingRead<LibraryFile?>();
+            final result = move
+                ? library.moveFile(fileId: file)
+                : relate(space, attach: false);
+            await detail.started.future;
+            expect(writes.calls, 1);
+            expect(
+                move
+                    ? folders.memberships.containsKey(file)
+                    : projects.files[space]!.contains(file),
+                isFalse);
+            final previous = projection();
+            final previousReads = reads();
+            disposeOwner();
+            if (fails) {
+              detail.result
+                  .completeError(StateError('synthetic detail failure'));
+            } else {
+              detail.result.complete(files.values[file]);
+            }
+            expect(await result, move ? !fails : null);
+            expect(projection(), previous);
+            expect(reads(), previousReads);
+          });
+        }
+      }
+    });
+
+    Finder key(String id) => find.byKey(ValueKey(id));
+
+    FileLibraryController currentLibrary(WidgetTester tester) => tester
+        .widget<FileLibraryWorkspace>(find.byType(FileLibraryWorkspace))
+        .controller;
+
+    Future<ValueNotifier<bool>> openShellLibrary(WidgetTester tester) async {
+      await tester.binding.setSurfaceSize(const Size(1300, 900));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final showShell = ValueNotifier(true);
+      addTearDown(showShell.dispose);
+      await tester.pumpWidget(MaterialApp(
+        theme: AppTheme.lightTheme,
+        home: ValueListenableBuilder<bool>(
+          valueListenable: showShell,
+          builder: (_, visible, child) =>
+              visible ? child! : const SizedBox.shrink(),
+          child: AssistantWorkspaceShell(
+            facade: facade,
+            conversationService: _conversationService(),
+            agentSettingsService: _agentSettingsService(),
+            startAgentTurn: _failedAgentTurn,
+          ),
+        ),
+      ));
+      await tester.pumpAndSettle();
+      await tester.tap(key('u1-ux01-open-file-library'));
+      await tester.pumpAndSettle();
+      return showShell;
+    }
+
+    for (final dispose in [false, true]) {
+      testWidgets(
+          'picker returns after workspace unmount (owner disposed=$dispose)',
+          (tester) async {
+        final library = FileLibraryController(facade);
+        final picker = _PendingRead<FilePickerResult?>();
+        await tester.pumpWidget(MaterialApp(
+            home: FileLibraryWorkspace(
+          controller: library,
+          pickFile: picker.read,
+        )));
+        await tester.tap(key('u1-library-add-menu'));
+        await tester.pumpAndSettle();
+        await tester.tap(key('u1-add-library-file'));
+        await tester.pumpAndSettle();
+        expect(picker.started.isCompleted, isTrue);
+        await tester.pumpWidget(const SizedBox.shrink());
+        final before = reads();
+        if (dispose) library.dispose();
+        picker.result.complete(FilePickerResult([
+          PlatformFile(path: 'picked.txt', name: 'picked.txt', size: 3),
+        ]));
+        await tester.pumpAndSettle();
+        expect(writes.calls, dispose ? 0 : 1);
+        expect(files.values.containsKey('file-picked'), !dispose);
+        if (dispose) {
+          expect(reads(), before);
+        } else {
+          expect(library.files.any((item) => item.fileId == 'file-picked'),
+              isTrue);
+          library.dispose();
+        }
+        expect(tester.takeException(), isNull);
+      });
+
+      testWidgets(
+          'submitted folder creation outlives its workspace (shell disposed=$dispose)',
+          (tester) async {
+        final showShell = await openShellLibrary(tester);
+        final library = currentLibrary(tester);
+        final gate = writes.next = _PendingRead<void>();
+        await tester.tap(key('u1-library-add-menu'));
+        await tester.pumpAndSettle();
+        await tester.tap(key('f0-1-create-folder'));
+        await tester.pumpAndSettle();
+        await tester.enterText(key('f0-1-folder-name-input'), '新增');
+        await tester.tap(key('f0-1-folder-name-save'));
+        await tester.pumpAndSettle();
+        expect(gate.started.isCompleted, isTrue);
+        if (dispose) {
+          showShell.value = false;
+          await tester.pumpAndSettle();
+          expect(library.isDisposed, isTrue);
+        } else {
+          await tester.tap(key('u1-workspace-return-assistant'));
+          await tester.pumpAndSettle();
+          expect(find.byType(AssistantScreen), findsOneWidget);
+        }
+        final before = folders.listReads;
+        gate.result.complete();
+        await tester.pumpAndSettle();
+        expect(writes.calls, 1);
+        expect(folders.values['folder-created']?.displayName, '新增');
+        expect(folders.listReads, before + (dispose ? 0 : 1));
+        expect(library.folders.any((item) => item.folderId == 'folder-created'),
+            !dispose);
+        if (!dispose) {
+          await tester.tap(key('u1-ux01-open-file-library'));
+          await tester.pumpAndSettle();
+          expect(find.text('新增'), findsOneWidget);
+        }
+        expect(tester.takeException(), isNull);
+      });
+    }
+
+    for (final fails in [false, true]) {
+      testWidgets(
+          'mounted detail drops the disposed owner\'s delete result (failure=$fails)',
+          (tester) async {
+        final showShell = await openShellLibrary(tester);
+        final library = currentLibrary(tester);
+        await tester.tap(key('u1-ux01-file-file-notes'));
+        await tester.pumpAndSettle();
+        final gate = writes.next = _PendingRead<void>();
+        final delete = key('dm-d5-delete-library-file');
+        await tester.ensureVisible(delete);
+        await tester.tap(delete);
+        await tester.pumpAndSettle();
+        await tester.tap(key('dm-d5-confirm-delete-library-file'));
+        await tester.pumpAndSettle();
+        expect(gate.started.isCompleted, isTrue);
+
+        showShell.value = false;
+        await tester.pumpAndSettle();
+        expect(library.isDisposed, isTrue);
+        expect(find.text('文件详情'), findsOneWidget);
+        final before = reads();
+        if (fails) {
+          gate.result.completeError(StateError('late delete'));
+        } else {
+          gate.result.complete();
+        }
+        await tester.pumpAndSettle();
+        expect(writes.calls, 1);
+        expect(files.values.containsKey(file), fails);
+        expect(reads(), before);
+        expect(find.text('文件详情'), findsOneWidget);
+        expect(find.byType(SnackBar), findsNothing);
+        expect(tester.takeException(), isNull);
+      });
+    }
+
+    testWidgets(
+        'Profile library owns writes across a detail pop until the library route pops',
+        (tester) async {
+      final ports = _UnusedMainPorts();
+      await tester.binding.setSurfaceSize(const Size(1000, 900));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(MaterialApp(
+        theme: AppTheme.lightTheme,
+        home: activityWidgetDependencies(
+            exam: ports,
+            child: MainScreen(
+              u1WorkspaceFacade: facade,
+              conversationService: _conversationService(),
+              agentSettingsService: _agentSettingsService(),
+              startAgentTurn: _failedAgentTurn,
+              appearanceSettings: AppearanceSettingsService(ports),
+              profileStudyStatsQuery: ProfileStudyStatsQuery(() async => {}),
+            )),
+      ));
+      await tester.pumpAndSettle();
+      await tester.tap(find.descendant(
+          of: find.byType(BottomNavigationBar), matching: find.text('我的')));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(key('profile-file-library-row'));
+      await tester.tap(key('profile-file-library-row'));
+      await tester.pumpAndSettle();
+      final library = currentLibrary(tester);
+      await tester.tap(key('u1-ux01-file-file-notes'));
+      await tester.pumpAndSettle();
+      final unlink = writes.next = _PendingRead<void>();
+      final toggle = key('u1-file-space-$space');
+      await tester.ensureVisible(toggle);
+      await tester.tap(toggle);
+      await tester.pump();
+      expect(unlink.started.isCompleted, isTrue);
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      unlink.result.complete();
+      await tester.pumpAndSettle();
+      expect(library.selectedDetail!.relatedSpaces, isEmpty);
+      expect(projects.files[space], isEmpty);
+
+      final rename = writes.next = _PendingRead<void>();
+      final result = library.renameFolder(papers, '改名');
+      expect(rename.started.isCompleted, isTrue);
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      expect(find.byType(FileLibraryWorkspace), findsNothing);
+      final before = reads();
+      rename.result.completeError(StateError('late rename'));
+      await tester.pump();
+      expect(await result, isFalse);
+      expect(library.errorMessage, isNull);
+      expect(reads(), before);
+      expect(writes.calls, 2);
+      expect(tester.takeException(), isNull);
+    });
+  });
+
   group('File Library loads', () {
     late _Files files;
     late _Folders folders;
@@ -3152,6 +3620,7 @@ void main() {
     expect(controller.isFileDeletionPending('file-notes'), isTrue);
 
     final second = controller.deleteFile('file-notes');
+    expect(second, same(first));
     expect(deletion.calls, 1);
 
     deletion.release!.complete();

@@ -21,7 +21,7 @@ class FileLibraryWorkspace extends StatelessWidget {
   Future<void> _addFile(BuildContext context) async {
     final result = await (pickFile?.call() ??
         FilePicker.platform.pickFiles(allowMultiple: false));
-    if (result == null || result.files.isEmpty) return;
+    if (controller.isDisposed || result == null || result.files.isEmpty) return;
     final selected = result.files.single;
     final path = selected.path;
     if (path == null) {
@@ -32,7 +32,7 @@ class FileLibraryWorkspace extends StatelessWidget {
       externalPath: path,
       displayName: selected.name,
     );
-    if (context.mounted) {
+    if (context.mounted && !controller.isDisposed) {
       _feedback(
         context,
         success ? '文件已添加到“未分类”' : controller.errorMessage!,
@@ -1580,7 +1580,7 @@ Future<void> _createFolder(
   final name = await _folderNameDialog(context, title: '新建文件夹');
   if (name == null || !context.mounted) return;
   final created = await controller.createFolder(name);
-  if (!context.mounted) return;
+  if (!context.mounted || controller.isDisposed) return;
   if (created == null) {
     _feedback(context, controller.errorMessage!);
   } else {
@@ -1600,7 +1600,7 @@ Future<void> _renameFolder(
   );
   if (name == null || !context.mounted) return;
   final success = await controller.renameFolder(folder.folderId, name);
-  if (!context.mounted) return;
+  if (!context.mounted || controller.isDisposed) return;
   _feedback(context, success ? '文件夹已重命名' : controller.errorMessage!);
 }
 
@@ -1629,7 +1629,7 @@ Future<void> _deleteFolder(
   );
   if (confirmed != true || !context.mounted) return;
   final success = await controller.deleteFolder(folder.folderId);
-  if (!context.mounted) return;
+  if (!context.mounted || controller.isDisposed) return;
   _feedback(context, success ? '文件夹已删除' : controller.errorMessage!);
 }
 
@@ -1664,7 +1664,7 @@ Future<void> _deleteLibraryFile(
   if (confirmed != true || !context.mounted) return;
 
   final success = await controller.deleteFile(fileId);
-  if (!context.mounted) return;
+  if (!context.mounted || controller.isDisposed) return;
   if (!success) {
     _feedback(context, controller.errorMessage!);
     return;
@@ -1716,6 +1716,6 @@ Future<void> _moveFile(
     fileId: fileId,
     folderId: folderId.isEmpty ? null : folderId,
   );
-  if (!context.mounted) return;
+  if (!context.mounted || controller.isDisposed) return;
   _feedback(context, success ? '文件分类已更新' : controller.errorMessage!);
 }
