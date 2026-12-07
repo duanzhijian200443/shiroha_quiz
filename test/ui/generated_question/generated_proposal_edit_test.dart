@@ -11,6 +11,7 @@ import 'package:shiroha_quiz/domain/source/source_ref.dart';
 import 'package:shiroha_quiz/ui/generated_question/generated_proposal_controllers.dart';
 import 'package:shiroha_quiz/ui/generated_question/generated_proposal_review_screen.dart';
 import 'package:shiroha_quiz/ui/theme/app_theme.dart';
+import 'generated_review_read_cases.dart';
 import 'generated_ui_test_support.dart';
 
 class _DelayedOwner implements GeneratedLocalIdentityPort {
@@ -34,6 +35,7 @@ void main() {
     await h.open();
   });
   tearDown(() async => h.close());
+  registerGeneratedReviewReadCases(() => h);
   test(
       'closing Controller during identity load cannot publish or retain a session',
       () async {

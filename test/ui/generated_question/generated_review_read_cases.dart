@@ -1,0 +1,343 @@
+import 'package:flutter_test/flutter_test.dart';
+import 'package:shiroha_quiz/data/repositories/generated_proposal_reader.dart';
+import 'package:shiroha_quiz/domain/generated_question/generated_question_contract.dart';
+import 'package:shiroha_quiz/ui/generated_question/generated_proposal_controllers.dart';
+// ignore: depend_on_referenced_packages
+import 'package:sqflite_common/sqflite_logger.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+
+import 'generated_ui_test_support.dart';
+
+typedef _Read = ({String sql, DatabaseExecutor client});
+
+GeneratedProposalReviewController _review(
+    GeneratedUiHarness h, GeneratedQuestionProposal proposal) {
+  final controller = GeneratedProposalReviewController(
+      proposalId: proposal.proposalId,
+      factory: h.authority,
+      service: h.storage.service);
+  addTearDown(() {
+    if (!controller.disposed) controller.dispose();
+  });
+  return controller;
+}
+
+Future<List<_Read>> _observeSelects(GeneratedUiHarness h,
+    {void Function(String sql)? onSelect}) async {
+  final reads = <_Read>[];
+  var observing = false;
+  final previous = databaseFactory;
+  addTearDown(() => databaseFactoryOrNull = previous);
+  // ignore: experimental_member_use
+  databaseFactoryOrNull = SqfliteDatabaseFactoryLogger(previous,
+      options: SqfliteLoggerOptions(log: (event) {
+    if (observing &&
+        event is SqfliteLoggerSqlEvent<List<Map<String, Object?>>> &&
+        event.sql.trimLeft().startsWith('SELECT')) {
+      reads.add((sql: event.sql, client: event.client));
+      onSelect?.call(event.sql);
+    }
+  }));
+  await h.storage.reopen();
+  observing = true;
+  return reads;
+}
+
+void registerGeneratedReviewReadCases(GeneratedUiHarness Function() harness) {
+  test('50 uncited items load and refresh through the real Review controller',
+      () async {
+    final h = harness();
+    final p = await h.stage(items: [
+      for (var i = 0; i < 50; i++)
+        candidate(key: 'item-$i', stem: 'Synthetic item $i')
+    ]);
+    final controller = _review(h, p);
+    final reads = await _observeSelects(h);
+
+    void checkRead() {
+      expect(controller.lastError, isNull);
+      expect(controller.evidence.keys, p.items.map((item) => item.itemId));
+      expect(controller.evidence.values, everyElement(isEmpty));
+      final identityTransactions = reads
+          .where((r) => r.sql.contains(' FROM app_settings '))
+          .map((r) => r.client)
+          .toSet();
+      final proposalReads = reads
+          .where((r) =>
+              !identityTransactions.contains(r.client) &&
+              r.sql.contains(' FROM generated_question_'))
+          .toList();
+      for (final table in generatedProposalTableNames) {
+        expect(
+            proposalReads.where((r) => r.sql.contains(' FROM $table WHERE ')),
+            hasLength(1),
+            reason: table);
+      }
+      expect(proposalReads, hasLength(5));
+      expect(proposalReads.map((r) => r.client).toSet().single,
+          isA<Transaction>());
+      expect(
+          reads.where((r) =>
+              r.sql.contains(' FROM library_files ') ||
+              r.sql.contains(' FROM parsed_artifacts ')),
+          isEmpty);
+    }
+
+    await controller.load();
+    checkRead();
+    reads.clear();
+    await controller.refreshEvidence();
+    checkRead();
+    expect(reads, hasLength(5));
+  });
+
+  test(
+      'closing the Review during catalog load releases neither snapshot nor catalog',
+      () async {
+    final h = harness();
+    final p = await h.stage();
+    final controller = _review(h, p);
+    await _observeSelects(h, onSelect: (sql) {
+      if (!controller.disposed && sql.contains(' FROM project_banks ')) {
+        controller.dispose();
+      }
+    });
+    await controller.load();
+    expect(controller.disposed, isTrue);
+    expect(controller.session!.isCurrent, isFalse);
+    expect(controller.proposal, isNull);
+    expect(controller.evidence, isEmpty);
+    expect(controller.targets, isEmpty);
+  });
+
+  test(
+      'ordered item sources share the Proposal transaction and refresh keeps local edits',
+      () async {
+    final h = harness();
+    final sources = [
+      ...await h.addSource(),
+      ...await h.addSource(
+          file: 'second',
+          key: 'other',
+          source: '22222222-2222-4222-8222-222222222222')
+    ];
+    final db = h.storage.db;
+    await db.insert('projects',
+        {'project_id': 'project', 'display_name': 'Space', 'created_at': 0});
+    await db.insert(
+        'project_banks', {'project_id': 'project', 'bank_name': 'bank'});
+    for (final source in sources) {
+      await db.insert(
+          'project_files', {'project_id': 'project', 'file_id': source.fileId});
+    }
+    h.storage.target = GeneratedTarget(
+        bankName: 'bank',
+        folderName: 'folder',
+        projectId: 'project',
+        projectBankNames: ['bank']);
+    final p = await h.stage(items: [
+      candidate(key: 'z', evidence: ['other', 'evidence']),
+      candidate(key: 'a', stem: 'Uncited'),
+      candidate(key: 'b', stem: 'Cited', evidence: ['evidence']),
+    ], evidence: sources);
+    final controller = _review(h, p);
+    final reads = await _observeSelects(h);
+    await controller.load();
+    expect(controller.lastError, isNull);
+    controller.edit({
+      'field': 'stem',
+      'itemId': p.items.first.itemId,
+      'value': [
+        {'type': 'text', 'text': 'Unsaved'}
+      ]
+    });
+    final loaded = controller.proposal, edited = controller.workingItems;
+    final operations = controller.localPendingOperations;
+    await h.storage.db
+        .delete('project_files', where: 'file_id=?', whereArgs: ['second']);
+    await h.storage.db.update('parsed_artifacts', {'revision': 2},
+        where: 'file_id=?', whereArgs: ['source-file']);
+    reads.clear();
+    await controller.refreshEvidence();
+    expect(controller.lastError, isNull);
+    expect(controller.proposal, same(loaded));
+    expect(controller.workingItems, same(edited));
+    expect(controller.localPendingOperations, operations);
+    expect(controller.loadedReviewRevision, 0);
+    expect(controller.evidence.keys, p.items.map((item) => item.itemId));
+    expect(
+        controller.evidence.values.map((states) => [
+              for (final state in states.cast<Map>())
+                (state['evidenceKey'], state['status'])
+            ]),
+        [
+          [('other', 'unavailable'), ('evidence', 'stale')],
+          [],
+          [('evidence', 'stale')]
+        ]);
+    // Three cited references resolve file, artifact and Project membership each.
+    expect(reads, hasLength(5 + 9));
+    expect(reads.map((r) => r.client).toSet().single, isA<Transaction>());
+  });
+
+  test(
+      'refresh with a remotely rebound target retains the displayed target, sources and edits',
+      () async {
+    final h = harness();
+    final sources = await h.addSource();
+    final p = await h.stage(items: [
+      candidate(evidence: ['evidence'])
+    ], evidence: sources);
+    final db = h.storage.db;
+    await db.insert('projects',
+        {'project_id': 'project', 'display_name': 'Space', 'created_at': 0});
+    await db.insert(
+        'project_banks', {'project_id': 'project', 'bank_name': 'bank'});
+    final current = _review(h, p), other = _review(h, p);
+    await current.load();
+    await other.load();
+    final itemId = p.items.single.itemId;
+    final original = current.evidence;
+    expect((original[itemId]!.single as Map)['status'], 'authorized');
+    current.decide(itemId, GeneratedDecision.accepted);
+    final operations = current.localPendingOperations;
+    other.rebind(other.targets
+        .singleWhere((c) => c.target.projectId == 'project')
+        .target);
+    expect(await other.save(other.target!), isTrue);
+    await current.refreshEvidence();
+    expect(current.lastError, contains('其他窗口修改'));
+    expect(current.hasConflict, isTrue);
+    expect(current.loadedReviewRevision, 0);
+    expect(current.target!.projectId, isNull);
+    expect(current.workingItems.single.decision, GeneratedDecision.accepted);
+    expect(current.localPendingOperations, operations);
+    expect(current.evidence, same(original));
+    expect(await current.save(current.target!), isFalse);
+    expect(await current.prepareTerminal(), isNull);
+    await current.discardAndReload();
+    expect(current.target!.projectId, 'project');
+    expect(current.loadedReviewRevision, 1);
+    expect((current.evidence[itemId]!.single as Map)['status'], 'unavailable');
+  });
+
+  test('refresh detects another window committing the same Review revision',
+      () async {
+    final h = harness();
+    final p = await h.stage();
+    final current = _review(h, p), other = _review(h, p);
+    final id = p.items.single.itemId;
+    await other.load();
+    other.decide(id, GeneratedDecision.accepted);
+    expect(await other.save(other.target!), isTrue);
+    await current.load();
+    current.decide(id, GeneratedDecision.deferred);
+    final previous = current.evidence;
+    final preview = (await other.prepareTerminal())!;
+    await other.confirmTerminal(preview);
+    expect(other.receipt, isNotNull);
+    await other.refreshEvidence();
+    expect(other.lastError, isNull);
+    await current.refreshEvidence();
+    expect(current.hasConflict, isTrue);
+    expect(current.lastError, contains('其他终态'));
+    expect(current.loadedReviewRevision, preview.revision);
+    expect(current.evidence, same(previous));
+    expect(current.workingItems.single.decision, GeneratedDecision.deferred);
+    expect(current.hasPending, isTrue);
+  });
+
+  test('corrupt final working row releases no partial Review or source states',
+      () async {
+    final h = harness();
+    final p = await h
+        .stage(items: [candidate(), candidate(key: 'other', stem: 'Other')]);
+    final current = _review(h, p), fresh = _review(h, p);
+    await current.load();
+    final previous = current.evidence;
+    await h.storage.db.update(
+        'generated_question_review_state', {'working_json': '{}'},
+        where: 'proposal_id=? AND item_id=?',
+        whereArgs: [p.proposalId, p.items.last.itemId]);
+    await current.refreshEvidence();
+    expect(current.lastError, contains('无法安全读取'));
+    expect(current.evidence, same(previous));
+    await fresh.load();
+    expect(fresh.lastError, current.lastError);
+    expect(fresh.proposal, isNull);
+    expect(fresh.evidence, isEmpty);
+  });
+
+  test(
+      'target catalog keeps ordered complete snapshots for 20 banks and 10 projects',
+      () async {
+    final h = harness();
+    final db = h.storage.db;
+    String bankName(int i) => 'bank-${i.toString().padLeft(2, '0')}';
+    final banks = ['bank', for (var i = 1; i <= 19; i++) bankName(i)];
+    for (final bank in banks.skip(1).toList().reversed) {
+      if (bank != 'bank-01') {
+        await db
+            .insert('bank_folders', {'bank_name': bank, 'folder_name': 'f'});
+      }
+    }
+    for (final bank in ['bank-01', 'bank-02']) {
+      await db.insert('questions', {
+        'id': 'question-$bank',
+        'type': 0,
+        'content': 'Synthetic',
+        'standard_answer': 'Synthetic',
+        'created_at': 0,
+        'bank_name': bank,
+      });
+    }
+    for (var i = 9; i >= 0; i--) {
+      await db.insert('projects', {
+        'project_id': 'p$i',
+        'display_name': 'Space $i',
+        'created_at': 0,
+      });
+      for (final bank in [
+        'relation-only',
+        if (i < 9) 'bank-02',
+        if (i.isEven) 'bank-01'
+      ]) {
+        await db
+            .insert('project_banks', {'project_id': 'p$i', 'bank_name': bank});
+      }
+    }
+
+    final reads = await _observeSelects(h);
+    final choices = await h.fixtureSession.targets();
+    expect(reads, hasLength(4));
+    expect(reads.map((r) => r.client).toSet().single, isA<Transaction>());
+    expect(choices.map((c) => (c.target.bankName, c.target.projectId)), [
+      for (final bank in banks) ...[
+        (bank, null),
+        if (bank == 'bank-01')
+          for (var i = 0; i < 9; i += 2) (bank, 'p$i'),
+        if (bank == 'bank-02')
+          for (var i = 0; i < 9; i++) (bank, 'p$i'),
+      ]
+    ]);
+    for (final choice in choices) {
+      final target = choice.target;
+      expect(
+          target.folderName,
+          switch (target.bankName) {
+            'bank' => 'folder',
+            'bank-01' => null,
+            _ => 'f'
+          });
+      if (target.projectId == null) {
+        expect(choice.projectName, isNull);
+        expect(target.projectBankNames, isEmpty);
+      } else {
+        final i = int.parse(target.projectId!.substring(1));
+        expect(choice.projectName, 'Space $i');
+        expect(target.projectBankNames,
+            [if (i.isEven) 'bank-01', 'bank-02', 'relation-only']);
+      }
+    }
+  });
+}

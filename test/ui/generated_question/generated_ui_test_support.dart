@@ -36,22 +36,25 @@ class GeneratedUiHarness {
     await storage.close();
   }
 
-  Future<List<GeneratedEvidence>> addSource() async {
-    const source = '11111111-1111-4111-8111-111111111111';
+  Future<List<GeneratedEvidence>> addSource({
+    String file = 'source-file',
+    String source = '11111111-1111-4111-8111-111111111111',
+    String key = 'evidence',
+  }) async {
     String digest(String s) => List.filled(64, s).join();
     await storage.db.insert('library_files', {
-      'file_id': 'source-file',
+      'file_id': file,
       'display_name': 'Synthetic.txt',
       'mime_type': 'text/plain',
-      'storage_key': 'source-file/source',
+      'storage_key': '$file/source',
       'size_bytes': 0,
       'sha256': digest('a'),
       'created_at': 1000
     });
-    await storage.db.insert('parsed_artifact_heads',
-        {'file_id': 'source-file', 'last_revision': 1});
+    await storage.db
+        .insert('parsed_artifact_heads', {'file_id': file, 'last_revision': 1});
     await storage.db.insert('parsed_artifacts', {
-      'file_id': 'source-file',
+      'file_id': file,
       'artifact_id': source,
       'revision': 1,
       'source_sha256': digest('a'),
@@ -61,16 +64,16 @@ class GeneratedUiHarness {
       'parser_version': '1',
       'options_schema_version': 1,
       'payload_schema_version': 1,
-      'storage_key': 'artifact/source-file',
+      'storage_key': 'artifact/$file',
       'payload_sha256': digest('b'),
       'size_bytes': 0,
       'published_at': 1000
     });
     return [
       GeneratedEvidence(
-          evidenceKey: 'evidence',
+          evidenceKey: key,
           sourceRef: SourceRef.document(sourceId: source),
-          fileId: 'source-file',
+          fileId: file,
           artifactRevision: 1,
           artifactDigest: digest('b'))
     ];

@@ -305,6 +305,23 @@ void firstPartyStageApprovalCases(tls.TlsHarness Function() harness) {
       await tester.runAsync(f.close);
     });
 
+    test(
+        'confirmation rechecks the displayed folder before the next policy poll',
+        () async {
+      await f.open();
+      await f.start();
+      final request = f.view!.pending!;
+      await f.h.pairing.local.local.h.db.update(
+          'bank_folders', {'folder_name': 'moved'},
+          where: 'bank_name=?', whereArgs: ['bank']);
+      await f.view!.confirm(request);
+      expect((await f.result!)['error'], isNotNull);
+      await f.finish();
+      expect(f.handlers, 0);
+      expect(await f.count('generated_question_proposals'), 0);
+      await f.close();
+    });
+
     for (final mode in [
       'no-view',
       'wrong-target',

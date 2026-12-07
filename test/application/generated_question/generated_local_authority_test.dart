@@ -21,6 +21,9 @@ final class _DelayedIdentity implements GeneratedLocalIdentityPort {
 }
 
 final class _DelayedRead implements GeneratedLocalProposalReadPort {
+  _DelayedRead(this.repository);
+  final GeneratedLocalProposalReadPort repository;
+  final reviewRelease = Completer<void>();
   @override
   Future<List<GeneratedQuestionProposal>> completed(
           GeneratedLocalReadAuthority authority) =>
@@ -30,9 +33,14 @@ final class _DelayedRead implements GeneratedLocalProposalReadPort {
           GeneratedLocalReadAuthority authority) =>
       throw UnimplementedError();
   @override
-  Future<List<Object?>> evidenceState(String proposalId, String itemId,
-          GeneratedLocalReadAuthority authority) =>
-      throw UnimplementedError();
+  Future<GeneratedReviewSnapshot> readReview(
+      String proposalId, GeneratedLocalReadAuthority authority) async {
+    final review = await repository.readReview(proposalId, authority);
+    started.complete();
+    await reviewRelease.future;
+    return review;
+  }
+
   final started = Completer<void>();
   final result = Completer<List<GeneratedQuestionProposal>>();
   @override
@@ -153,7 +161,13 @@ void main() {
     ]) {
       await expectLater(
           session.read(id), failure(GeneratedFailure.proposalUnavailable));
+      await expectLater(session.readReview(id),
+          failure(GeneratedFailure.proposalUnavailable));
     }
+    await h.db.update('generated_question_review_state', {'working_json': '{}'},
+        where: 'proposal_id=?', whereArgs: [foreign.proposalId]);
+    await expectLater(session.readReview(foreign.proposalId),
+        failure(GeneratedFailure.proposalUnavailable));
     expect(await session.pending(), isEmpty);
     expect(await h.count('questions'), 0);
     expect(await h.count('generated_question_commit_receipts'), 0);
@@ -216,7 +230,7 @@ void main() {
   });
 
   test('invalidation during read does not release stale results', () async {
-    final read = _DelayedRead();
+    final read = _DelayedRead(repository);
     final authority = GeneratedLocalAuthorityFactory(
         identity: repository,
         proposals: read,
@@ -229,4 +243,43 @@ void main() {
     read.result.complete([]);
     await check;
   });
+
+  for (final invalidation in ['close', 'composition', 'maintenance']) {
+    test('$invalidation withholds the completed SQLite Review on async release',
+        () async {
+      final read = _DelayedRead(repository);
+      final authority = GeneratedLocalAuthorityFactory(
+          identity: repository,
+          proposals: read,
+          compositionIsCurrent: () =>
+              !BackupRestoreMutationGate.instance.isMaintenance);
+      final session = await authority.openSession();
+      final staged = await h.service.stage(
+          submission(),
+          GeneratedOriginContext(
+              localOwner: session.localOwner,
+              originKind: 'synthetic',
+              clientProfileId: 'internal',
+              target: h.target,
+              evidence: const [],
+              isCurrent: () => session.isCurrent));
+      final pending = session.readReview(staged.proposal.proposalId);
+      final denied =
+          expectLater(pending, failure(GeneratedFailure.unauthorized));
+      await read.started.future;
+      switch (invalidation) {
+        case 'close':
+          session.close();
+        case 'composition':
+          authority.invalidate();
+        case 'maintenance':
+          BackupRestoreMutationGate.instance.tryEnterQuiescence();
+          addTearDown(BackupRestoreMutationGate.instance.exitQuiescence);
+      }
+      read.reviewRelease.complete();
+      await denied;
+      await expectLater(session.readReview(staged.proposal.proposalId),
+          failure(GeneratedFailure.unauthorized));
+    });
+  }
 }
