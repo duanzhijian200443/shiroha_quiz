@@ -941,8 +941,8 @@ void main() {
       }
       expect(writes, 1);
       expect(deletes, 1);
-      expect(probe.opened[candidate.path]!.lengthSync,
-          throwsA(isA<FileSystemException>()));
+      expect(probe.opened.values, [candidate.path]);
+      probe.expectReleased(inputs: 0, outputs: 1);
       expect(candidate.existsSync(), isFalse);
       expect(File('${destination.path}.$id.bak').existsSync(), isFalse);
       if (hasPrevious) {
@@ -950,6 +950,52 @@ void main() {
         expect(destination.readAsStringSync(), 'previous bytes');
       } else {
         expect(workspace.existsSync(), isFalse);
+        expect(destination.existsSync(), isFalse);
+      }
+    });
+  }
+
+  for (final hasPrevious in [false, true]) {
+    test(
+        'a later input failure discards the partial package with previous=$hasPrevious',
+        () async {
+      await populate(apiKeySentinel: 'SECRET_API_KEY_SENTINEL');
+      final original = storage.resolveManagedFile('library/file-1');
+      await original.parent.create(recursive: true);
+      await original.writeAsString('abc123');
+      const id = 'failed-later-input';
+      final destination = File(p.join(temp.path, 'backup.shiroha'));
+      if (hasPrevious) destination.writeAsStringSync('previous bytes');
+      final candidate = File('${destination.path}.$id.tmp');
+      final workspace = Directory(p.join(restoreRoot.path, 'export', id));
+      final copied = File(p.join(workspace.path, 'files', 'library', 'file-1'));
+      var removedCopy = false;
+      final probe = ExportFileProbe({candidate.path}, (_, step) {
+        if (!removedCopy &&
+            step == ExportIoStep.write &&
+            candidate.lengthSync() > 0) {
+          copied.deleteSync();
+          removedCopy = true;
+        }
+      });
+      await expectLater(
+        IOOverrides.runWithIOOverrides(
+          () => buildRuntime(operationIdFactory: () => id)
+              .exportTo(destination.path),
+          probe,
+        ),
+        throwsA(isA<FileSystemException>()
+            .having((e) => e.path, 'missing staged input', copied.path)),
+      );
+      expect(removedCopy, isTrue);
+      probe.expectReleased(inputs: 0, outputs: 1);
+      expect(candidate.existsSync(), isFalse);
+      expect(workspace.existsSync(), isFalse);
+      expect(File('${destination.path}.$id.bak').existsSync(), isFalse);
+      expect(original.readAsStringSync(), 'abc123');
+      if (hasPrevious) {
+        expect(destination.readAsStringSync(), 'previous bytes');
+      } else {
         expect(destination.existsSync(), isFalse);
       }
     });

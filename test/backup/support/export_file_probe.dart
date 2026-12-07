@@ -1,15 +1,25 @@
 import 'dart:io';
+import 'dart:math';
 
 import 'package:flutter_test/flutter_test.dart';
 
-enum ExportIoStep { length, read, write, endOfDirectory, close, delete, rename }
+enum ExportIoStep {
+  beforeOpen,
+  length,
+  read,
+  write,
+  endOfDirectory,
+  close,
+  delete,
+  rename
+}
 
 /// Observes archive I/O on real temporary files. The close hook runs after the
 /// OS handle closes so a second cleanup failure can be injected independently.
 final class ExportFileProbe extends IOOverrides {
   ExportFileProbe(this.paths, this.onStep) {
     addTearDown(() {
-      for (final handle in opened.values) {
+      for (final handle in opened.keys) {
         try {
           handle.closeSync();
         } on FileSystemException {
@@ -21,7 +31,21 @@ final class ExportFileProbe extends IOOverrides {
 
   final Set<String> paths;
   final void Function(String path, ExportIoStep step) onStep;
-  final opened = <String, RandomAccessFile>{};
+  final opened = <RandomAccessFile, String>{};
+  final closed = <RandomAccessFile>[];
+  final _active = <RandomAccessFile, FileMode>{};
+  int peakInputs = 0;
+  int peakOutputs = 0;
+
+  void expectReleased({required int inputs, required int outputs}) {
+    expect(peakInputs, inputs, reason: 'peak input handles');
+    expect(peakOutputs, outputs, reason: 'peak output handles');
+    expect(_active, isEmpty);
+    expect(closed, unorderedEquals(opened.keys));
+    for (final handle in opened.keys) {
+      expect(handle.lengthSync, throwsA(isA<FileSystemException>()));
+    }
+  }
 
   @override
   File createFile(String path) {
@@ -59,9 +83,20 @@ final class _ProbedFile extends Fake implements File {
 
   @override
   RandomAccessFile openSync({FileMode mode = FileMode.read}) {
+    probe.onStep(path, ExportIoStep.beforeOpen);
     final raw = file.openSync(mode: mode);
-    probe.opened[path] = raw;
-    return _ProbedHandle(raw, (step) => probe.onStep(path, step));
+    probe.opened[raw] = path;
+    probe._active[raw] = mode;
+    final inputs = probe._active.values.where((m) => m == FileMode.read).length;
+    probe.peakInputs = max(probe.peakInputs, inputs);
+    probe.peakOutputs = max(probe.peakOutputs, probe._active.length - inputs);
+    return _ProbedHandle(raw, (step) {
+      if (step == ExportIoStep.close) {
+        probe._active.remove(raw);
+        probe.closed.add(raw);
+      }
+      probe.onStep(path, step);
+    });
   }
 }
 

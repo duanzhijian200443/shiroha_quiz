@@ -698,7 +698,11 @@ External directory delivery follows the observation and retry rules below.
   deleted or changed, this export must fail and delete the temporary package.
   It must never publish an incomplete backup.
 - The archive writer owns each input and output handle as soon as it opens
-  the file. On stream construction, encoding, write or final flush failure it
+  the file. It writes the manifest, database and payload entries using ZIP
+  STORE and closes each input before opening the next. At most one input
+  handle and one temporary output handle are live during packing. The ZIP
+  encoder retains directory metadata until it finalizes the archive.
+  On stream construction, encoding, write or final flush failure the writer
   discards pending output and closes every acquired handle before returning.
   A close error still allows the remaining handles to be closed. The caller
   attempts cleanup of the workspace and temporary package independently.
