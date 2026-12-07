@@ -14,6 +14,7 @@ import 'package:shiroha_quiz/services/backup/sha256.dart';
 import 'support/export_file_probe.dart';
 
 enum _WriteFailure {
+  inputOpen,
   inputLength,
   initialInputRead,
   outputLength,
@@ -21,7 +22,8 @@ enum _WriteFailure {
   write,
   partialWrite,
   finalFlush,
-  close,
+  inputClose,
+  outputClose,
 }
 
 void main() {
@@ -112,45 +114,221 @@ void main() {
     );
   });
 
+  test('many STORE entries release each input and preserve CRCs and bytes',
+      () async {
+    final largeBytes = Uint8List(1024 * 1024 + 17);
+    for (var i = 0; i < largeBytes.length; i++) {
+      largeBytes[i] = i % 251;
+    }
+    final database = File(p.join(temp.path, 'db'))
+      ..writeAsBytesSync(largeBytes);
+    final empty = File(p.join(temp.path, 'empty'))..createSync();
+    final small = File(p.join(temp.path, 'small'))..writeAsStringSync('abc');
+    final sources = [
+      ArchiveSourceFile(fileId: 'empty', path: empty.path),
+      for (var i = 0; i < 32; i++)
+        ArchiveSourceFile(fileId: 'file-$i', path: small.path),
+    ];
+    final entries = <String, List<int>>{
+      BackupValues.databaseArchivePath: largeBytes,
+      for (final source in sources)
+        BackupValues.managedArchivePath(source.fileId):
+            source.path == empty.path ? [] : 'abc'.codeUnits,
+    };
+    final manifest = BackupManifest(
+      schemaVersion: BackupValues.currentSchemaVersion,
+      createdAtUtc: DateTime.utc(2026),
+      database: BackupDatabaseEntry(
+        archivePath: BackupValues.databaseArchivePath,
+        sizeBytes: largeBytes.length,
+        sha256: sha256Hex(largeBytes),
+      ),
+      managedFiles: [
+        for (final source in sources)
+          BackupManagedFileEntry(
+            fileId: source.fileId,
+            storageKey: 'library/${source.fileId}',
+            archivePath: BackupValues.managedArchivePath(source.fileId),
+            sizeBytes: File(source.path).lengthSync(),
+            sha256: sha256Hex(File(source.path).readAsBytesSync()),
+          ),
+      ],
+    );
+    final manifestFile = File(p.join(temp.path, 'manifest'))
+      ..writeAsStringSync(manifest.encode());
+    final output = File(p.join(temp.path, 'archive'));
+    final inputs = [
+      manifestFile.path,
+      database.path,
+      ...sources.map((s) => s.path)
+    ];
+    final probe = ExportFileProbe({output.path, ...inputs}, (_, __) {});
+    await IOOverrides.runWithIOOverrides(
+      () => BackupArchiveIo.writeStoredPackage(
+        packagePath: output.path,
+        manifestPath: manifestFile.path,
+        databasePath: database.path,
+        files: sources,
+      ),
+      probe,
+    );
+    expect(probe.opened.values, [output.path, ...inputs]);
+    expect(probe.closed.map((handle) => probe.opened[handle]),
+        [...inputs, output.path]);
+    probe.expectReleased(inputs: 1, outputs: 1);
+
+    final expected = {
+      BackupValues.manifestArchivePath: manifestFile.readAsBytesSync(),
+      ...entries,
+    };
+    final directory = ZipDirectory.read(InputStream(output.readAsBytesSync()));
+    expect(
+        directory.fileHeaders.map((header) => header.filename), expected.keys);
+    for (final header in directory.fileHeaders) {
+      final bytes = expected[header.filename]!;
+      expect(header.compressionMethod, ArchiveFile.STORE);
+      expect(header.uncompressedSize, bytes.length);
+      expect(header.crc32, getCrc32(bytes));
+      expect(header.file!.crc32, header.crc32);
+    }
+    final extracted = await BackupArchiveIo.extractAndValidate(
+      packagePath: output.path,
+      stagingRoot: p.join(temp.path, 'restored'),
+    );
+    expect(File(extracted.databasePath).readAsBytesSync(), largeBytes);
+    for (final source in sources) {
+      expect(
+          File(p.join(extracted.managedFilesRoot, source.fileId))
+              .readAsBytesSync(),
+          entries[BackupValues.managedArchivePath(source.fileId)]);
+    }
+  });
+
+  test('repeated slash-normalized full name keeps its slot and last contents',
+      () async {
+    File source(String name) =>
+        File(p.join(temp.path, name))..writeAsStringSync(name);
+    final first = source('first');
+    final second = source('second');
+    final last = source('last');
+    final output = File(p.join(temp.path, 'archive'));
+    const library = 'files/library/shared';
+    const image = 'files/content_assets/one/shared';
+    const otherImage = 'files/content_assets/two/shared';
+    await BackupArchiveIo.writeStoredPackage(
+      packagePath: output.path,
+      manifestPath: first.path,
+      databasePath: second.path,
+      files: [
+        ArchiveSourceFile(fileId: 'shared', path: first.path),
+        ArchiveSourceFile(
+            fileId: 'shared',
+            path: first.path,
+            archivePath: r'files\content_assets\one\shared'),
+        ArchiveSourceFile(
+            fileId: 'shared', path: second.path, archivePath: otherImage),
+        ArchiveSourceFile(
+            fileId: 'shared', path: last.path, archivePath: image),
+      ],
+    );
+    final decoder = ZipDecoder();
+    final archive = decoder.decodeBytes(output.readAsBytesSync(), verify: true);
+    expect(decoder.directory.fileHeaders.map((h) => h.filename), [
+      BackupValues.manifestArchivePath,
+      BackupValues.databaseArchivePath,
+      library,
+      image,
+      otherImage,
+    ]);
+    expect(archive.findFile(library)!.content, 'first'.codeUnits);
+    expect(archive.findFile(image)!.content, 'last'.codeUnits);
+    expect(archive.findFile(otherImage)!.content, 'second'.codeUnits);
+  });
+
+  test('an unreadable replaced source still stops the writer at that input',
+      () async {
+    final first = File(p.join(temp.path, 'first'))..writeAsStringSync('x');
+    final replaced = File(p.join(temp.path, 'replaced'))
+      ..writeAsStringSync('y');
+    final last = File(p.join(temp.path, 'last'))..writeAsStringSync('z');
+    final output = File(p.join(temp.path, 'archive'));
+    final error = StateError('replaced input initial read');
+    final probe = ExportFileProbe(
+        {first.path, replaced.path, last.path, output.path}, (path, step) {
+      if (path == replaced.path && step == ExportIoStep.read) throw error;
+    });
+    await expectLater(
+        IOOverrides.runWithIOOverrides(
+          () => BackupArchiveIo.writeStoredPackage(
+            packagePath: output.path,
+            manifestPath: first.path,
+            databasePath: first.path,
+            files: [
+              ArchiveSourceFile(fileId: 'same', path: replaced.path),
+              ArchiveSourceFile(fileId: 'same', path: last.path),
+            ],
+          ),
+          probe,
+        ),
+        throwsA(same(error)));
+    expect(probe.opened.values, [first.path, first.path, replaced.path]);
+    probe.expectReleased(inputs: 1, outputs: 0);
+  });
+
   for (final failure in _WriteFailure.values) {
     test('stored writer releases raw handles after ${failure.name}', () async {
       File source(String name) =>
           File(p.join(temp.path, name))..writeAsStringSync(name);
       final manifest = source('manifest');
       final database = source('database');
-      final managed = source('managed');
+      final first = source('first');
+      final later = source('later');
+      final last = source('last');
+      final inputs = [
+        manifest.path,
+        database.path,
+        first.path,
+        later.path,
+        last.path
+      ];
       final output = File(p.join(temp.path, 'package.tmp'));
-      final paths = {manifest.path, database.path, managed.path, output.path};
-      final closed = <String>[];
       final cause = StateError('first archive I/O failure');
       final origin = StackTrace.fromString('original archive fault');
       var injected = false;
+      var laterReads = 0;
+      var subsequentCloseFailures = 0;
       var writesAfterFailure = 0;
-      late final ExportFileProbe probe;
-      probe = ExportFileProbe(paths, (path, step) {
+      final probe = ExportFileProbe({output.path, ...inputs}, (path, step) {
         final writing =
             step == ExportIoStep.write || step == ExportIoStep.endOfDirectory;
         if (injected && writing) writesAfterFailure++;
+        if (path == later.path && step == ExportIoStep.read) laterReads++;
         final failHere = switch (failure) {
+          _WriteFailure.inputOpen =>
+            path == later.path && step == ExportIoStep.beforeOpen,
           _WriteFailure.inputLength =>
             path == database.path && step == ExportIoStep.length,
           _WriteFailure.initialInputRead =>
-            path == managed.path && step == ExportIoStep.read,
+            path == later.path && step == ExportIoStep.read,
           _WriteFailure.outputLength =>
             path == output.path && step == ExportIoStep.length,
           _WriteFailure.encoderRead =>
-            step == ExportIoStep.read && probe.opened.containsKey(output.path),
+            path == later.path && step == ExportIoStep.read && laterReads == 2,
           _WriteFailure.write => writing,
-          _WriteFailure.partialWrite =>
-            writing && probe.opened[output.path]!.lengthSync() > 0,
+          _WriteFailure.partialWrite => writing && output.lengthSync() > 0,
           _WriteFailure.finalFlush => step == ExportIoStep.endOfDirectory,
-          _WriteFailure.close => step == ExportIoStep.close && !injected,
+          _WriteFailure.inputClose =>
+            path == later.path && step == ExportIoStep.close,
+          _WriteFailure.outputClose =>
+            path == output.path && step == ExportIoStep.close,
         };
-        if (step == ExportIoStep.close) closed.add(path);
-        if (failHere) {
-          if (failure == _WriteFailure.write &&
-              Platform.isWindows &&
-              !injected) {
+        if (!injected && failHere) {
+          if (failure == _WriteFailure.encoderRead) {
+            // The first raw read filled the constructor's buffer.
+            expect(
+                StackTrace.current.toString(), contains('ZipEncoder.addFile'));
+          }
+          if (failure == _WriteFailure.write && Platform.isWindows) {
             // The same real file must become deletable when the writer returns.
             expect(
                 output.deleteSync,
@@ -162,7 +340,8 @@ void main() {
           injected = true;
           Error.throwWithStackTrace(cause, origin);
         }
-        if (step == ExportIoStep.close && failure != _WriteFailure.write) {
+        if (injected && step == ExportIoStep.close) {
+          subsequentCloseFailures++;
           throw StateError('later close failure');
         }
       });
@@ -173,7 +352,11 @@ void main() {
             packagePath: output.path,
             manifestPath: manifest.path,
             databasePath: database.path,
-            files: [ArchiveSourceFile(fileId: 'file-1', path: managed.path)],
+            files: [
+              for (final file in [first, later, last])
+                ArchiveSourceFile(
+                    fileId: p.basename(file.path), path: file.path),
+            ],
           ),
           probe,
         );
@@ -184,24 +367,27 @@ void main() {
       }
       expect(injected, isTrue);
       expect(writesAfterFailure, 0);
-      final expectedOpened = switch (failure) {
-        _WriteFailure.inputLength => {manifest.path, database.path},
-        _WriteFailure.initialInputRead => {
-            manifest.path,
-            database.path,
-            managed.path
-          },
-        _ => paths,
+      final inputCount = switch (failure) {
+        _WriteFailure.outputLength => 0,
+        _WriteFailure.write || _WriteFailure.partialWrite => 1,
+        _WriteFailure.inputLength => 2,
+        _WriteFailure.inputOpen => 3,
+        _WriteFailure.initialInputRead ||
+        _WriteFailure.encoderRead ||
+        _WriteFailure.inputClose =>
+          4,
+        _WriteFailure.finalFlush || _WriteFailure.outputClose => inputs.length,
       };
-      expect(probe.opened.keys.toSet(), expectedOpened);
+      expect(probe.opened.values, [output.path, ...inputs.take(inputCount)]);
+      expect(probe.closed.map((handle) => probe.opened[handle]),
+          [...inputs.take(inputCount), output.path]);
+      probe.expectReleased(inputs: inputCount == 0 ? 0 : 1, outputs: 1);
+      expect(subsequentCloseFailures,
+          failure == _WriteFailure.outputClose ? 0 : greaterThan(0));
       if (failure == _WriteFailure.partialWrite) {
         expect(output.lengthSync(), greaterThan(0));
       }
-      if (expectedOpened.contains(output.path)) output.deleteSync();
-      expect(closed, unorderedEquals(expectedOpened));
-      for (final handle in probe.opened.values) {
-        expect(handle.lengthSync, throwsA(isA<FileSystemException>()));
-      }
+      output.deleteSync();
     });
   }
 

@@ -53,54 +53,60 @@ abstract final class BackupArchiveIo {
     required String databasePath,
     required List<ArchiveSourceFile> files,
   }) async {
-    final archive = Archive();
-    final handles = <RandomAccessFile>[];
-    (Object, StackTrace)? failure;
-
-    FileHandle openHandle(File file, {FileMode mode = FileMode.read}) {
-      final raw = file.openSync(mode: mode);
-      // Both FileHandle.from and the initial input-buffer read can throw.
-      handles.add(raw);
-      return FileHandle.from(raw);
+    // Archive.addFile replaces a repeated name in its original slot.
+    final pathsByEntry = <String, String>{
+      BackupValues.manifestArchivePath: manifestPath,
+      BackupValues.databaseArchivePath: databasePath,
+      for (final source in files)
+        (source.archivePath ?? BackupValues.managedArchivePath(source.fileId))
+            .replaceAll(r'\', '/'): source.path,
+    };
+    if (pathsByEntry.length != files.length + 2) {
+      // Even replaced inputs used to be opened and initially buffered, in
+      // argument order. Preserve those failures for low-level callers.
+      for (final path in [
+        manifestPath,
+        databasePath,
+        ...files.map((f) => f.path)
+      ]) {
+        _withFileHandle(File(path), (handle) {
+          InputFileStream.withFileHandle(handle);
+        });
+      }
     }
 
-    void addInput(String archivePath, String path) {
-      final input = InputFileStream.withFileHandle(openHandle(File(path)));
-      archive.addFile(
-        ArchiveFile.stream(archivePath, input.length, input)..compress = false,
-      );
-    }
+    final target = File(packagePath)..createSync(recursive: true);
+    _withFileHandle(target, (handle) {
+      final output = OutputFileStream.withFileHandle(handle);
+      final encoder = ZipEncoder()..startEncode(output);
+      for (final entry in pathsByEntry.entries) {
+        _withFileHandle(File(entry.value), (handle) {
+          final input = InputFileStream.withFileHandle(handle);
+          final file = ArchiveFile.stream(entry.key, input.length, input)
+            ..compress = false;
+          encoder.addFile(file, autoClose: false);
+        });
+      }
+      encoder.endEncode(); // Writes the central directory and flushes output.
+    }, mode: FileMode.write);
+  }
 
+  static void _withFileHandle(File file, void Function(FileHandle) use,
+      {FileMode mode = FileMode.read}) {
+    final raw = file.openSync(mode: mode);
     try {
-      addInput(BackupValues.manifestArchivePath, manifestPath);
-      addInput(BackupValues.databaseArchivePath, databasePath);
-      for (final source in files) {
-        addInput(
-          source.archivePath ?? BackupValues.managedArchivePath(source.fileId),
-          source.path,
-        );
+      // FileHandle.from and the first input-buffer read can both throw.
+      use(FileHandle.from(raw));
+    } catch (_) {
+      try {
+        // Closing the output stream would flush again after a failed write.
+        raw.closeSync();
+      } catch (_) {
+        // Preserve the original I/O error and stack.
       }
-
-      final target = File(packagePath)..createSync(recursive: true);
-      final output = OutputFileStream.withFileHandle(
-        openHandle(target, mode: FileMode.write),
-      );
-      ZipEncoder().encode(archive, output: output, autoClose: false);
-      output.flush();
-    } catch (error, stack) {
-      failure = (error, stack);
-    } finally {
-      // OutputFileStream.closeSync flushes before close and would retry a
-      // failed write. Only the owned raw handles are needed for disposal.
-      for (final handle in handles.reversed) {
-        try {
-          handle.closeSync();
-        } catch (error, stack) {
-          failure ??= (error, stack);
-        }
-      }
+      rethrow;
     }
-    if (failure != null) Error.throwWithStackTrace(failure.$1, failure.$2);
+    raw.closeSync();
   }
 
   static List<ArchiveEntryRecord> inspectZipEntries(String packagePath) {
