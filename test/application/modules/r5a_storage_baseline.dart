@@ -11,6 +11,23 @@ const r5aStorageHashExceptions = {
 String retainedR4StorageSource(String path, String source) {
   source = retainedPreB0RecoverySource(path, source);
   if (!r5aStorageHashExceptions.contains(path)) return source;
+  if (path == 'lib/core/database/database_helper.dart') {
+    const writable = 'onOpen: _onWritableOpen,';
+    expect(source.split(writable).length - 1, 4);
+    source = source.replaceAll(writable, 'onOpen: _onGeneratedProposalOpen,');
+    const original = '  Future<void> _onGeneratedProposalOpen(Database db)';
+    const withIndex = '''  Future<void> _onWritableOpen(Database db) async {
+    await _onGeneratedProposalOpen(db);
+    await db.execute("""
+      CREATE INDEX IF NOT EXISTS idx_questions_bank_page
+      ON questions(bank_name, created_at, COALESCE(id, '')) WHERE bank_name <> ''
+    """);
+  }
+
+$original''';
+    expect(source.split(withIndex).length - 1, 1);
+    source = source.replaceFirst(withIndex, original);
+  }
   source = _retainedV39Source(path, source);
   final fixtures = jsonDecode(
       File('test/application/modules/fixtures/r5a_storage_additions.json')

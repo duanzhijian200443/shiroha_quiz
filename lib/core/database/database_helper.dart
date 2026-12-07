@@ -691,7 +691,7 @@ CREATE TABLE IF NOT EXISTS parsed_artifacts (
       onConfigure: _onConfigure,
       onCreate: _onCreate,
       onUpgrade: _onUpgrade,
-      onOpen: _onGeneratedProposalOpen,
+      onOpen: _onWritableOpen,
     );
   }
 
@@ -743,7 +743,7 @@ CREATE TABLE IF NOT EXISTS parsed_artifacts (
       onConfigure: _onConfigure,
       onCreate: _onCreate,
       onUpgrade: _onUpgrade,
-      onOpen: _onGeneratedProposalOpen,
+      onOpen: _onWritableOpen,
     );
   }
 
@@ -768,7 +768,7 @@ CREATE TABLE IF NOT EXISTS parsed_artifacts (
         onConfigure: _onConfigure,
         onCreate: _onCreate,
         onUpgrade: _onUpgrade,
-        onOpen: _onGeneratedProposalOpen,
+        onOpen: _onWritableOpen,
       );
       _openedDatabasePath = path;
       return database;
@@ -789,7 +789,7 @@ CREATE TABLE IF NOT EXISTS parsed_artifacts (
       onConfigure: _onConfigure,
       onCreate: _onCreate,
       onUpgrade: _onUpgrade,
-      onOpen: _onGeneratedProposalOpen,
+      onOpen: _onWritableOpen,
     );
     _openedDatabasePath = path;
     return database;
@@ -825,6 +825,14 @@ CREATE TABLE IF NOT EXISTS parsed_artifacts (
         DatabaseRuntimeFailure.unavailable,
       );
     }
+  }
+
+  Future<void> _onWritableOpen(Database db) async {
+    await _onGeneratedProposalOpen(db);
+    await db.execute("""
+      CREATE INDEX IF NOT EXISTS idx_questions_bank_page
+      ON questions(bank_name, created_at, COALESCE(id, '')) WHERE bank_name <> ''
+    """);
   }
 
   Future<void> _onGeneratedProposalOpen(Database db) async {

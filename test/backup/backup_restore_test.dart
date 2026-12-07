@@ -30,6 +30,7 @@ import 'package:shiroha_quiz/domain/backup/backup_manifest.dart';
 import 'package:shiroha_quiz/domain/backup/backup_values.dart';
 import 'package:shiroha_quiz/domain/backup/restore_journal.dart';
 import 'package:shiroha_quiz/services/backup/backup_disk_space.dart';
+import 'package:shiroha_quiz/services/backup/backup_archive_io.dart';
 import 'package:shiroha_quiz/services/backup/backup_filesystem.dart';
 import 'package:shiroha_quiz/services/backup/backup_journal_store.dart';
 import 'package:shiroha_quiz/services/backup/backup_preview_staging.dart';
@@ -767,7 +768,23 @@ void main() {
   test(
       'whole restore replaces DB and managed files, second restore is identical',
       () async {
+    // Older v40 packages predate the optional QuestionList index.
+    await (await helper.database).execute('DROP INDEX idx_questions_bank_page');
     final package = await exportPackage();
+    final archived = await BackupArchiveIo.extractAndValidate(
+        packagePath: package,
+        stagingRoot: p.join(temp.path, 'inspect-package'));
+    expect(archived.manifest.schemaVersion, 40);
+    final source = await databaseFactory.openDatabase(archived.databasePath,
+        options: OpenDatabaseOptions(readOnly: true));
+    try {
+      expect(
+          (await source.rawQuery('PRAGMA index_list(questions)'))
+              .map((r) => r['name']),
+          isNot(contains('idx_questions_bank_page')));
+    } finally {
+      await source.close();
+    }
     await mutateLive();
     final first = runtime();
     final preview = await first.prepareRestore(package);
@@ -775,6 +792,15 @@ void main() {
     final result = await first.commitPreparedRestore();
     expect(result.fileCount, 1);
     await expectLiveRestored();
+    final restored = await helper.database;
+    expect(
+        (await restored.rawQuery('PRAGMA index_list(questions)'))
+            .map((r) => r['name']),
+        contains('idx_questions_bank_page'));
+    final page = await QuestionRepository(databaseHelper: helper)
+        .readQuestionListPage('默认题库');
+    expect(page.bankCount, 1);
+    expect(page.questions.single.storageId, 'q-1');
 
     await mutateLive();
     final second = runtime();

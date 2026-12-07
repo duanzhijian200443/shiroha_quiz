@@ -5,6 +5,7 @@ import 'package:path/path.dart' as p;
 import 'package:shiroha_quiz/core/database/database_helper.dart';
 import 'package:shiroha_quiz/data/models/ai_engine_profile.dart';
 import 'package:shiroha_quiz/data/repositories/ai_engine_repository.dart';
+import 'package:shiroha_quiz/data/repositories/question_repository.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import 'support/memory_engine_credential_store.dart';
@@ -169,6 +170,73 @@ void main() {
         ),
       ),
     );
+  });
+
+  test(
+      'ordinary page index installs on writable open and stays optional for read-only v40',
+      () async {
+    final path = p.join(tempDir.path, DatabaseHelper.databaseFileName);
+    final helper = DatabaseHelper.instance;
+    var db = await helper.openPathForTesting(path);
+    Future<List<Map<String, Object?>>> indexes() =>
+        db.rawQuery('PRAGMA index_list(questions)');
+    bool hasPageIndex(List<Map<String, Object?>> rows) =>
+        rows.any((r) => r['name'] == 'idx_questions_bank_page');
+    expect(hasPageIndex(await indexes()), isTrue);
+    await db.execute('DROP INDEX idx_questions_bank_page');
+    await db.execute(
+        'CREATE INDEX idx_questions_bank_name ON questions(bank_name)');
+    await db.rawInsert("""
+      WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n < 61)
+      INSERT INTO questions(id,type,content,standard_answer,created_at,bank_name)
+      SELECT printf('key-%03d',(n*11)%61),3,printf('row-%03d',n),'A',9,'Bank' FROM seq
+    """);
+    Future<List<Map<String, Object?>>> questionRows() =>
+        db.rawQuery('SELECT rowid, * FROM questions ORDER BY rowid');
+    final original = await questionRows();
+    await DatabaseHelper.validateStagedBackupSchema(db);
+    await db.close();
+    final beforeReadOnly = await File(path).readAsBytes();
+
+    DatabaseHelper.configureRuntimeProfile(
+        DatabaseRuntimeProfile.explicitReadOnly,
+        databasePath: path);
+    db = await helper.database;
+    expect(await db.getVersion(), 40);
+    expect(hasPageIndex(await indexes()), isFalse);
+    final repo = QuestionRepository(databaseHelper: helper);
+    final fullBefore = (await repo.listQuestionsForBank('Bank'))
+        .map((q) => q.storageId)
+        .toList();
+    final first = await repo.readQuestionListPage('Bank');
+    final second = await repo.readQuestionListPage('Bank', after: first.next!);
+    expect(first.bankCount, 61);
+    expect([...first.questions, ...second.questions].map((q) => q.storageId),
+        [for (var i = 60; i >= 0; --i) 'key-${i.toString().padLeft(3, '0')}']);
+    expect(second.bankCount, isNull);
+    expect(second.next, isNull);
+    await DatabaseHelper.resetRuntimeProfileForTesting();
+    expect(await File(path).readAsBytes(), beforeReadOnly);
+
+    DatabaseHelper.configureRuntimeProfile(DatabaseRuntimeProfile.explicitFile,
+        databasePath: tempDir.path);
+    db = await helper.database;
+    final installed = await indexes();
+    expect(
+        installed.singleWhere(
+            (r) => r['name'] == 'idx_questions_bank_page')['unique'],
+        0);
+    expect(
+        installed.map((r) => r['name']), contains('idx_questions_bank_name'));
+    expect(await db.getVersion(), 40);
+    expect(await questionRows(), original);
+    expect((await repo.listQuestionsForBank('Bank')).map((q) => q.storageId),
+        fullBefore);
+    final schemaCookie = await db.rawQuery('PRAGMA schema_version');
+    await helper.close();
+    db = await helper.database;
+    expect(await indexes(), installed);
+    expect(await db.rawQuery('PRAGMA schema_version'), schemaCookie);
   });
 
   test('explicit read-only opens existing v19 without permitting writes',

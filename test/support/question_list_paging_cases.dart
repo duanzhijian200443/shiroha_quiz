@@ -20,6 +20,8 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import 'question_presentation_read_fixtures.dart';
 
+part 'ordinary_question_list_seek_cases.dart';
+
 const _bank = 'synthetic page bank';
 String _id(int i) => '11111111-2222-4333-8444-${i.toString().padLeft(12, '0')}';
 
@@ -28,9 +30,13 @@ String _id(int i) => '11111111-2222-4333-8444-${i.toString().padLeft(12, '0')}';
 class _Reads {
   final joinedRows = <int>[];
   int decodes = 0;
+  String lastSql = '';
+  List<Object?> lastArgs = const [];
 
   Future<List<Map<String, Object?>>> observe(
       DatabaseExecutor reader, String sql, List<Object?>? args) async {
+    lastSql = sql;
+    lastArgs = args ?? const [];
     final rows = await reader.rawQuery(sql, args);
     if (rows.length == 1 &&
         rows.single.keys.length == 1 &&
@@ -158,6 +164,7 @@ class _Port extends Fake
 }
 
 void registerQuestionListPagingCases(String Function() databasePath) {
+  _registerOrdinaryQuestionListSeekCases(databasePath);
   for (final size in [1000, 10000]) {
     test(
         '$size tied typed rows: bounded SQLite and decode counts, whole-bank visible search',

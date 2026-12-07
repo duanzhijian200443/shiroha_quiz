@@ -117,11 +117,16 @@ void main() {
       'key': 'practice_preferences_v1',
       'value': '{"strategy":"smart","manual_rating":true}'
     });
+    await db.execute('DROP INDEX idx_questions_bank_page');
     await db.setVersion(39);
     await db.close();
     db = await helper.openPathForTesting(path);
     try {
       expect(await db.getVersion(), formalPracticeSchemaVersion);
+      expect(
+          (await db.rawQuery('PRAGMA index_list(questions)'))
+              .map((r) => r['name']),
+          contains('idx_questions_bank_page'));
       expect(BackupValues.currentSchemaVersion, formalPracticeSchemaVersion);
       final repo = BatchPracticeRepository(Future.value(db));
       final origin = PracticeOrigin.bank('Bank', null);

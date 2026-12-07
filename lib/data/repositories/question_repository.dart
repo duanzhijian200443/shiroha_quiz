@@ -61,9 +61,37 @@ const String _uncategorizedFolderName = '📁 未分类题库';
 /// nonnumeric even though their presentation projection is an integer.
 final class _SqlQuestionListCursor implements QuestionListCursor {
   _SqlQuestionListCursor(Map<String, Object?> row)
-      : _values = [row['sort_time']!, row['sort_id']!, row['row_key']!];
+      : _values = [row['sort_time']!, row['sort_id']!, row['row_key']!],
+        _textIdBytes = row['text_id_bytes'] == 1;
 
   final List<Object> _values;
+  final bool _textIdBytes;
+}
+
+const _questionListOrder = 'sort_time DESC, sort_id DESC, row_key DESC';
+
+String _ordinaryQuestionListContinuation(
+    String keys, String sortId, _SqlQuestionListCursor cursor) {
+  // Concatenation restores TEXT in this database's encoding without decoding
+  // BOMs or NULs. Its lack of affinity lets the COALESCE index seek the ID.
+  final id = cursor._textIdBytes ? "('' || ?3)" : '?3';
+  String range(String bounds, String remainingOrder) => '''
+    SELECT * FROM (
+      $keys AND $bounds ORDER BY $remainingOrder LIMIT ?5
+    )
+  ''';
+
+  // A row-value inequality only seeks created_at on this expression index.
+  // Each disjoint range seeks its first unread key, including rowid for NULL
+  // and empty IDs. Merge at most three pages of keys before joining content.
+  return '''
+    ${range('q.created_at = ?2 AND $sortId = $id AND q.rowid < ?4', 'row_key DESC')}
+    UNION ALL
+    ${range('q.created_at = ?2 AND $sortId < $id', 'sort_id DESC, row_key DESC')}
+    UNION ALL
+    ${range('q.created_at < ?2', _questionListOrder)}
+    ORDER BY $_questionListOrder LIMIT ?5
+  ''';
 }
 
 class QuestionRepository
@@ -1031,30 +1059,41 @@ class QuestionRepository
     if (bank.isEmpty) throw ArgumentError('Bank name is required.');
     final db = await _databaseHelper.database;
     final wrongBook = bank == _globalWrongBookBankName;
+    // Page reads opt into the partial index. Legacy bank queries retain their
+    // existing index choices and tie order.
     final membership = wrongBook
         ? 'FROM questions q LEFT JOIN review_states r ON r.question_id = q.id WHERE $_wrongBookMembership'
-        : 'FROM questions q WHERE q.bank_name = ?';
+        : "FROM questions q WHERE q.bank_name = ?1 AND q.bank_name <> ''";
     final scopeArgs = <Object?>[if (!wrongBook) bank];
     final sortTime =
         wrongBook ? 'COALESCE(r.last_lapse_time, 0)' : 'q.created_at';
     const sortId = "COALESCE(q.id, '')";
-    final cursorValues = switch (after) {
-      null => const <Object>[],
-      _SqlQuestionListCursor cursor => cursor._values,
+    final cursor = switch (after) {
+      null => null,
+      _SqlQuestionListCursor cursor => cursor,
       _ => throw ArgumentError('Invalid question list cursor.'),
     };
+    final keys = 'SELECT q.rowid AS row_key, $sortTime AS sort_time, '
+        '$sortId AS sort_id $membership';
     final cursorFilter =
-        after == null ? '' : 'AND ($sortTime, $sortId, q.rowid) < (?, ?, ?)';
+        cursor == null ? '' : 'AND ($sortTime, $sortId, q.rowid) < (?, ?, ?)';
+    final pageKeys = !wrongBook && cursor != null
+        ? _ordinaryQuestionListContinuation(keys, sortId, cursor)
+        : '$keys $cursorFilter ORDER BY $_questionListOrder LIMIT ?';
+    final cursorId = wrongBook
+        ? 'page.sort_id'
+        : """typeof(page.sort_id) = 'text' AS text_id_bytes,
+             CASE WHEN typeof(page.sort_id) = 'text' THEN CAST(page.sort_id AS BLOB)
+                  ELSE page.sort_id END AS sort_id""";
+    final countOrdinaryBank = !wrongBook && cursor == null;
 
     Future<QuestionListPage> read(DatabaseExecutor reader, int? count) async {
-      // Select bounded keys before fetching potentially large content/sidecars.
+      // The uncorrelated first-page count shares the SQLite statement's
+      // snapshot even on read-only sqflite handles that elide BEGIN.
       final rows = await reader.rawQuery("""
-        WITH page AS (
-          SELECT q.rowid AS row_key, $sortTime AS sort_time, $sortId AS sort_id
-          $membership $cursorFilter
-          ORDER BY sort_time DESC, sort_id DESC, row_key DESC LIMIT ?
-        )
-        SELECT q.*, page.row_key, page.sort_time, page.sort_id,
+        WITH page AS ($pageKeys)
+        SELECT q.*, page.row_key, page.sort_time, $cursorId,
+          ${countOrdinaryBank ? '(SELECT COUNT(*) $membership) AS bank_count,' : ''}
           ${wrongBook ? 'r.lapses, r.difficulty, r.stability, r.last_lapse_time,' : ''}
           p.payload_schema_version AS ${QuestionV2PersistenceMapper.payloadSchemaVersionAlias},
           p.payload_json AS ${QuestionV2PersistenceMapper.payloadJsonAlias}
@@ -1062,7 +1101,14 @@ class QuestionRepository
         ${wrongBook ? 'LEFT JOIN review_states r ON r.question_id = q.id' : ''}
         LEFT JOIN question_v2_payloads p ON p.question_id = q.id
         ORDER BY page.sort_time DESC, page.sort_id DESC, page.row_key DESC
-      """, [...scopeArgs, ...cursorValues, QuestionListPage.size]);
+      """, [
+        ...scopeArgs,
+        if (cursor != null) ...cursor._values,
+        QuestionListPage.size
+      ]);
+      if (countOrdinaryBank) {
+        count = rows.isEmpty ? 0 : rows.first['bank_count'] as int;
+      }
       final questions = List<QuestionPresentationRead>.unmodifiable(
         rows.map((row) => _toQuestionPresentationRead(
             _attachReviewMetrics(_mapper.decodeJoinedRow(row), row))),
@@ -1075,6 +1121,7 @@ class QuestionRepository
 
     if (after != null) return read(db, null);
     return db.transaction((txn) async {
+      if (countOrdinaryBank) return read(txn, null);
       final counts =
           await txn.rawQuery('SELECT COUNT(*) AS n $membership', scopeArgs);
       return read(txn, counts.single['n'] as int);
