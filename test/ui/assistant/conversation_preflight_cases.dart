@@ -18,6 +18,7 @@ import 'package:shiroha_quiz/data/repositories/ai_config_store.dart';
 import 'package:shiroha_quiz/data/repositories/conversation_repository.dart';
 import 'package:shiroha_quiz/data/repositories/registry_agent_profile_repository.dart';
 import 'package:shiroha_quiz/domain/ai_config/ai_config_contracts.dart';
+import 'package:shiroha_quiz/domain/conversations/conversation.dart';
 import 'package:shiroha_quiz/domain/conversations/conversation_message.dart';
 import 'package:shiroha_quiz/services/agent/deepseek_agent_model_compatibility_adapter.dart';
 import 'package:shiroha_quiz/ui/assistant/conversation_controller.dart';
@@ -153,6 +154,62 @@ void registerConversationPreflightTests() {
             [ref]
           ],
         ];
+
+    test('persisted messages keep the SQLite sidebar order and 20-row limits',
+        () async {
+      await addModel('main', 'deepseek-flash');
+      await configs.writeAgentConfig(config('main'));
+      final db = await DatabaseHelper.instance.database;
+      await db.insert('projects',
+          {'project_id': 'A', 'display_name': 'A', 'created_at': 1});
+      final scope = ConversationScope.learningSpace('A');
+      final ids =
+          List.generate(21, (i) => 'seed-${i.toString().padLeft(2, "0")}');
+      final sequence = ids.reversed.iterator;
+      final seed = ConversationService(
+        repository: SqliteConversationRepository(),
+        conversationIdFactory: () => sequence.current,
+        messageIdFactory: () => 'msg-${sequence.current}',
+        clock: () => DateTime.fromMillisecondsSinceEpoch(1, isUtc: true),
+      );
+      while (sequence.moveNext()) {
+        await seed.startWithUserMessage(scope: scope, content: 'seed');
+      }
+      final pending = Completer<AgentTurnResult>();
+      final ui = controller((
+              {required conversationId, required userMessageId}) =>
+          AgentTurnSession(
+              events: const Stream.empty(),
+              result: pending.future,
+              cancel: () {}));
+      await ui.load();
+      await ui.loadProjectConversations('A');
+      void expectLists(Iterable<String> expected) {
+        expect(ui.recent.map((conversation) => conversation.conversationId),
+            expected);
+        expect(
+            ui.projectConversations['A']!
+                .map((conversation) => conversation.conversationId),
+            expected);
+      }
+
+      expectLists(ids.take(20));
+      ui.startNew(scope: scope);
+      expect(await ui.send('new question'), isTrue);
+      final expected = ['thread', ...ids.take(19)];
+      expectLists(expected);
+      final user = ui.recent.first;
+      final reply = await conversations.appendAssistantMessage(
+          conversationId: 'thread', content: 'reply');
+      pending.complete(AgentTurnSuccess(assistantMessage: reply.message));
+      await _until(
+          ui,
+          () =>
+              ui.recent.first == reply.conversation &&
+              ui.projectConversations['A']!.first == reply.conversation);
+      expect(reply.conversation.updatedAt.isAfter(user.updatedAt), isTrue);
+      expectLists(expected);
+    });
 
     for (final size in [1, 10, 100]) {
       test('send and retry point-read just the primary with $size models',

@@ -102,6 +102,13 @@ Learning Space home opens an independent Main Workspace. C0 supplies the
 expansion with lazily loaded persisted conversations, while the home remains an
 independent destination.
 
+Saving a User Message refreshes Recent and the list for the message's Learning
+Space if that list has been opened. A persisted Assistant reply, including one
+recovered on retry, refreshes the lists for its turn's scope. Global messages
+refresh Recent alone. Recent and each opened space accept their own latest
+read, including when a message is saved during expansion. Deleting a space
+discards its list and any pending result for that space.
+
 ### 4.2 File Library
 
 File Library must not expand in the global Sidebar as a Folder/File tree:
