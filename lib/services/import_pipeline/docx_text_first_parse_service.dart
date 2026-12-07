@@ -6,6 +6,7 @@ import '../../application/import/import_advanced_preferences.dart';
 import 'import_question_field_policy.dart';
 import 'local_question_assembler.dart';
 import 'single_question_repair_service.dart';
+import 'text_question_region.dart';
 import 'text_question_regionizer.dart';
 import 'document_signals.dart';
 
@@ -51,6 +52,8 @@ class DocxTextFirstParseService {
     required String sourceName,
     String? taskId,
     DocumentSignals? documentSignals,
+    ExplanationRetentionMode explanationRetentionMode =
+        ExplanationRetentionMode.subjectiveOnly,
   }) async {
     final preferencesLoader = _importPreferencesLoader;
     var importPreferences = ImportAdvancedPreferences.defaults;
@@ -77,10 +80,14 @@ class DocxTextFirstParseService {
       'repairPreferenceLoadFailed': repairPreferenceLoadFailed,
     };
 
-    final answerSplit = _answerMatcher.splitAnswerBlock(rawText);
+    final localSections = <DocxLocalSection>[];
+    final explanations = <int, String>{};
+    final answerSplit = _answerMatcher.splitAnswerBlock(rawText,
+        localSections: localSections, explanations: explanations);
 
-    final regionResult =
-        _regionizer.split(answerSplit.questionBodyText, answerSplit.answers);
+    final regionResult = _regionizer.split(
+        answerSplit.questionBodyText, answerSplit.answers,
+        localSections: localSections);
 
     diagnostics['regionizer'] = regionResult.diagnostics;
     diagnostics['answerCount'] = answerSplit.answers.length;
@@ -125,9 +132,19 @@ class DocxTextFirstParseService {
     for (final region in regionResult.regions) {
       final answer = answerSplit.answers[region.number];
 
-      final enrichedRegion = region.copyWith(answerText: answer);
+      final sourceNotes = [region.localExplanation, explanations[region.number]]
+          .whereType<String>()
+          .where((text) => text.isNotEmpty)
+          .join('\n');
+      final enrichedRegion =
+          region.copyWith(answerText: answer, localExplanation: sourceNotes);
 
       var assembly = _assembler.assemble(enrichedRegion);
+      final sourceAnswer =
+          assembly.question['standard_answer']?.toString() ?? '';
+      final sourceExplanation =
+          assembly.question['explanation']?.toString() ?? '';
+      final rawExplanation = assembly.question['raw_explanation']?.toString();
 
       if (assembly.rejected) {
         rejectedCount++;
@@ -141,8 +158,8 @@ class DocxTextFirstParseService {
           assembly = await _repairService.repair(
             region: enrichedRegion,
             localResult: assembly,
-            requireAnswer: true,
-            explanationRetentionMode: ExplanationRetentionMode.subjectiveOnly,
+            requireAnswer: sourceAnswer.trim().isNotEmpty,
+            explanationRetentionMode: explanationRetentionMode,
           );
         } else {
           repairSkippedByPreferenceCount++;
@@ -164,7 +181,17 @@ class DocxTextFirstParseService {
       final existing = questionsByNumber[questionNumber];
       if (existing == null ||
           _contentLength(assembly.question) > _contentLength(existing)) {
-        questionsByNumber[questionNumber] = assembly.question;
+        // Review identity and source-number metadata use the legacy q_num key.
+        final sourceOwned = <String, dynamic>{
+          ...assembly.question,
+          'q_num': questionNumber.toString(),
+          'standard_answer': sourceAnswer,
+          'explanation': sourceExplanation,
+          'raw_explanation': rawExplanation,
+          docxSectionFieldsV1Key: true,
+        }..remove('answer');
+        questionsByNumber[questionNumber] = const ImportQuestionFieldPolicy()
+            .applyToMap(sourceOwned, mode: explanationRetentionMode);
       }
     }
 

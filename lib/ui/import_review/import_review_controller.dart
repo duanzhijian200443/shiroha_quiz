@@ -465,6 +465,8 @@ class ImportReviewController extends ChangeNotifier {
       snapshotProvenance[index] = <String, dynamic>{
         for (final key in _safeSnapshotProvenanceKeys)
           if (source.containsKey(key)) key: source[key],
+        if (source[docxSectionFieldsV1Key] == true)
+          docxSectionFieldsV1Key: true,
       };
       final storedItemId = source[TaskManager.keyReviewItemId]?.toString();
       String? envelopeReviewItemId;
@@ -587,6 +589,12 @@ class ImportReviewController extends ChangeNotifier {
         continue;
       }
 
+      // Sectioned DOCX owns its answer and explanation independently.
+      // Opening Review must preserve an empty answer on that row.
+      if (_snapshotProvenance[item.originalIndex]?[docxSectionFieldsV1Key] ==
+          true) {
+        continue;
+      }
       final result = extractor.extract(
         questionNumber: item.originalIndex + 1,
         content: question.content,
