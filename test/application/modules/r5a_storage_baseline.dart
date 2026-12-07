@@ -18,10 +18,17 @@ String retainedR4StorageSource(String path, String source) {
     const original = '  Future<void> _onGeneratedProposalOpen(Database db)';
     const withIndex = '''  Future<void> _onWritableOpen(Database db) async {
     await _onGeneratedProposalOpen(db);
-    await db.execute("""
-      CREATE INDEX IF NOT EXISTS idx_questions_bank_page
-      ON questions(bank_name, created_at, COALESCE(id, '')) WHERE bank_name <> ''
-    """);
+    try {
+      await db.execute("""
+        CREATE INDEX IF NOT EXISTS idx_questions_bank_page
+        ON questions(bank_name, created_at, COALESCE(id, '')) WHERE bank_name <> ''
+      """);
+    } on DatabaseException catch (error) {
+      // BUSY (5), LOCKED (6) and FULL (13) defer this optional index to the
+      // next writable open. Extended codes keep their primary code in byte 0.
+      final code = (error.getResultCode() ?? 0) & 0xff;
+      if (code != 5 && code != 6 && code != 13) rethrow;
+    }
   }
 
 $original''';
