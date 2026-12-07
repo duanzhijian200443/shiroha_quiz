@@ -161,17 +161,13 @@ class GeneratedProposalReviewController extends ChangeNotifier {
         return;
       }
       session = local;
-      final result = await session!.read(proposalId);
-      final catalog = await session!.targets();
-      final states = <String, List<Object?>>{};
-      for (final item in result.items) {
-        states[item.itemId] =
-            await session!.evidenceState(proposalId, item.itemId);
-      }
+      final snapshot = await local.readReview(proposalId);
+      final catalog = await local.targets();
       if (!disposed) {
-        _adopt(result);
+        if (!local.isCurrent) generatedFail(GeneratedFailure.unauthorized);
+        _adopt(snapshot.proposal);
         targets = catalog;
-        evidence = states;
+        evidence = snapshot.evidence;
       }
     } catch (e) {
       if (!disposed) lastError = generatedReviewError(e);
@@ -481,19 +477,31 @@ class GeneratedProposalReviewController extends ChangeNotifier {
   }
 
   Future<void> refreshEvidence() async {
-    if (busy || proposal == null) return;
+    final loaded = proposal;
+    if (disposed || busy || loaded == null) return;
     isRefreshing = true;
     notifyListeners();
     try {
-      final states = <String, List<Object?>>{};
-      for (final item in proposal!.items) {
-        states[item.itemId] =
-            await session!.evidenceState(proposalId, item.itemId);
+      final local = session!;
+      final snapshot = await local.readReview(proposalId);
+      if (disposed) return;
+      if (!local.isCurrent) generatedFail(GeneratedFailure.unauthorized);
+      final current = snapshot.proposal;
+      if (current.reviewRevision != loadedReviewRevision ||
+          generatedCanonical(current.target.toJson()) !=
+              generatedCanonical(loaded.target.toJson())) {
+        hasConflict = true;
+        generatedFail(GeneratedFailure.staleRevision);
       }
-      if (!disposed) {
-        evidence = states;
-        lastError = null;
+      if (current.lifecycleStatus !=
+          (receipt == null
+              ? loaded.lifecycleStatus
+              : GeneratedStatus.committed)) {
+        hasConflict = true;
+        generatedFail(GeneratedFailure.terminalConflict);
       }
+      evidence = snapshot.evidence;
+      lastError = null;
     } catch (e) {
       if (!disposed) lastError = generatedReviewError(e);
     } finally {

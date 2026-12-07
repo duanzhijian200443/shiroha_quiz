@@ -873,23 +873,25 @@ final class GeneratedProposalRepository
     });
   }
 
-  /// Same R5A resolver, with read-only first-party ownership authority.
-  Future<List<Object?>> evidenceStateForLocalRead(
-      String proposalId, String itemId, GeneratedLocalReadAuthority authority) {
+  /// Resolve every item's sources against the same owner-scoped durable read.
+  Future<GeneratedReviewSnapshot> readReview(
+      String proposalId, GeneratedLocalReadAuthority authority) {
     authority.validate();
+    generatedToken(proposalId, uuid: true);
     return _query((db) async {
-      final p = await readGeneratedProposal(db, proposalId);
       authority.validate();
-      if (p.localOwner != authority.localOwner) {
-        generatedFail(GeneratedFailure.proposalUnavailable);
+      final proposal = await readGeneratedProposal(db, proposalId,
+          localOwner: authority.localOwner);
+      final states = <String, List<Object?>>{};
+      for (final item in proposal.items) {
+        authority.validate();
+        states[item.itemId] = await _evidence(db, proposal.target, item);
       }
-      final matches = p.items.where((i) => i.itemId == itemId);
-      if (matches.length != 1) {
-        generatedFail(GeneratedFailure.proposalUnavailable);
-      }
-      final states = await _evidence(db, p.target, matches.single);
       authority.validate();
-      return states;
+      return (
+        proposal: proposal,
+        evidence: Map<String, List<Object?>>.unmodifiable(states)
+      );
     });
   }
 

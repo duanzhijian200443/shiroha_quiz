@@ -26,53 +26,63 @@ final class GeneratedLocalAuthorityRepository
       GeneratedLocalReadAuthority authority) {
     authority.validate();
     return _query((db) async {
+      authority.validate();
       final banks = await db.rawQuery(
           'SELECT bank_name FROM questions UNION SELECT bank_name FROM bank_folders ORDER BY bank_name');
+      final folderRows =
+          await db.query('bank_folders', columns: ['bank_name', 'folder_name']);
+      final folders = {
+        for (final row in folderRows)
+          row['bank_name'] as String: row['folder_name'] as String
+      };
       final projects = await db.query('projects',
           columns: ['project_id', 'display_name'], orderBy: 'project_id');
-      final result = <GeneratedReviewTargetChoice>[];
+      final links = await db.query('project_banks',
+          columns: ['project_id', 'bank_name'],
+          orderBy: 'project_id, bank_name');
+      final projectBanks = <String, List<String>>{};
+      for (final link in links) {
+        (projectBanks[link['project_id'] as String] ??= [])
+            .add(link['bank_name'] as String);
+      }
+      final choicesByBank = <String, List<GeneratedReviewTargetChoice>>{};
       for (final bank in banks) {
         final name = bank['bank_name'] as String;
-        final folders = await db.query('bank_folders',
-            columns: ['folder_name'], where: 'bank_name=?', whereArgs: [name]);
-        final folder =
-            folders.isEmpty ? null : folders.single['folder_name'] as String;
-        result.add(GeneratedReviewTargetChoice(
-            GeneratedTarget(
-                bankName: name,
-                folderName: folder,
-                projectId: null,
-                projectBankNames: const []),
-            null));
-        for (final project in projects) {
-          final id = project['project_id'] as String;
-          final links = await db.query('project_banks',
-              columns: ['bank_name'],
-              where: 'project_id=?',
-              whereArgs: [id],
-              orderBy: 'bank_name');
-          final names = links.map((row) => row['bank_name'] as String).toList();
-          if (names.contains(name)) {
-            result.add(GeneratedReviewTargetChoice(
-                GeneratedTarget(
-                    bankName: name,
-                    folderName: folder,
-                    projectId: id,
-                    projectBankNames: names),
-                project['display_name'] as String));
-          }
+        choicesByBank[name] = [
+          GeneratedReviewTargetChoice(
+              GeneratedTarget(
+                  bankName: name,
+                  folderName: folders[name],
+                  projectId: null,
+                  projectBankNames: const []),
+              null)
+        ];
+      }
+      for (final project in projects) {
+        final id = project['project_id'] as String;
+        final names = projectBanks[id] ?? const <String>[];
+        for (final name in names) {
+          // A link outside the bank catalog belongs only in the snapshot.
+          choicesByBank[name]?.add(GeneratedReviewTargetChoice(
+              GeneratedTarget(
+                  bankName: name,
+                  folderName: folders[name],
+                  projectId: id,
+                  projectBankNames: names),
+              project['display_name'] as String));
         }
       }
       authority.validate();
-      return List.unmodifiable(result);
+      return List.unmodifiable(
+          choicesByBank.values.expand((choices) => choices));
     });
   }
 
   @override
-  Future<List<Object?>> evidenceState(String proposalId, String itemId,
-          GeneratedLocalReadAuthority authority) =>
+  Future<GeneratedReviewSnapshot> readReview(
+          String proposalId, GeneratedLocalReadAuthority authority) =>
       GeneratedProposalRepository(databaseHelper: _helper)
-          .evidenceStateForLocalRead(proposalId, itemId, authority);
+          .readReview(proposalId, authority);
 
   String _owner(Object? value) {
     if (value is! String || !_uuid.hasMatch(value)) {

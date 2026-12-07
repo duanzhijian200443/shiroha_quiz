@@ -261,11 +261,11 @@ separately authorized compatibility plan. Storage failures expose only
 `local_identity_persistence_failed`, never raw SQLite errors.
 
 `GeneratedLocalAuthorityFactory` is constructed only by first-party App
-composition. Its session exposes owner-scoped read-only `pending`/`read` through
-a narrow Application port; read authority has no confirmed target and cannot be
-passed to R5A mutation commands. Neither opening the Inbox nor reading a Proposal
-creates approval authority. Only the UI action confirming the target actually
-displayed calls `confirmDisplayedTarget`, which pins a separate
+composition. Its session exposes owner-scoped Proposal reads, Review snapshots
+and target choices through a narrow Application port. Read authority has no
+confirmed target and cannot be passed to R5A mutation commands. Neither opening
+the Inbox nor reading a Proposal creates approval authority. Only the UI action
+confirming the target actually displayed calls `confirmDisplayedTarget`, which pins a separate
 `GeneratedLocalContext` to that target and session. Reading historical target
 metadata is not user confirmation. R5A still owns revision/selection/target/
 evidence/duplicate validation and every formal transaction.
@@ -466,11 +466,18 @@ is introduced. Inbox defaults to durable pending work; its separate completed
 view reopens retained rejected batches and committed Receipts.
 
 Owner-scoped Application read sessions expose pending/completed/read, current
-target choices and evidence states. Target choices preserve exact nullable
-Folder and Project-bank snapshots; the existing R5A resolver supplies source
-states without granting command authority. Origin, target, requested/actual
-counts, mismatch warning, per-item decisions and source references remain
-visible. Text/InlineMath/BlockMath preview uses RichContentRenderer directly.
+target choices and a Review snapshot. Within one SQLite transaction, Review
+strictly decodes the owned Proposal once and resolves each item's evidence in
+stored order against that Proposal's target with the existing R5A resolver.
+The snapshot includes empty states for uncited items. Target choices read the
+union of question banks and folder-mapped banks, their nullable folders, and
+Project membership in one separate transaction. Each bank appears in name order
+with its local choice first, then linked Projects in ID order. A Project choice
+includes its complete sorted bank membership, even for links outside the bank
+catalog. Only catalog banks can appear as choices. Origin, target,
+requested/actual counts, mismatch warning, per-item decisions and source
+references remain visible. Text/InlineMath/BlockMath preview uses
+RichContentRenderer directly.
 
 The node editor preserves existing node order/types and literal values. It may
 append admitted text/math nodes; it does not project/reparse fields, edit kind,
@@ -484,9 +491,12 @@ Controller queues finite ordered operations and saves one R5A Review Flush after
 explicit confirmation of the displayed target. Its loaded revision is replaced
 only by the returned durable revision. Stale CAS preserves local operations and
 blocks automatic resubmission; reload with local work requires explicit discard.
-Source refresh preserves originals; acknowledging the displayed stale/unavailable
-state queues the exact R5A acknowledgement. Rebind requires explicit target
-confirmation, clears decisions/acknowledgements, and must be saved and reviewed.
+Source refresh updates only the evidence for the loaded revision, target and
+lifecycle. Concurrent changes leave the displayed evidence, working edits and
+revision intact and require explicit reload. Acknowledging the displayed
+stale/unavailable state queues the exact R5A acknowledgement. Rebind requires
+explicit target confirmation, clears decisions/acknowledgements, and must be
+saved and reviewed.
 Normal return prompts save/discard with local work and executes no terminal
 command. Busy operations block duplicate actions/return. Closing during async
 identity load releases the late session instead of retaining it.

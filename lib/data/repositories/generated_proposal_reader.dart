@@ -20,10 +20,14 @@ String generatedSha(Object? value) {
 
 /// Retained storage compatibility reader; independent of runtime contribution.
 Future<GeneratedQuestionProposal> readGeneratedProposal(
-    DatabaseExecutor db, String id) async {
+    DatabaseExecutor db, String id,
+    {String? localOwner}) async {
   try {
     final headers = await db.query('generated_question_proposals',
-        where: 'proposal_id = ?', whereArgs: [id]);
+        where: localOwner == null
+            ? 'proposal_id = ?'
+            : 'proposal_id = ? AND local_owner = ?',
+        whereArgs: [id, if (localOwner != null) localOwner]);
     if (headers.length != 1) {
       generatedFail(GeneratedFailure.proposalUnavailable);
     }

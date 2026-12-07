@@ -1181,13 +1181,16 @@ content or enter the STAGE handler. One Application-owned request binds identica
 Session S, E, effective runtime generation, original current Grant revision R,
 exact bank/nullable Project/Folder (including Project bank snapshot), and this
 Submission. Preparation revalidates the original READ selection AND independently
-checks P3 STAGE/Scope/Egress against an App-minted local Review target. That READ
-selection supplies no STAGE permission or evidence consent. The current
-FirstPartyExternalAccess UI view displays this target and accepts one explicit
-user approve/reject action. A local view object is never a wire approval ticket.
+checks P3 STAGE/Scope/Egress against an App-minted local Review target. The
+local catalog supplies the complete Project bank snapshot defined in the
+generated Proposal contract §9. The READ selection supplies no STAGE
+permission or evidence consent. The current FirstPartyExternalAccess UI view
+displays this target and accepts one explicit user approve/reject action.
+A local view object is never a wire approval ticket.
 Confirmation revalidates authentication, identical S/E, R, generation, enablement,
-current target and caller availability before and after calling original P3
-`approveTarget(S, target, [])` and P8 `openStage(E, approved)`. P8/P7/P3 and the
+current target (including its Project bank relations) and caller availability
+before and after calling original P3 `approveTarget(S, target, [])` and P8
+`openStage(E, approved)`. P8/P7/P3 and the
 owning publication transaction keep every existing check; no COMMIT is granted.
 
 | Phase | Fixed bound / accounting |

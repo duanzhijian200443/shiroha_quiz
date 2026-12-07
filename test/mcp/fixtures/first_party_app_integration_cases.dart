@@ -7,6 +7,7 @@ import 'package:path/path.dart' as p;
 import 'package:uuid/uuid.dart';
 import 'package:shiroha_quiz/application/backup/backup_restore_coordinator.dart';
 import 'package:shiroha_quiz/application/capabilities/capability.dart';
+import 'package:shiroha_quiz/application/external/external_authorization.dart';
 import 'package:shiroha_quiz/application/external/first_party_external_access.dart';
 import 'package:shiroha_quiz/application/external/local_authorization_service.dart';
 import 'package:shiroha_quiz/application/file_library/library_folder_service.dart';
@@ -23,6 +24,7 @@ import 'package:shiroha_quiz/data/repositories/external_file_read_repository.dar
 import 'package:shiroha_quiz/data/repositories/external_study_read_repository.dart';
 import 'package:shiroha_quiz/domain/backup/backup_failure.dart';
 import 'package:shiroha_quiz/domain/backup/backup_manifest.dart';
+import 'package:shiroha_quiz/domain/generated_question/generated_question_contract.dart';
 import 'package:shiroha_quiz/mcp/vnext_mcp_server.dart';
 import 'package:shiroha_quiz/services/backup/backup_disk_space.dart';
 import 'package:shiroha_quiz/services/backup/backup_restore_runtime.dart';
@@ -199,6 +201,39 @@ void registerFirstPartyAppIntegrationTests() {
       expect((await f.controls.status()).approvedTargets, 0);
       expect((await f.stage(await f.context(), key: 'after-reenable'))['error'],
           isNotNull);
+    });
+
+    test(
+        'local STAGE confirmation requires the displayed choice and current complete Project snapshot',
+        () async {
+      await f.enable();
+      final displayed = (await f.controls.targets()).firstWhere((choice) =>
+          choice.target.bankName == 'bank' &&
+          choice.target.projectId == f.files.project);
+      final current = (await f.controls.targets()).firstWhere((choice) =>
+          choice.target.bankName == 'bank' &&
+          choice.target.projectId == f.files.project);
+      expect(current.target.toJson(), displayed.target.toJson());
+      await expectLater(f.controls.approveTarget(displayed),
+          throwsA(isA<ExternalAuthException>()));
+
+      await f.files.s.h.db.insert('project_banks', {
+        'project_id': f.files.project,
+        'bank_name': 'relation-only',
+      });
+      await expectLater(f.controls.approveTarget(current),
+          failure(GeneratedFailure.targetChanged));
+      expect((await f.controls.status()).approvedTargets, 0);
+      final refreshed = await f.controls.targets();
+      expect(refreshed.map((choice) => choice.target.bankName),
+          isNot(contains('relation-only')));
+      final selected = refreshed.firstWhere((choice) =>
+          choice.target.bankName == 'bank' &&
+          choice.target.projectId == f.files.project);
+      expect(selected.target.projectBankNames, contains('relation-only'));
+      await f.controls.approveTarget(selected);
+      expect((await f.controls.status()).approvedTargets, 1);
+      expect(await f.files.s.h.count('generated_question_proposals'), 0);
     });
 
     test(

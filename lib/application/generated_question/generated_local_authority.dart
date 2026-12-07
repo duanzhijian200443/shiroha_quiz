@@ -42,9 +42,15 @@ abstract interface class GeneratedLocalProposalReadPort {
       GeneratedLocalReadAuthority authority);
   Future<GeneratedQuestionProposal> read(
       String proposalId, GeneratedLocalReadAuthority authority);
-  Future<List<Object?>> evidenceState(
-      String proposalId, String itemId, GeneratedLocalReadAuthority authority);
+  Future<GeneratedReviewSnapshot> readReview(
+      String proposalId, GeneratedLocalReadAuthority authority);
 }
+
+/// The durable Proposal and its current per-item sources from one read.
+typedef GeneratedReviewSnapshot = ({
+  GeneratedQuestionProposal proposal,
+  Map<String, List<Object?>> evidence,
+});
 
 final class GeneratedReviewTargetChoice {
   const GeneratedReviewTargetChoice(this.target, this.projectName);
@@ -124,11 +130,10 @@ final class GeneratedLocalAuthoritySession {
     return result;
   }
 
-  Future<List<Object?>> evidenceState(String proposalId, String itemId) async {
+  Future<GeneratedReviewSnapshot> readReview(String proposalId) async {
     final authority = _readAuthority;
     authority.validate();
-    final result =
-        await _proposals.evidenceState(proposalId, itemId, authority);
+    final result = await _proposals.readReview(proposalId, authority);
     authority.validate();
     return result;
   }
