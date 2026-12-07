@@ -1,14 +1,23 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shiroha_quiz/application/generated_question/generated_question_service.dart';
 import 'package:shiroha_quiz/data/repositories/generated_proposal_reader.dart';
 import 'package:shiroha_quiz/domain/generated_question/generated_question_contract.dart';
+import 'package:shiroha_quiz/domain/source/source_ref.dart';
 import 'package:shiroha_quiz/ui/generated_question/generated_proposal_controllers.dart';
 // ignore: depend_on_referenced_packages
 import 'package:sqflite_common/sqflite_logger.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+import 'package:uuid/uuid.dart';
 
+import '../../application/generated_question/external_origin_test_support.dart'
+    show insertPendingGeneratedHistory;
 import 'generated_ui_test_support.dart';
 
-typedef _Read = ({String sql, DatabaseExecutor client});
+typedef _Read = ({
+  String sql,
+  List<Object?> arguments,
+  DatabaseExecutor client
+});
 
 GeneratedProposalReviewController _review(
     GeneratedUiHarness h, GeneratedQuestionProposal proposal) {
@@ -34,7 +43,11 @@ Future<List<_Read>> _observeSelects(GeneratedUiHarness h,
     if (observing &&
         event is SqfliteLoggerSqlEvent<List<Map<String, Object?>>> &&
         event.sql.trimLeft().startsWith('SELECT')) {
-      reads.add((sql: event.sql, client: event.client));
+      reads.add((
+        sql: event.sql,
+        arguments: event.arguments as List<Object?>? ?? const [],
+        client: event.client
+      ));
       onSelect?.call(event.sql);
     }
   }));
@@ -43,7 +56,210 @@ Future<List<_Read>> _observeSelects(GeneratedUiHarness h,
   return reads;
 }
 
+Future<GeneratedQuestionProposal> _retainedReview(GeneratedUiHarness h,
+    List<GeneratedEvidence> evidence, List<Map<String, Object?>> items) {
+  final input = GeneratedQuestionAdmission(idFactory: const Uuid().v4)
+      .admitContent(submission(items: items), evidence);
+  return insertPendingGeneratedHistory(h.storage, input,
+      owner: h.fixtureSession.localOwner);
+}
+
+Future<void> _projectTarget(
+    GeneratedUiHarness h, List<GeneratedEvidence> sources) async {
+  final db = h.storage.db;
+  await db.insert('projects',
+      {'project_id': 'project', 'display_name': 'Space', 'created_at': 0});
+  await db
+      .insert('project_banks', {'project_id': 'project', 'bank_name': 'bank'});
+  for (final source in sources) {
+    await db.insert(
+        'project_files', {'project_id': 'project', 'file_id': source.fileId});
+  }
+  h.storage.target = GeneratedTarget(
+      bankName: 'bank',
+      folderName: 'folder',
+      projectId: 'project',
+      projectBankNames: ['bank']);
+}
+
 void registerGeneratedReviewReadCases(GeneratedUiHarness Function() harness) {
+  test('50 items with 400 Project references read eight distinct files once',
+      () async {
+    final h = harness();
+    final sources = <GeneratedEvidence>[];
+    for (var i = 0; i < 8; i++) {
+      sources.addAll(await h.addSource(
+          file: 'file-$i',
+          key: 'evidence-$i',
+          source: '11111111-1111-4111-8111-${i.toString().padLeft(12, '0')}'));
+    }
+    await _projectTarget(h, sources);
+    final keys = sources.reversed.map((e) => e.evidenceKey).toList();
+    final p = await h.stage(items: [
+      for (var i = 0; i < 50; i++)
+        candidate(key: 'item-$i', stem: 'Synthetic item $i', evidence: keys)
+    ], evidence: sources);
+    final reads = await _observeSelects(h);
+    final review = await h.fixtureSession.readReview(p.proposalId);
+    expect(review.evidence.keys, p.items.map((item) => item.itemId));
+    for (final states in review.evidence.values) {
+      expect(states, [
+        for (final e in sources.reversed)
+          {
+            'evidenceKey': e.evidenceKey,
+            'status': 'authorized',
+            'currentRevision': e.artifactRevision,
+            'currentDigest': e.artifactDigest,
+          },
+      ]);
+    }
+    expect(reads.map((r) => r.client).toSet().single, isA<Transaction>());
+    expect(reads, hasLength(5 + 1));
+    final lookup = reads.last;
+    expect(lookup.arguments,
+        unorderedEquals([for (final e in sources) e.fileId, 'project']));
+    final rows = await h.storage.db.rawQuery(lookup.sql, lookup.arguments);
+    expect(rows, hasLength(8));
+    expect(
+        rows.first.keys,
+        unorderedEquals(
+            ['file_id', 'artifact_id', 'revision', 'payload_sha256']));
+    final plan = await h.storage.db
+        .rawQuery('EXPLAIN QUERY PLAN ${lookup.sql}', lookup.arguments);
+    expect(plan.map((row) => row['detail']),
+        everyElement(isNot(contains('SCAN'))));
+  });
+
+  test('retained sources cross two key batches and close between them',
+      () async {
+    final h = harness();
+    final first = (await h.addSource(file: 'file-0', key: 'key-0')).single;
+    final last = (await h.addSource(
+            file: 'file-256',
+            key: 'key-256',
+            source: '22222222-2222-4222-8222-222222222222'))
+        .single;
+    final sources = [
+      first,
+      for (var i = 1; i < 256; i++)
+        GeneratedEvidence(
+            evidenceKey: 'key-$i',
+            sourceRef: first.sourceRef,
+            fileId: 'file-$i',
+            artifactRevision: 1,
+            artifactDigest: first.artifactDigest),
+      last
+    ];
+    // STAGE admits at most 256 context entries. The retained reader accepts
+    // up to 50 items with eight soft references each.
+    final p = await _retainedReview(h, sources, [
+      for (var i = 0; i < sources.length; i += 8)
+        candidate(
+            key: 'item-$i',
+            stem: 'Synthetic item $i',
+            evidence:
+                sources.skip(i).take(8).map((e) => e.evidenceKey).toList())
+    ]);
+    var closeOnLookup = false;
+    final reads = await _observeSelects(h, onSelect: (sql) {
+      if (closeOnLookup && sql.contains(' FROM parsed_artifacts ')) {
+        h.fixtureSession.close();
+      }
+    });
+    final review = await h.fixtureSession.readReview(p.proposalId);
+    expect(reads, hasLength(5 + 2));
+    expect(reads.map((r) => r.client).toSet().single, isA<Transaction>());
+    expect(reads[5].arguments, sources.take(256).map((e) => e.fileId));
+    expect(reads[6].arguments, [last.fileId]);
+    expect(review.evidence.keys, p.items.map((i) => i.itemId));
+    expect(review.evidence.values.expand((states) => states), [
+      for (final e in sources)
+        {
+          'evidenceKey': e.evidenceKey,
+          'status': e == first || e == last ? 'authorized' : 'unavailable',
+          'currentRevision': e == first || e == last ? 1 : null,
+          'currentDigest': e == first || e == last ? e.artifactDigest : null,
+        }
+    ]);
+    reads.clear();
+    closeOnLookup = true;
+    await expectLater(h.fixtureSession.readReview(p.proposalId),
+        failure(GeneratedFailure.unauthorized));
+    expect(reads, hasLength(5 + 1));
+  });
+
+  test(
+      'references to one file resolve their own artifact identity, revision and digest',
+      () async {
+    final h = harness();
+    final current = (await h.addSource()).single;
+    GeneratedEvidence claim(String key,
+            {SourceRef? source, int revision = 1, String? digest}) =>
+        GeneratedEvidence(
+            evidenceKey: key,
+            sourceRef: source ?? current.sourceRef,
+            fileId: current.fileId,
+            artifactRevision: revision,
+            artifactDigest: digest ?? current.artifactDigest);
+    final sources = [
+      current,
+      claim('revision', revision: 2),
+      claim('digest', digest: 'a' * 64),
+      claim('replaced',
+          source: SourceRef.document(
+              sourceId: '22222222-2222-4222-8222-222222222222')),
+      claim('point',
+          source: SourceRef.at(
+              sourceId: current.sourceRef.sourceId,
+              point: SourcePoint.page(pageNumber: 1))),
+    ];
+    final p = await _retainedReview(h, sources, [
+      candidate(evidence: ['replaced', 'revision', 'point']),
+      candidate(key: 'other', stem: 'Other', evidence: ['digest', 'evidence']),
+    ]);
+    final review = await h.fixtureSession.readReview(p.proposalId);
+    Map<String, Object?> state(String key, String status) => {
+          'evidenceKey': key,
+          'status': status,
+          'currentRevision': status == 'unavailable' ? null : 1,
+          'currentDigest':
+              status == 'unavailable' ? null : current.artifactDigest,
+        };
+    expect(review.evidence, {
+      p.items.first.itemId: [
+        state('replaced', 'unavailable'),
+        state('revision', 'stale'),
+        state('point', 'authorized')
+      ],
+      p.items.last.itemId: [
+        state('digest', 'stale'),
+        state('evidence', 'authorized')
+      ],
+    });
+
+    await h.storage.db.update('parsed_artifacts', {'revision': 3},
+        where: 'file_id=?', whereArgs: [current.fileId]);
+    await expectLater(
+        h.storage.service.flush(
+            GeneratedReviewFlush.fromJson({
+              'proposalId': p.proposalId,
+              'expectedReviewRevision': p.reviewRevision,
+              'operations': [
+                {
+                  'type': 'acknowledge',
+                  'itemId': p.items.first.itemId,
+                  'evidenceState': review.evidence[p.items.first.itemId]
+                }
+              ]
+            }),
+            h.fixtureSession.confirmDisplayedTarget(p.target)),
+        failure(GeneratedFailure.staleEvidence));
+    await h.storage.db.update('parsed_artifacts', {'payload_sha256': 'x' * 64},
+        where: 'file_id=?', whereArgs: [current.fileId]);
+    await expectLater(h.fixtureSession.readReview(p.proposalId),
+        failure(GeneratedFailure.invalidSubmission));
+  });
+
   test('50 uncited items load and refresh through the real Review controller',
       () async {
     final h = harness();
@@ -121,20 +337,7 @@ void registerGeneratedReviewReadCases(GeneratedUiHarness Function() harness) {
           key: 'other',
           source: '22222222-2222-4222-8222-222222222222')
     ];
-    final db = h.storage.db;
-    await db.insert('projects',
-        {'project_id': 'project', 'display_name': 'Space', 'created_at': 0});
-    await db.insert(
-        'project_banks', {'project_id': 'project', 'bank_name': 'bank'});
-    for (final source in sources) {
-      await db.insert(
-          'project_files', {'project_id': 'project', 'file_id': source.fileId});
-    }
-    h.storage.target = GeneratedTarget(
-        bankName: 'bank',
-        folderName: 'folder',
-        projectId: 'project',
-        projectBankNames: ['bank']);
+    await _projectTarget(h, sources);
     final p = await h.stage(items: [
       candidate(key: 'z', evidence: ['other', 'evidence']),
       candidate(key: 'a', stem: 'Uncited'),
@@ -155,6 +358,10 @@ void registerGeneratedReviewReadCases(GeneratedUiHarness Function() harness) {
     final operations = controller.localPendingOperations;
     await h.storage.db
         .delete('project_files', where: 'file_id=?', whereArgs: ['second']);
+    await h.storage.db.insert('projects',
+        {'project_id': 'other', 'display_name': 'Other', 'created_at': 0});
+    await h.storage.db
+        .insert('project_files', {'project_id': 'other', 'file_id': 'second'});
     await h.storage.db.update('parsed_artifacts', {'revision': 2},
         where: 'file_id=?', whereArgs: ['source-file']);
     reads.clear();
@@ -175,8 +382,7 @@ void registerGeneratedReviewReadCases(GeneratedUiHarness Function() harness) {
           [],
           [('evidence', 'stale')]
         ]);
-    // Three cited references resolve file, artifact and Project membership each.
-    expect(reads, hasLength(5 + 9));
+    expect(reads, hasLength(5 + 1));
     expect(reads.map((r) => r.client).toSet().single, isA<Transaction>());
   });
 

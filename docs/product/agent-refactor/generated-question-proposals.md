@@ -467,14 +467,19 @@ view reopens retained rejected batches and committed Receipts.
 
 Owner-scoped Application read sessions expose pending/completed/read, current
 target choices and a Review snapshot. Within one SQLite transaction, Review
-strictly decodes the owned Proposal once and resolves each item's evidence in
-stored order against that Proposal's target with the existing R5A resolver.
-The snapshot includes empty states for uncited items. Target choices read the
-union of question banks and folder-mapped banks, their nullable folders, and
-Project membership in one separate transaction. Each bank appears in name order
-with its local choice first, then linked Projects in ID order. A Project choice
-includes its complete sorted bank membership, even for links outside the bank
-catalog. Only catalog banks can appear as choices. Origin, target,
+strictly decodes the owned Proposal once. It reads current artifact identity,
+revision and digest for distinct cited file IDs in batches of at most 256,
+requiring the library file and any target Project membership to exist.
+The R5A resolver compares each stored reference's own source identity, revision
+and digest against those rows in item and reference order. Uncited items have
+empty states. Source metadata is scoped to this read. Acknowledgement and
+formal approval reread the current evidence in their own write transactions.
+
+Target choices read the union of question banks and folder-mapped banks, their
+nullable folders, and Project membership in one separate transaction. Each bank
+appears in name order with its local choice first, then linked Projects in ID
+order. A Project choice includes its complete sorted bank membership, even for
+links outside the bank catalog. Only catalog banks can appear as choices. Origin, target,
 requested/actual counts, mismatch warning, per-item decisions and source
 references remain visible. Text/InlineMath/BlockMath preview uses
 RichContentRenderer directly.
