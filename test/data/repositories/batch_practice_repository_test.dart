@@ -19,6 +19,8 @@ import 'package:shiroha_quiz/domain/attempt/answer_attempt.dart';
 import 'package:sqflite_common/sqflite_logger.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+typedef _ItemWrite = ({String method, int rows, bool noResult});
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   late Database db;
@@ -79,20 +81,47 @@ void main() {
               columns: ['duration_ms'], where: 'id=?', whereArgs: [id]))
           .single['duration_ms'] as int?;
 
-  Future<BatchPracticeRepository> observeSql(
-      void Function(SqfliteLoggerSqlEvent) observe) async {
-    // The test connection records SQL without changing the production factory.
+  Future<BatchPracticeRepository> observeDatabase(
+      SqfliteLoggerOptions options) async {
     // ignore: experimental_member_use
     final factory = SqfliteDatabaseFactoryLogger(databaseFactoryFfiNoIsolate,
-        options: SqfliteLoggerOptions(log: (event) {
-      if (event is SqfliteLoggerSqlEvent) observe(event);
-    }));
+        options: options);
     final observed = await factory.openDatabase(db.path,
         options: OpenDatabaseOptions(
             singleInstance: false,
             onConfigure: (db) => db.execute('PRAGMA foreign_keys = ON')));
     addTearDown(observed.close);
     return BatchPracticeRepository(Future.value(observed));
+  }
+
+  Future<BatchPracticeRepository> observeSql(
+          void Function(SqfliteLoggerSqlEvent) observe) =>
+      observeDatabase(SqfliteLoggerOptions(log: (event) {
+        if (event is SqfliteLoggerSqlEvent) observe(event);
+      }));
+
+  Future<BatchPracticeRepository> observeItemWrites(List<_ItemWrite> writes) {
+    bool insertsItem(Map operation) => (operation['sql'] as String? ?? '')
+        .contains('INTO batch_practice_items ');
+    // The invoke logger reports one call for a batch, including its SQL operations.
+    return observeDatabase(SqfliteLoggerOptions(
+        type: SqfliteDatabaseFactoryLoggerType.invoke,
+        log: (event) {
+          if (event is! SqfliteLoggerInvokeEvent) return;
+          final args = event.arguments;
+          if (args is! Map) return;
+          final statements = event.method == 'batch'
+              ? (args['operations'] as List).cast<Map>()
+              : [args];
+          final rows = statements.where(insertsItem).length;
+          if (rows > 0) {
+            writes.add((
+              method: event.method,
+              rows: rows,
+              noResult: args['noResult'] == true
+            ));
+          }
+        }));
   }
 
   Future<void> expectMatchesReload(BatchPracticeSession returned) async {
@@ -152,6 +181,125 @@ void main() {
       expect(state['reps'], 0);
     }
   }
+
+  for (final (count, sizes) in const [
+    (1, [1]),
+    (40, [40]),
+    (64, [64]),
+    (65, [64, 1]),
+  ]) {
+    test('formal start batches $count positions and resume writes none',
+        () async {
+      final questions = [
+        for (var i = 0; i < count; i++) await seed('q-$i', type: i % 4)
+      ];
+      final selected = batchPracticeCandidates(questions.reversed);
+      final origin = PracticeOrigin.plan('Bank', 'adopted-plan');
+      const prefs = (strategy: PracticeStrategy.mixed, manualRating: true);
+      final mode = count.isEven ? PracticeMode.batch : PracticeMode.immediate;
+      final writes = <_ItemWrite>[];
+      final observed = await observeItemWrites(writes);
+      final round =
+          await observed.startFormal(origin, 'Bank', selected, prefs, mode);
+      expect(writes.where((write) => write.method != 'batch').length, 0,
+          reason: 'Individual item-insert driver calls');
+      expect(writes, [
+        for (final size in sizes) (method: 'batch', rows: size, noResult: true)
+      ]);
+
+      final rows = await db.query('batch_practice_items', orderBy: 'position');
+      expect(rows.map((row) => row['session_id']), everyElement(round.id));
+      expect(
+          rows.map((row) => row['position']), List.generate(count, (i) => i));
+      expect(rows.map((row) => row['question_id']),
+          selected.map((q) => q.storageId));
+      expect(rows.map((row) => row['fingerprint']),
+          selected.map((q) => q.practiceFingerprint));
+      expect(rows.map((row) => row['modality']),
+          [for (var i = count - 1; i >= 0; i--) i % 4 < 2 ? 'choice' : 'text']);
+      final ids = rows.map((row) => row['id']).toList();
+      expect(ids.toSet(), hasLength(count));
+      expect(round.items.map((item) => item.id), ids);
+      expect(round.origin?.key, origin.key);
+      expect(round.mode, mode);
+      expect(round.strategy, prefs.strategy);
+      expect(round.manualRating, isTrue);
+      expect(round.phase, BatchPracticePhase.answering);
+      expect(round.currentIndex, 0);
+      expect(round.revision, 1);
+      await expectMatchesReload(round);
+
+      writes.clear();
+      final reopened = await observed.startFormal(
+          origin,
+          'Bank',
+          const [],
+          (strategy: PracticeStrategy.self, manualRating: false),
+          mode == PracticeMode.batch
+              ? PracticeMode.immediate
+              : PracticeMode.batch);
+      expect(reopened.id, round.id);
+      expect(reopened.mode, mode);
+      expect(reopened.strategy, prefs.strategy);
+      expect(reopened.manualRating, isTrue);
+      expect(reopened.items.map((item) => item.id), ids);
+      expect(writes, isEmpty);
+    });
+  }
+
+  test('later item batch failure restores both completed rounds on replacement',
+      () async {
+    final selected = batchPracticeCandidates(
+        [for (var i = 0; i < 67; i++) await seed('q-$i')]);
+    final origin = PracticeOrigin.bank('Bank', null);
+    const prefs = (strategy: PracticeStrategy.smart, manualRating: false);
+    final one = [selected.first];
+    var immediate = await repo.startFormal(
+        origin, 'Bank', one, prefs, PracticeMode.immediate);
+    immediate = await repo.skipItem(immediate, immediate.items.single.id);
+    var batch =
+        await repo.startFormal(origin, 'Bank', one, prefs, PracticeMode.batch);
+    batch = await repo.confirm(await repo.freeze(batch));
+    expect([immediate.phase, batch.phase],
+        everyElement(BatchPracticePhase.completed));
+
+    final writes = <_ItemWrite>[];
+    final observed = await observeItemWrites(writes);
+    Future<BatchPracticeSession> replace(
+            List<BatchPracticeCandidate> candidates) =>
+        observed.startFormal(
+            origin, 'Bank', candidates, prefs, PracticeMode.batch,
+            replacing: immediate.id);
+    final stale = [...selected];
+    stale[65] = (storageId: stale[65].storageId, practiceFingerprint: '0' * 64);
+    await expectRollback(
+        () => replace(stale), throwsA(isA<BatchPracticeConflict>()));
+    expect(writes, [(method: 'batch', rows: 64, noResult: true)]);
+
+    // Abort after the first 64 and the first row of the second batch exist.
+    await db.execute(
+        '''CREATE TRIGGER abort_late_item BEFORE INSERT ON batch_practice_items
+      WHEN NEW.position=65 AND
+        (SELECT COUNT(*) FROM batch_practice_items WHERE session_id=NEW.session_id)=65
+      BEGIN SELECT RAISE(ABORT, 'synthetic late item'); END''');
+    writes.clear();
+    await expectRollback(
+        () => replace(selected),
+        throwsA(isA<DatabaseException>().having((error) => error.toString(),
+            'trigger', contains('synthetic late item'))));
+    expect(writes, [
+      (method: 'batch', rows: 64, noResult: true),
+      (method: 'batch', rows: 3, noResult: true)
+    ]);
+    await db.execute('DROP TRIGGER abort_late_item');
+    final fresh = await replace(selected);
+    expect((await db.query('batch_practice_sessions')).single['id'], fresh.id);
+    expect(
+        (await db.query('batch_practice_items'))
+            .map((row) => row['session_id']),
+        everyElement(fresh.id));
+    expect(fresh.items, hasLength(67));
+  });
 
   test('bank summaries count persisted progress without reconciling sources',
       () async {
