@@ -161,9 +161,14 @@ final class ConversationController extends ChangeNotifier {
   String? _activeDiagnosticId;
   int _turnEpoch = 0;
   int _threadRevision = 0;
+  int _selectionRevision = 0;
   int _recentRevision = 0;
   final _projectListRequests = <String, Object>{};
   bool _disposed = false;
+
+  /// Identifies a visit to a conversation or draft. Saving its first message
+  /// and updating its history both keep the same selection.
+  int get selectionRevision => _selectionRevision;
 
   /// OBS-1 safe diagnostic snapshot of the last failed turn; null otherwise.
   /// Never contains message content, tool payloads, RAG passages, provider
@@ -291,6 +296,7 @@ final class ConversationController extends ChangeNotifier {
     }
     _pendingOpen = null;
     _pendingOlderPage = null;
+    _selectionRevision++;
     activeThread = null;
     composer.clear();
     _threadRevision++;
@@ -427,6 +433,7 @@ final class ConversationController extends ChangeNotifier {
         conversationId: conversationId,
       );
       if (_pendingOpen != request || !canChangeConversation) return false;
+      _selectionRevision++;
       activeThread = loaded;
       _threadRevision++;
       draftFileIds.clear();
@@ -467,6 +474,7 @@ final class ConversationController extends ChangeNotifier {
       return false;
     }
     final selectedId = activeThread?.conversation.conversationId;
+    final selection = _selectionRevision;
     final scope = currentScope;
     if (scope.isUnavailableLearningSpace) {
       errorMessage = _safeWriteError(ConversationFailure.scopeUnavailable);
@@ -484,6 +492,7 @@ final class ConversationController extends ChangeNotifier {
     notifyListeners();
 
     late final Conversation saved;
+    late final ConversationScope savedViewScope;
     late final bool scopeChanged;
     try {
       final configurationFailure = await _loadConfigurationFailure();
@@ -529,7 +538,8 @@ final class ConversationController extends ChangeNotifier {
           activeThread?.conversation.conversationId != saved.conversationId) {
         return false;
       }
-      scopeChanged = saved.scope != scope || currentScope != scope;
+      savedViewScope = currentScope;
+      scopeChanged = saved.scope != scope || savedViewScope != scope;
       if (scopeChanged) {
         _clearTurnPresentation(clearRetry: true);
         errorMessage = '消息已保存，对话范围已变更，请确认后再继续';
@@ -566,15 +576,16 @@ final class ConversationController extends ChangeNotifier {
     await _refreshLists(
       projectIds: [saved.scope.projectId],
       onError: (_) {
-        if (!scopeChanged && _isCurrentTarget(saved.conversationId, scope)) {
+        if (selection == _selectionRevision &&
+            !scopeChanged &&
+            _isCurrentTarget(saved.conversationId, scope)) {
           errorMessage = conversationReadSafeError;
         }
       },
     );
     notifyListeners();
-    return scopeChanged
-        ? !_disposed
-        : _isCurrentTarget(saved.conversationId, scope);
+    return selection == _selectionRevision &&
+        _isCurrentTarget(saved.conversationId, savedViewScope);
   }
 
   bool _isCurrentTarget(String? id, ConversationScope scope) =>
@@ -995,6 +1006,7 @@ final class ConversationController extends ChangeNotifier {
       _retryUserMessageId = null;
     }
     if (activeThread?.conversation.conversationId == conversationId) {
+      _selectionRevision++;
       artifacts.clearPresentation();
       activeThread = null;
       _threadRevision++;
@@ -1159,6 +1171,7 @@ final class ConversationController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _selectionRevision++;
     _initialListLoad = null;
     _projectListRequests.clear();
     loadingProjectIds.clear();

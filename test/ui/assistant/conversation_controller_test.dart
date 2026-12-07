@@ -152,6 +152,36 @@ void main() {
       expect(controller.canRetry, isFalse);
     });
 
+    test('a saved send cannot report success to a later visit to the same ID',
+        () async {
+      final repository = _MemoryRepository();
+      await repository.seedConversation('A', 'seed');
+      final preflight = Completer<void>();
+      var starts = 0;
+      final controller = _controller(repository, settingsGate: preflight,
+          start: ({required conversationId, required userMessageId}) {
+        starts++;
+        return _TurnHarness().session;
+      });
+      addTearDown(controller.dispose);
+      await controller.openConversation('A');
+      final sending = controller.send('saved');
+      final scope = ConversationScope.learningSpace('space');
+      await repository.moveConversation(
+          conversationId: 'A', targetScope: scope, movedAt: repository.tick());
+      final recent = repository.nextRecentGate = Completer<void>();
+      preflight.complete();
+      await repository.recentReadStarted.future;
+      expect(starts, 0);
+      expect(controller.startNew(), isTrue);
+      expect(await controller.openConversation('A'), isTrue);
+      recent.complete();
+      expect(await sending, isFalse);
+      expect(controller.activeThread!.messages.last.content, 'saved');
+      expect(controller.recent.single.scope, scope);
+      expect(controller.errorMessage, isNull);
+    });
+
     test('retry refreshes its original space on an already-completed reply',
         () async {
       final repository = _MemoryRepository();

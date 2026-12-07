@@ -157,14 +157,26 @@ final class _MemoryConversations extends Fake
     implements ConversationRepositoryPort {
   bool failListReads = false;
   FutureOr<ConversationThreadSlice>? olderPage;
+  _PendingRead<void>? nextRecentRead;
 
   @override
   Future<ConversationThreadSlice> loadConversation({
     required String conversationId,
     required int limit,
     int? beforeSequence,
-  }) async =>
-      olderPage!;
+  }) async {
+    if (olderPage case final page?) return page;
+    return ConversationThreadSlice(
+      conversation: conversations
+          .singleWhere((row) => row.conversationId == conversationId),
+      messages: messages
+          .where((row) => row.conversationId == conversationId)
+          .toList(),
+      files: const [],
+      hasMoreBefore: false,
+      nextBeforeSequence: null,
+    );
+  }
 
   final List<Conversation> conversations = <Conversation>[];
   final List<ConversationMessage> messages = <ConversationMessage>[];
@@ -203,10 +215,40 @@ final class _MemoryConversations extends Fake
       candidates.take(limit).toList(growable: false);
 
   @override
+  Future<AppendMessageResult> appendMessage({
+    required String conversationId,
+    required String messageId,
+    required ConversationMessageRole role,
+    required String content,
+    required DateTime createdAt,
+  }) async {
+    final index =
+        conversations.indexWhere((row) => row.conversationId == conversationId);
+    final updated = conversations[index].withUpdatedAt(createdAt);
+    final message = ConversationMessage(
+      conversationId: conversationId,
+      messageId: messageId,
+      role: role,
+      sequence:
+          messages.where((row) => row.conversationId == conversationId).length +
+              1,
+      content: content,
+      createdAt: createdAt,
+    );
+    conversations[index] = updated;
+    messages.add(message);
+    return AppendMessageResult(conversation: updated, message: message);
+  }
+
+  @override
   Future<List<Conversation>> listRecentConversations(
       {required int limit}) async {
     if (failListReads) throw StateError('list read failure');
-    return conversations.reversed.take(limit).toList(growable: false);
+    final rows = conversations.reversed.take(limit).toList(growable: false);
+    final pending = nextRecentRead;
+    nextRecentRead = null;
+    if (pending != null) await pending.read();
+    return rows;
   }
 }
 
@@ -1695,6 +1737,137 @@ void main() {
       await tester.pumpAndSettle();
       expect(tester.widget<TextField>(composer).controller!.text, isEmpty);
     });
+  });
+
+  for (final (scopeChanged, visit) in [
+    (true, 'B'),
+    (true, 'A via B'),
+    (true, 'A via draft'),
+    (true, 'stay'),
+    (false, 'B'),
+    (false, 'stay'),
+  ]) {
+    testWidgets('delayed send scroll: scopeChanged=$scopeChanged, visit=$visit',
+        (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1300, 800));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final repo = _MemoryConversations();
+      var nextMessage = 0;
+      final ids = ['A', 'B'].iterator;
+      final service = ConversationService(
+        repository: repo,
+        conversationIdFactory: () => ids.current,
+        messageIdFactory: () => 'msg-${++nextMessage}',
+        clock: () =>
+            DateTime.utc(2026).add(Duration(milliseconds: nextMessage)),
+      );
+      while (ids.moveNext()) {
+        await service.startWithUserMessage(
+            scope: ConversationScope.global(),
+            content: 'History ${ids.current}');
+        for (var i = 1; i < 40; i++) {
+          await service.appendAssistantMessage(
+              conversationId: ids.current, content: 'History $i\nmore text');
+        }
+      }
+      final settings = _AgentConfigStore();
+      final turn = _UiTurnHarness();
+      var turnStarts = 0;
+      await tester.pumpWidget(MaterialApp(
+          home: AssistantWorkspaceShell(
+        facade: _facade(),
+        conversationService: service,
+        agentSettingsService: AgentSettingsService(
+            configStore: settings, profileCatalog: _AgentProfiles()),
+        startAgentTurn: ({required conversationId, required userMessageId}) {
+          turnStarts++;
+          return turn.session;
+        },
+      )));
+      await tester.pumpAndSettle();
+      final controller = tester
+          .widget<AssistantScreen>(find.byType(AssistantScreen))
+          .conversationController;
+      Future<void> open(String id) async {
+        await tester.tap(find.byKey(ValueKey('c0-recent-$id')));
+        await tester.pumpAndSettle();
+        expect(controller.activeThread!.conversation.conversationId, id);
+      }
+
+      await open('A');
+      await tester.enterText(
+          find.byKey(const ValueKey('u1-ux0-composer')), 'saved question');
+      final preflight = settings.readGate = Completer<void>();
+      await tester.tap(find.byKey(const ValueKey('u1-ux0-send')));
+      await tester.pump();
+      if (scopeChanged) {
+        repo.conversations[0] = repo.conversations[0].withScope(
+          scope: ConversationScope.learningSpace('project-deep'),
+          updatedAt: repo.conversations[0].updatedAt,
+        );
+      }
+      final recent = repo.nextRecentRead = _PendingRead<void>();
+      preflight.complete();
+      await tester.pump();
+      expect(recent.started.isCompleted, isTrue);
+      expect(repo.messages.last.content, 'saved question');
+      expect(turnStarts, scopeChanged ? 0 : 1);
+      if (scopeChanged) {
+        expect(controller.errorMessage, contains('对话范围已变更'));
+      } else {
+        final reply = await service.appendAssistantMessage(
+            conversationId: 'A', content: 'reply');
+        turn.complete(AgentTurnSuccess(assistantMessage: reply.message));
+        await _pumpProjectedSuccess(tester, controller,
+            count: 42, lastMessageId: reply.message.messageId);
+      }
+      if (visit == 'B' || visit == 'A via B') await open('B');
+      if (visit == 'A via draft') {
+        await tester.tap(find.byKey(const ValueKey('u1-ux0-new-conversation')));
+        await tester.pumpAndSettle();
+        expect(controller.isDraft, isTrue);
+      }
+      if (visit.startsWith('A via')) await open('A');
+      await tester.drag(_timeline, const Offset(0, 440));
+      await tester.pumpAndSettle();
+      final before = _timelinePosition(tester).pixels;
+      expect(before, greaterThan(120));
+      recent.result.complete();
+      await tester.pump();
+      await tester.pumpAndSettle();
+      expect(_timelinePosition(tester).pixels,
+          closeTo(visit == 'stay' ? 0 : before, 1));
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
+
+  testWidgets('delayed send scroll follows a draft through its first save',
+      (tester) async {
+    final repo = _MemoryConversations();
+    await tester.pumpWidget(MaterialApp(
+        home: AssistantWorkspaceShell(
+      facade: _facade(),
+      conversationService: _conversationService(repo: repo),
+      agentSettingsService: _agentSettingsService(),
+      startAgentTurn: _failedAgentTurn,
+    )));
+    await tester.pumpAndSettle();
+    final recent = repo.nextRecentRead = _PendingRead<void>();
+    final content = List.generate(50, (i) => 'Paragraph $i').join('\n\n');
+    await tester.enterText(
+        find.byKey(const ValueKey('u1-ux0-composer')), content);
+    await tester.tap(find.byKey(const ValueKey('u1-ux0-send')));
+    await tester.pumpAndSettle();
+    expect(recent.started.isCompleted, isTrue);
+    expect(repo.messages.single.content, content);
+    await tester.drag(_timeline, const Offset(0, 440));
+    await tester.pumpAndSettle();
+    expect(_timelinePosition(tester).pixels, greaterThan(120));
+    recent.result.complete();
+    await tester.pump();
+    await tester.pumpAndSettle();
+    expect(_timelinePosition(tester).pixels, closeTo(0, 1));
+    await tester.pumpWidget(const SizedBox.shrink());
   });
 
   for (final historyCount in [1, 30]) {
