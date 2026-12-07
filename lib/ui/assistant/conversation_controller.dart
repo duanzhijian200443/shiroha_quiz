@@ -86,9 +86,22 @@ final class ConversationController extends ChangeNotifier {
   ConversationScope draftScope = ConversationScope.global();
   bool _loadingLists = false;
   ({String conversationId, Object token})? _pendingOpen;
+  ({
+    String conversationId,
+    int revision,
+    int beforeSequence,
+    Object token
+  })? _pendingOlderPage;
   bool get isLoading => _loadingLists || _pendingOpen != null;
   bool isSending = false;
-  bool isLoadingOlder = false;
+  bool get isLoadingOlder {
+    final page = _pendingOlderPage;
+    return page != null &&
+        page.revision == _threadRevision &&
+        page.conversationId == activeThread?.conversation.conversationId &&
+        page.beforeSequence == activeThread?.nextBeforeSequence;
+  }
+
   bool isRefreshingAttachableFiles = false;
   bool isMovingConversation = false;
   String? errorMessage;
@@ -259,6 +272,7 @@ final class ConversationController extends ChangeNotifier {
       return false;
     }
     _pendingOpen = null;
+    _pendingOlderPage = null;
     activeThread = null;
     composer.clear();
     _threadRevision++;
@@ -405,6 +419,7 @@ final class ConversationController extends ChangeNotifier {
     }
     final request = (conversationId: conversationId, token: Object());
     _pendingOpen = request;
+    _pendingOlderPage = null;
     errorMessage = null;
     notifyListeners();
     try {
@@ -782,23 +797,44 @@ final class ConversationController extends ChangeNotifier {
   Future<void> loadOlderMessages() async {
     final active = activeThread;
     final before = active?.nextBeforeSequence;
-    if (active == null || !active.hasMoreBefore || before == null) return;
-    final conversationId = active.conversation.conversationId;
-    final revision = _threadRevision;
-    isLoadingOlder = true;
+    if (_disposed ||
+        _pendingOpen != null ||
+        isLoadingOlder ||
+        active == null ||
+        !active.hasMoreBefore ||
+        before == null) {
+      return;
+    }
+    final request = (
+      conversationId: active.conversation.conversationId,
+      revision: _threadRevision,
+      beforeSequence: before,
+      token: Object(),
+    );
+    _pendingOlderPage = request;
     errorMessage = null;
     notifyListeners();
+
+    ConversationThreadSlice? older;
+    String? readError;
     try {
-      final older = await service.loadConversation(
-        conversationId: conversationId,
+      older = await service.loadConversation(
+        conversationId: request.conversationId,
         beforeSequence: before,
       );
-      final current = activeThread;
-      if (current == null ||
-          current.conversation.conversationId != conversationId ||
-          _threadRevision != revision) {
-        return;
-      }
+    } on ConversationException catch (error) {
+      readError = _safeReadError(error.failure);
+    } catch (_) {
+      readError = conversationReadSafeError;
+    }
+
+    // A failed switch can leave a newer request on this exact same cursor.
+    if (_pendingOlderPage != request) return;
+    final current = activeThread;
+    final ownsCurrentPage = isLoadingOlder;
+    _pendingOlderPage = null;
+    if (!ownsCurrentPage || current == null) return;
+    if (older != null) {
       activeThread = ConversationThreadSlice(
         conversation: older.conversation,
         messages: <ConversationMessage>[...older.messages, ...current.messages],
@@ -807,14 +843,10 @@ final class ConversationController extends ChangeNotifier {
         nextBeforeSequence: older.nextBeforeSequence,
       );
       _threadRevision++;
-    } on ConversationException catch (error) {
-      errorMessage = _safeReadError(error.failure);
-    } catch (_) {
-      errorMessage = conversationReadSafeError;
-    } finally {
-      isLoadingOlder = false;
-      notifyListeners();
+    } else {
+      errorMessage = readError;
     }
+    notifyListeners();
   }
 
   Future<bool> toggleFile(String fileId) async {
@@ -1056,6 +1088,7 @@ final class ConversationController extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _pendingOpen = null;
+    _pendingOlderPage = null;
     composer.dispose();
     artifacts.removeListener(_handleArtifactsChanged);
     artifacts.dispose();

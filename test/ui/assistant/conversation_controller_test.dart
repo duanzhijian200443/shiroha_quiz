@@ -233,6 +233,206 @@ void main() {
     expect(controller.turnStatusMessage, isNot(contains('private-call-id')));
   });
 
+  group('older history', () {
+    late _MemoryRepository repository;
+    late ConversationController controller;
+    late _TurnHarness turn;
+    late bool disposed;
+
+    setUp(() async {
+      repository = _MemoryRepository(pageSize: 2);
+      for (final id in ['a', 'b']) {
+        await repository.seedConversation(id, '$id-1');
+        for (var sequence = 2; sequence <= 5; sequence++) {
+          await repository.appendMessage(
+            conversationId: id,
+            messageId: '$id-$sequence',
+            role: ConversationMessageRole.user,
+            content: 'Synthetic $sequence',
+            createdAt: repository.tick(),
+          );
+        }
+      }
+      turn = _TurnHarness();
+      controller = _controller(repository, start: turn.start);
+      disposed = false;
+      expect(await controller.openConversation('a'), isTrue);
+    });
+    tearDown(() {
+      if (!disposed) controller.dispose();
+    });
+
+    ({Completer<void> gate, Future<void> done}) startPage() {
+      final gate = repository.olderPageGate = Completer<void>();
+      return (gate: gate, done: controller.loadOlderMessages());
+    }
+
+    Iterable<String> messageIds() =>
+        controller.activeThread!.messages.map((m) => m.messageId);
+
+    test('A failing while B is opening leaves both projections alone',
+        () async {
+      final a = startPage();
+      final openGate = repository.openGate = Completer<void>();
+      final opening = controller.openConversation('b');
+      await controller.loadOlderMessages();
+      expect(repository.olderReads, [('a', 4)]);
+      a.gate.completeError(const ConversationException(
+          ConversationFailure.conversationNotFound));
+      await a.done;
+      expect(messageIds(), ['a-4', 'a-5']);
+      expect(controller.errorMessage, isNull);
+      openGate.complete();
+      expect(await opening, isTrue);
+      expect(messageIds(), ['b-4', 'b-5']);
+      expect(controller.errorMessage, isNull);
+      expect(controller.isLoadingOlder, isFalse);
+    });
+
+    for (final lateResult in ['success', 'failure']) {
+      test('late A $lateResult cannot settle the pending page of B', () async {
+        final a = startPage();
+        expect(await controller.openConversation('b'), isTrue);
+        expect(controller.isLoadingOlder, isFalse);
+        final b = startPage();
+        final duplicate = controller.loadOlderMessages();
+        expect(repository.olderReads, [('a', 4), ('b', 4)]);
+        var notices = 0;
+        controller.addListener(() => notices++);
+        if (lateResult == 'success') {
+          a.gate.complete();
+        } else {
+          a.gate.completeError(StateError('synthetic read detail'));
+        }
+        await a.done;
+        expect(notices, 0);
+        expect(controller.isLoadingOlder, isTrue);
+        expect(controller.errorMessage, isNull);
+        expect(messageIds(), ['b-4', 'b-5']);
+
+        b.gate.complete();
+        await Future.wait([b.done, duplicate]);
+        expect(controller.isLoadingOlder, isFalse);
+        expect(messageIds(), ['b-2', 'b-3', 'b-4', 'b-5']);
+        final next = startPage();
+        expect(repository.olderReads.last, ('b', 2));
+        next.gate.complete();
+        await next.done;
+        expect(messageIds(), ['b-1', 'b-2', 'b-3', 'b-4', 'b-5']);
+        expect(controller.activeThread!.hasMoreBefore, isFalse);
+        expect(controller.isLoadingOlder, isFalse);
+      });
+    }
+
+    test('failed navigation lets A retry the same cursor and its own error',
+        () async {
+      final old = startPage();
+      expect(await controller.openConversation('missing'), isFalse);
+      expect(messageIds(), ['a-4', 'a-5']);
+      expect(controller.errorMessage, '对话已不存在');
+      final retry = startPage();
+      expect(repository.olderReads, [('a', 4), ('a', 4)]);
+      old.gate.complete();
+      await old.done;
+      expect(controller.isLoadingOlder, isTrue);
+      expect(messageIds(), ['a-4', 'a-5']);
+      retry.gate.completeError(StateError('synthetic read detail'));
+      await retry.done;
+      expect(controller.errorMessage, conversationReadSafeError);
+      expect(controller.isLoadingOlder, isFalse);
+      final next = startPage();
+      next.gate.complete();
+      await next.done;
+      expect(controller.errorMessage, isNull);
+      expect(messageIds(), ['a-2', 'a-3', 'a-4', 'a-5']);
+    });
+
+    test('reopening A through B preserves the new A page error', () async {
+      final old = startPage();
+      expect(await controller.openConversation('b'), isTrue);
+      expect(await controller.openConversation('a'), isTrue);
+      final reopened = startPage();
+      reopened.gate.completeError(
+          const ConversationException(ConversationFailure.scopeUnavailable));
+      await reopened.done;
+      expect(controller.errorMessage, '原学习空间已删除');
+      old.gate.completeError(StateError('synthetic stale detail'));
+      await old.done;
+      expect(controller.errorMessage, '原学习空间已删除');
+      expect(messageIds(), ['a-4', 'a-5']);
+      expect(controller.isLoadingOlder, isFalse);
+    });
+
+    test('draft and disposed owner ignore late page completion', () async {
+      final a = startPage();
+      expect(controller.startNew(), isTrue);
+      controller.composer.text = 'draft input';
+      a.gate.completeError(StateError('synthetic stale detail'));
+      await a.done;
+      expect(controller.isDraft, isTrue);
+      expect(controller.composer.text, 'draft input');
+      expect(controller.errorMessage, isNull);
+
+      expect(await controller.openConversation('a'), isTrue);
+      final before = controller.activeThread;
+      final pending = startPage();
+      var notices = 0;
+      controller.addListener(() => notices++);
+      controller.dispose();
+      disposed = true;
+      pending.gate.complete();
+      await pending.done;
+      await controller.loadOlderMessages();
+      expect(repository.olderReads, [('a', 4), ('a', 4)]);
+      expect(controller.activeThread, same(before));
+      expect(controller.isLoadingOlder, isFalse);
+      expect(controller.errorMessage, isNull);
+      expect(notices, 0);
+    });
+
+    for (final change in [
+      'attachment',
+      'message',
+      'move',
+      'project deletion'
+    ]) {
+      test('$change gives the revised thread its own page', () async {
+        final scope = ConversationScope.learningSpace('space');
+        if (change == 'project deletion') {
+          expect(await controller.moveActiveConversation(scope), isTrue);
+        }
+        final old = startPage();
+        switch (change) {
+          case 'attachment':
+            expect(await controller.toggleFile('notes'), isTrue);
+          case 'message':
+            expect(await controller.send('synthetic new message'), isTrue);
+          case 'move':
+            expect(await controller.moveActiveConversation(scope), isTrue);
+          case 'project deletion':
+            repository.orphanConversation('a');
+            await controller.refreshAfterProjectDeleted('space');
+        }
+        final revised = controller.activeThread!;
+        expect(controller.isLoadingOlder, isFalse);
+        final fresh = startPage();
+        expect(repository.olderReads, [('a', 4), ('a', 4)]);
+        old.gate.complete();
+        await old.done;
+        expect(controller.activeThread, same(revised));
+        expect(controller.isLoadingOlder, isTrue);
+        expect(controller.errorMessage, isNull);
+        fresh.gate.complete();
+        await fresh.done;
+        expect(messageIds(),
+            ['a-2', 'a-3', ...revised.messages.map((m) => m.messageId)]);
+        expect(controller.selectedFiles, revised.files);
+        expect(controller.currentScope, revised.conversation.scope);
+        expect(controller.isLoadingOlder, isFalse);
+      });
+    }
+  });
+
   group('send target during settings preflight', () {
     for (final lateTarget in ['history-b', 'missing']) {
       test('late open of $lateTarget leaves failed input and resend in A',
@@ -2609,6 +2809,11 @@ final class _Profiles with InMemoryAgentProfiles {
 
 final class _MemoryRepository extends Fake
     implements ConversationRepositoryPort {
+  _MemoryRepository({this.pageSize});
+
+  final int? pageSize;
+  Completer<void>? olderPageGate;
+  final olderReads = <(String, int)>[];
   final List<ConversationFileRef> attachableFiles = <ConversationFileRef>[];
   List<String> lastCreatedFileIds = const [];
   Completer<void>? deleteGate;
@@ -2731,13 +2936,20 @@ final class _MemoryRepository extends Fake
     int? beforeSequence,
   }) async {
     threadReads++;
-    if (openGate != null) await openGate!.future;
+    if (beforeSequence == null && openGate != null) await openGate!.future;
     if (!_conversationsById.containsKey(conversationId)) {
       throw const ConversationException(
         ConversationFailure.conversationNotFound,
       );
     }
-    return _sliceFor(conversationId);
+    final page = _sliceFor(conversationId,
+        beforeSequence: beforeSequence, limit: pageSize ?? limit);
+    if (beforeSequence != null) {
+      olderReads.add((conversationId, beforeSequence));
+      final gate = olderPageGate;
+      if (gate != null) await gate.future;
+    }
+    return page;
   }
 
   int moveCalls = 0;
@@ -2868,14 +3080,21 @@ final class _MemoryRepository extends Fake
           {required int limit}) async =>
       attachableFiles.take(limit).toList(growable: false);
 
-  ConversationThreadSlice _sliceFor(String conversationId) =>
-      ConversationThreadSlice(
-        conversation: _conversationsById[conversationId]!,
-        messages: messages
-            .where((message) => message.conversationId == conversationId)
-            .toList(),
-        files: List.of(_filesByConversation[conversationId] ?? const []),
-        hasMoreBefore: false,
-        nextBeforeSequence: null,
-      );
+  ConversationThreadSlice _sliceFor(String conversationId,
+      {int? beforeSequence, int? limit}) {
+    final eligible = messages
+        .where((message) =>
+            message.conversationId == conversationId &&
+            (beforeSequence == null || message.sequence < beforeSequence))
+        .toList();
+    final start =
+        limit != null && eligible.length > limit ? eligible.length - limit : 0;
+    return ConversationThreadSlice(
+      conversation: _conversationsById[conversationId]!,
+      messages: eligible.sublist(start),
+      files: List.of(_filesByConversation[conversationId] ?? const []),
+      hasMoreBefore: start > 0,
+      nextBeforeSequence: start > 0 ? eligible[start].sequence : null,
+    );
+  }
 }
