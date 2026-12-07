@@ -215,7 +215,9 @@ final class _Projects extends Fake implements ProjectRepository {
   @override
   Future<List<Project>> listProjects() async => <Project>[];
   @override
-  Future<List<ProjectWithCounts>> listProjectsWithCounts() async => const [];
+  Future<List<ProjectWithCounts>> listProjectsWithCounts(
+          {String? linkedFileId}) async =>
+      const [];
   @override
   Future<Project?> getProject(String projectId) async => null;
   @override

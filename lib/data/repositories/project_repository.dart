@@ -59,26 +59,60 @@ class SqliteProjectRepository implements ProjectRepository {
   }
 
   @override
-  Future<List<ProjectWithCounts>> listProjectsWithCounts() async {
+  Future<List<ProjectWithCounts>> listProjectsWithCounts(
+      {String? linkedFileId}) async {
     final db = await _databaseHelper.database;
+    final (idColumn, source) = linkedFileId == null
+        ? ('p.project_id', '$_projectsTable AS p')
+        : (
+            'DISTINCT coalesce(p.project_id, link.project_id) AS project_id',
+            _projectsLinkedToFile
+          );
     final rows = await db.rawQuery('''
-      SELECT p.project_id, p.display_name, p.created_at,
+      SELECT $idColumn, p.display_name, p.created_at,
              (SELECT COUNT(*) FROM $_projectFilesTable
               WHERE project_id = p.project_id) AS file_count,
              (SELECT COUNT(*) FROM $_projectBanksTable
               WHERE project_id = p.project_id) AS bank_count
-      FROM $_projectsTable AS p
+      FROM $source
       ORDER BY p.created_at ASC, p.project_id ASC
-    ''');
-    return [
-      for (final row in rows)
-        (
-          project: _fromRow(row),
-          fileCount: row['file_count']! as int,
-          bankCount: row['bank_count']! as int,
-        ),
-    ];
+    ''', [if (linkedFileId != null) linkedFileId]);
+    final summaries = <ProjectWithCounts>[];
+    for (final row in rows) {
+      // A readable link with missing Project metadata has no summary. Leave
+      // malformed UTF-8 and non-text link IDs on the usual decoding path.
+      if (row case {'project_id': String(), 'display_name': null}
+          when linkedFileId != null) {
+        continue;
+      }
+      summaries.add((
+        project: _fromRow(row),
+        fileCount: row['file_count']! as int,
+        bankCount: row['bank_count']! as int,
+      ));
+    }
+    return summaries;
   }
+
+  // The shipped FFI reader drops one leading BOM from TEXT. Detail formerly
+  // matched decoded relation IDs to decoded Project IDs. Look up both stored
+  // spellings of the same ID, counting and ordering each Project by its raw key.
+  // Removing the BOM as bytes also preserves any embedded NUL in legacy keys.
+  static const _projectsLinkedToFile = '''
+    $_projectFilesTable AS link
+    LEFT JOIN $_projectsTable AS p ON p.project_id IN (
+      link.project_id,
+      CASE
+        WHEN typeof(link.project_id) <> 'text'
+          OR substr(link.project_id, 1, 2) = char(65279, 65279) THEN NULL
+        WHEN unicode(link.project_id) = 65279
+          THEN CAST(substr(CAST(link.project_id AS BLOB),
+                      length(CAST(char(65279) AS BLOB)) + 1) AS TEXT)
+        ELSE char(65279) || link.project_id
+      END
+    )
+    WHERE link.file_id = ?
+  ''';
 
   @override
   Future<Project?> getProject(String projectId) async {

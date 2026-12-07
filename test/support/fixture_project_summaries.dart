@@ -14,6 +14,7 @@ List<ProjectWithCounts> fixtureProjectSummaries(
   Iterable<Project> projects, {
   Map<String, Set<String>> files = const {},
   Map<String, Set<String>> banks = const {},
+  String? linkedFileId,
 }) {
   final ordered = projects.toList()
     ..sort((left, right) {
@@ -22,10 +23,12 @@ List<ProjectWithCounts> fixtureProjectSummaries(
     });
   return [
     for (final project in ordered)
-      (
-        project: project,
-        fileCount: files[project.projectId]?.length ?? 0,
-        bankCount: banks[project.projectId]?.length ?? 0,
-      ),
+      if (linkedFileId == null ||
+          (files[project.projectId]?.contains(linkedFileId) ?? false))
+        (
+          project: project,
+          fileCount: files[project.projectId]?.length ?? 0,
+          bankCount: banks[project.projectId]?.length ?? 0,
+        ),
   ];
 }

@@ -518,8 +518,10 @@ final class _Projects extends Fake implements ProjectRepository {
   }
 
   @override
-  Future<List<ProjectWithCounts>> listProjectsWithCounts() async =>
-      fixtureProjectSummaries(await listProjects(), files: files, banks: banks);
+  Future<List<ProjectWithCounts>> listProjectsWithCounts(
+          {String? linkedFileId}) async =>
+      fixtureProjectSummaries(await listProjects(),
+          files: files, banks: banks, linkedFileId: linkedFileId);
 
   @override
   Future<Project?> getProject(String projectId) async {

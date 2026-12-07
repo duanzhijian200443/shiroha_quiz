@@ -30,9 +30,11 @@ abstract interface class ProjectRepository {
   /// All projects ordered by creation time, then project id.
   Future<List<Project>> listProjects();
 
-  /// All projects in creation-time and id order, with file and bank relation
-  /// counts from the same snapshot. Unresolved bank names count as relations.
-  Future<List<ProjectWithCounts>> listProjectsWithCounts();
+  /// Projects in creation-time and id order, optionally limited to those
+  /// referencing [linkedFileId]. Each project's full file and bank relation
+  /// counts come from the same snapshot, including unresolved bank names.
+  Future<List<ProjectWithCounts>> listProjectsWithCounts(
+      {String? linkedFileId});
 
   /// One project by stable id, or null when absent.
   Future<Project?> getProject(String projectId);

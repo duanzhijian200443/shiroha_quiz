@@ -55,8 +55,9 @@ final class ProjectService {
 
   Future<List<Project>> listProjects() => _repository.listProjects();
 
-  Future<List<ProjectWithCounts>> listProjectsWithCounts() =>
-      _repository.listProjectsWithCounts();
+  Future<List<ProjectWithCounts>> listProjectsWithCounts(
+          {String? linkedFileId}) =>
+      _repository.listProjectsWithCounts(linkedFileId: linkedFileId);
 
   Future<Project?> getProject(String projectId) =>
       _repository.getProject(projectId);

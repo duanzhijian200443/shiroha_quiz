@@ -83,8 +83,11 @@ final class _Projects extends Fake implements ProjectRepository {
       [if (project case final space?) space];
 
   @override
-  Future<List<ProjectWithCounts>> listProjectsWithCounts() async => [
-        if (project case final space?)
+  Future<List<ProjectWithCounts>> listProjectsWithCounts(
+          {String? linkedFileId}) async =>
+      [
+        if (project case final space?
+            when linkedFileId == null || attached.contains(linkedFileId))
           (project: space, fileCount: attached.length, bankCount: 0),
       ];
 
