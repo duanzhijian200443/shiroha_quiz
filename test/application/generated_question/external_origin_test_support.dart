@@ -40,49 +40,62 @@ Future<GeneratedQuestionProposal> insertExternalHistory(GeneratedHarness h,
   final payload = externalPayload();
   (payload['authorizationSnapshot'] as Map)['authorizedFileIds'] =
       authorizedFileIds;
+  return insertPendingGeneratedHistory(h, input,
+      owner: owner, profile: profile, externalOrigin: payload);
+}
+
+/// Seeds a codec-validated retained batch directly in the synthetic database.
+Future<GeneratedQuestionProposal> insertPendingGeneratedHistory(
+    GeneratedHarness h, GeneratedStageInput input,
+    {required String owner,
+    String profile = 'synthetic',
+    Map<String, Object?>? externalOrigin}) async {
   final now = DateTime.utc(2026).millisecondsSinceEpoch;
+  final schema = externalOrigin == null ? 1 : 2;
+  final origin = externalOrigin == null ? 'synthetic' : 'external';
   final p = GeneratedQuestionProposal.fromJson({
-    'schemaVersion': 2,
+    'schemaVersion': schema,
     'proposalId': const Uuid().v4(),
     'createdAtUtcMs': now,
     'updatedAtUtcMs': now,
     'localOwner': owner,
-    'originKind': 'external',
+    'originKind': origin,
     'clientProfileId': profile,
-    'submissionKey': key,
+    'submissionKey': input.submissionKey,
     'semanticFingerprint':
         generatedSha(generatedSubmissionSemantics(h.target, input.items)),
-    'requestedCount': 1,
-    'actualCount': 1,
-    'countMismatchWarning': false,
+    'requestedCount': input.requestedCount,
+    'actualCount': input.items.length,
+    'countMismatchWarning': input.requestedCount != input.items.length,
     'originalTarget': h.target.toJson(),
     'target': h.target.toJson(),
     'reviewRevision': 0,
     'lifecycleStatus': 'pending_review',
     'items': input.items.map((i) => i.toJson()).toList(),
     'commitReceipt': null,
-    'externalOrigin': payload
+    if (externalOrigin != null) 'externalOrigin': externalOrigin
   });
   await h.db.transaction((txn) async {
     await txn.insert('generated_question_proposals', {
       'proposal_id': p.proposalId,
-      'schema_version': 2,
+      'schema_version': schema,
       'created_at_utc_ms': now,
       'updated_at_utc_ms': now,
       'local_owner': owner,
-      'origin_kind': 'external',
+      'origin_kind': origin,
       'client_profile_id': profile,
-      'submission_key': key,
+      'submission_key': p.submissionKey,
       'semantic_fingerprint': p.semanticFingerprint,
-      'requested_count': 1,
-      'actual_count': 1,
+      'requested_count': p.requestedCount,
+      'actual_count': p.actualCount,
       'original_target_json': generatedCanonical(p.originalTarget.toJson()),
       'target_json': generatedCanonical(p.target.toJson()),
       'review_revision': 0,
       'lifecycle_status': 'pending_review',
       'terminal_revision': null,
-      'external_origin_json':
-          generatedCanonical(p.externalOrigin!.toPersistedPayload())
+      if (p.externalOrigin != null)
+        'external_origin_json':
+            generatedCanonical(p.externalOrigin!.toPersistedPayload())
     });
     for (final item in p.items) {
       await txn.insert('generated_question_proposal_items', {

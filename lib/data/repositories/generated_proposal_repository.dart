@@ -153,25 +153,45 @@ final class GeneratedProposalRepository
 
   Future<List<Object?>> _resolvedEvidence(DatabaseExecutor db,
       GeneratedTarget target, List<GeneratedEvidence> evidence) async {
+    final artifacts = await _readEvidenceArtifacts(db, target, evidence);
+    return _evidenceStates(evidence, artifacts);
+  }
+
+  Future<Map<String, Map<String, Object?>>> _readEvidenceArtifacts(
+      DatabaseExecutor db,
+      GeneratedTarget target,
+      Iterable<GeneratedEvidence> evidence,
+      {void Function()? validate}) async {
+    final ids = evidence.map((e) => e.fileId).toSet().toList();
+    final artifacts = <String, Map<String, Object?>>{};
+    final projectId = target.projectId;
+    final projectScope = projectId == null
+        ? ''
+        : 'AND EXISTS (SELECT 1 FROM project_files p '
+            'WHERE p.project_id = ? AND p.file_id = a.file_id)';
+    const batchSize = 256;
+    for (var start = 0; start < ids.length; start += batchSize) {
+      validate?.call();
+      final batch = ids.skip(start).take(batchSize).toList();
+      final placeholders = List.filled(batch.length, '?').join(',');
+      final rows = await db.rawQuery(
+          'SELECT a.file_id, a.artifact_id, a.revision, a.payload_sha256 '
+          'FROM parsed_artifacts a JOIN library_files f ON f.file_id = a.file_id '
+          'WHERE a.file_id IN ($placeholders) $projectScope',
+          [...batch, if (projectId != null) projectId]);
+      for (final row in rows) {
+        artifacts[row['file_id'] as String] = row;
+      }
+    }
+    return artifacts;
+  }
+
+  List<Object?> _evidenceStates(List<GeneratedEvidence> evidence,
+      Map<String, Map<String, Object?>> artifacts) {
     final states = <Object?>[];
     for (final e in evidence) {
-      final files = await db
-          .query('library_files', where: 'file_id=?', whereArgs: [e.fileId]);
-      final artifacts = await db
-          .query('parsed_artifacts', where: 'file_id=?', whereArgs: [e.fileId]);
-      // Current authorization binds the claimed source identity to the file's
-      // parsed artifact and, under a Project target, to the Project file scope.
-      var current = files.length == 1 &&
-              artifacts.length == 1 &&
-              artifacts.single['artifact_id'] == e.sourceRef.sourceId
-          ? artifacts.single
-          : null;
-      if (current != null && target.projectId != null) {
-        final linked = await db.query('project_files',
-            where: 'project_id=? AND file_id=?',
-            whereArgs: [target.projectId, e.fileId]);
-        if (linked.length != 1) current = null;
-      }
+      final row = artifacts[e.fileId];
+      final current = row?['artifact_id'] == e.sourceRef.sourceId ? row : null;
       states.add({
         'evidenceKey': e.evidenceKey,
         'status': current == null
@@ -882,10 +902,13 @@ final class GeneratedProposalRepository
       authority.validate();
       final proposal = await readGeneratedProposal(db, proposalId,
           localOwner: authority.localOwner);
+      final artifacts = await _readEvidenceArtifacts(
+          db, proposal.target, proposal.items.expand((item) => item.evidence),
+          validate: authority.validate);
       final states = <String, List<Object?>>{};
       for (final item in proposal.items) {
         authority.validate();
-        states[item.itemId] = await _evidence(db, proposal.target, item);
+        states[item.itemId] = _evidenceStates(item.evidence, artifacts);
       }
       authority.validate();
       return (
