@@ -523,8 +523,12 @@ class _AssistantScreenState extends State<AssistantScreen> {
       return;
     }
     final controller = widget.conversationController;
+    final selection = controller.selectionRevision;
     final saved = await controller.send(content);
-    if (mounted && saved && controller == widget.conversationController) {
+    if (mounted &&
+        saved &&
+        controller == widget.conversationController &&
+        controller.selectionRevision == selection) {
       _scheduleScrollToLatest(force: true);
     }
   }

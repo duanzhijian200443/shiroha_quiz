@@ -84,7 +84,7 @@ final class ConversationController extends ChangeNotifier {
 
   ConversationThreadSlice? activeThread;
   ConversationScope draftScope = ConversationScope.global();
-  bool _loadingLists = false;
+  int? _initialListLoad;
   ({String conversationId, Object token})? _pendingOpen;
   ({
     String conversationId,
@@ -92,7 +92,7 @@ final class ConversationController extends ChangeNotifier {
     int beforeSequence,
     Object token
   })? _pendingOlderPage;
-  bool get isLoading => _loadingLists || _pendingOpen != null;
+  bool get isLoading => _initialListLoad != null || _pendingOpen != null;
   bool isSending = false;
   bool get isLoadingOlder {
     final page = _pendingOlderPage;
@@ -161,8 +161,14 @@ final class ConversationController extends ChangeNotifier {
   String? _activeDiagnosticId;
   int _turnEpoch = 0;
   int _threadRevision = 0;
-  int _listRevision = 0;
+  int _selectionRevision = 0;
+  int _recentRevision = 0;
+  final _projectListRequests = <String, Object>{};
   bool _disposed = false;
+
+  /// Identifies a visit to a conversation or draft. Saving its first message
+  /// and updating its history both keep the same selection.
+  int get selectionRevision => _selectionRevision;
 
   /// OBS-1 safe diagnostic snapshot of the last failed turn; null otherwise.
   /// Never contains message content, tool payloads, RAG passages, provider
@@ -228,21 +234,38 @@ final class ConversationController extends ChangeNotifier {
   }
 
   Future<void> load() async {
-    _loadingLists = true;
+    if (_disposed) return;
+    final revision = ++_recentRevision;
+    _initialListLoad = revision;
     errorMessage = null;
     notifyListeners();
+    if (_initialListLoad != revision) return;
     try {
-      final values = await Future.wait<Object>(<Future<Object>>[
-        service.listRecentConversations(),
+      // A later message may supersede only the Recent part of this load.
+      final (updated, files) = await (
+        service.listRecentConversations().then<List<Conversation>?>(
+            (rows) => rows,
+            onError: (Object _) => null),
         service.listAttachableFiles(),
-      ]);
-      recent = values[0] as List<Conversation>;
-      attachableFiles = values[1] as List<ConversationFileRef>;
+      ).wait;
+      if (_initialListLoad != revision) return;
+      if (_recentRevision == revision) {
+        if (updated == null) {
+          errorMessage = conversationReadSafeError;
+          return;
+        }
+        recent = updated;
+      }
+      attachableFiles = files;
     } catch (_) {
-      errorMessage = conversationReadSafeError;
+      if (_initialListLoad == revision) {
+        errorMessage = conversationReadSafeError;
+      }
     } finally {
-      _loadingLists = false;
-      notifyListeners();
+      if (_initialListLoad == revision) {
+        _initialListLoad = null;
+        notifyListeners();
+      }
     }
   }
 
@@ -273,6 +296,7 @@ final class ConversationController extends ChangeNotifier {
     }
     _pendingOpen = null;
     _pendingOlderPage = null;
+    _selectionRevision++;
     activeThread = null;
     composer.clear();
     _threadRevision++;
@@ -376,28 +400,10 @@ final class ConversationController extends ChangeNotifier {
 
     // Phase B — best-effort projection refresh
     try {
-      recent = await service.listRecentConversations();
-
-      if (oldScope.kind == ConversationScopeKind.learningSpace &&
-          oldScope.projectId != null) {
-        if (projectConversations.containsKey(oldScope.projectId)) {
-          projectConversations[oldScope.projectId!] =
-              await service.listConversationsForProject(
-            projectId: oldScope.projectId!,
-          );
-        }
-      }
-      if (targetScope.kind == ConversationScopeKind.learningSpace &&
-          targetScope.projectId != null) {
-        if (projectConversations.containsKey(targetScope.projectId)) {
-          projectConversations[targetScope.projectId!] =
-              await service.listConversationsForProject(
-            projectId: targetScope.projectId!,
-          );
-        }
-      }
-    } catch (_) {
-      errorMessage = conversationReadSafeError;
+      await _refreshLists(projectIds: {
+        oldScope.projectId,
+        result.conversation.scope.projectId,
+      });
     } finally {
       isMovingConversation = false;
       notifyListeners();
@@ -427,6 +433,7 @@ final class ConversationController extends ChangeNotifier {
         conversationId: conversationId,
       );
       if (_pendingOpen != request || !canChangeConversation) return false;
+      _selectionRevision++;
       activeThread = loaded;
       _threadRevision++;
       draftFileIds.clear();
@@ -467,6 +474,7 @@ final class ConversationController extends ChangeNotifier {
       return false;
     }
     final selectedId = activeThread?.conversation.conversationId;
+    final selection = _selectionRevision;
     final scope = currentScope;
     if (scope.isUnavailableLearningSpace) {
       errorMessage = _safeWriteError(ConversationFailure.scopeUnavailable);
@@ -483,7 +491,9 @@ final class ConversationController extends ChangeNotifier {
     turnFailure = null;
     notifyListeners();
 
-    late final String conversationId;
+    late final Conversation saved;
+    late final ConversationScope savedViewScope;
+    late final bool scopeChanged;
     try {
       final configurationFailure = await _loadConfigurationFailure();
       if (!_isCurrentTarget(selectedId, scope)) return false;
@@ -501,7 +511,7 @@ final class ConversationController extends ChangeNotifier {
         );
         if (!_isCurrentTarget(selectedId, scope)) return false;
         activeThread = created;
-        conversationId = created.conversation.conversationId;
+        saved = created.conversation;
         target = created.messages.last;
         draftFileIds.clear();
       } else {
@@ -511,7 +521,7 @@ final class ConversationController extends ChangeNotifier {
         );
         if (!_isCurrentTarget(selectedId, scope)) return false;
         final active = activeThread!;
-        conversationId = selectedId;
+        saved = appended.conversation;
         target = appended.message;
         activeThread = ConversationThreadSlice(
           conversation: appended.conversation,
@@ -523,21 +533,29 @@ final class ConversationController extends ChangeNotifier {
       }
       _threadRevision++;
       if (composer.text == content) composer.clear();
-      if (currentScope != scope) {
+      // Clearing the input can synchronously invalidate this scope.
+      if (_disposed ||
+          activeThread?.conversation.conversationId != saved.conversationId) {
+        return false;
+      }
+      savedViewScope = currentScope;
+      scopeChanged = saved.scope != scope || savedViewScope != scope;
+      if (scopeChanged) {
         _clearTurnPresentation(clearRetry: true);
         errorMessage = '消息已保存，对话范围已变更，请确认后再继续';
-        return true;
-      }
-      _retryConversationId = conversationId;
-      _retryUserMessageId = target.messageId;
-      try {
-        _beginTurn(
-          conversationId: conversationId,
-          userMessageId: target.messageId,
-          approvedFileIds: approvedFileIds,
-        );
-      } catch (_) {
-        _showTurnFailure(AgentTurnFailure.internalError);
+      } else {
+        _retryConversationId = saved.conversationId;
+        _retryUserMessageId = target.messageId;
+        try {
+          _beginTurn(
+            conversationId: saved.conversationId,
+            userMessageId: target.messageId,
+            scope: saved.scope,
+            approvedFileIds: approvedFileIds,
+          );
+        } catch (_) {
+          _showTurnFailure(AgentTurnFailure.internalError);
+        }
       }
     } on ConversationException catch (error) {
       if (_isCurrentTarget(selectedId, scope)) {
@@ -555,15 +573,19 @@ final class ConversationController extends ChangeNotifier {
         notifyListeners();
       }
     }
-    try {
-      await _refreshLists();
-    } catch (_) {
-      if (_isCurrentTarget(conversationId, scope)) {
-        errorMessage = conversationReadSafeError;
-      }
-    }
+    await _refreshLists(
+      projectIds: [saved.scope.projectId],
+      onError: (_) {
+        if (selection == _selectionRevision &&
+            !scopeChanged &&
+            _isCurrentTarget(saved.conversationId, scope)) {
+          errorMessage = conversationReadSafeError;
+        }
+      },
+    );
     notifyListeners();
-    return _isCurrentTarget(conversationId, scope);
+    return selection == _selectionRevision &&
+        _isCurrentTarget(saved.conversationId, savedViewScope);
   }
 
   bool _isCurrentTarget(String? id, ConversationScope scope) =>
@@ -601,7 +623,10 @@ final class ConversationController extends ChangeNotifier {
       return false;
     }
     try {
-      _beginTurn(conversationId: conversationId, userMessageId: userMessageId);
+      _beginTurn(
+          conversationId: conversationId,
+          userMessageId: userMessageId,
+          scope: scope);
       return true;
     } catch (_) {
       isSending = false;
@@ -622,6 +647,7 @@ final class ConversationController extends ChangeNotifier {
   void _beginTurn({
     required String conversationId,
     required String userMessageId,
+    required ConversationScope scope,
     List<String> approvedFileIds = const <String>[],
   }) {
     final epoch = ++_turnEpoch;
@@ -650,7 +676,7 @@ final class ConversationController extends ChangeNotifier {
           event, session, epoch, conversationId, userMessageId),
       onError: (_) {},
     );
-    unawaited(_awaitTurnResult(session, epoch));
+    unawaited(_awaitTurnResult(session, epoch, scope));
     notifyListeners();
   }
 
@@ -690,7 +716,8 @@ final class ConversationController extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> _awaitTurnResult(AgentTurnSession session, int epoch) async {
+  Future<void> _awaitTurnResult(
+      AgentTurnSession session, int epoch, ConversationScope scope) async {
     AgentTurnResult result;
     try {
       result = await session.result;
@@ -699,6 +726,7 @@ final class ConversationController extends ChangeNotifier {
     }
     if (_activeSession != session || _turnEpoch != epoch) return;
     await _turnEvents?.cancel();
+    if (_activeSession != session || _turnEpoch != epoch) return;
     _turnEvents = null;
     _activeSession = null;
     isSending = false;
@@ -707,18 +735,22 @@ final class ConversationController extends ChangeNotifier {
       case AgentTurnSuccess(:final assistantMessage) ||
             AgentTurnAlreadyCompleted(:final assistantMessage):
         turnPhase = AssistantTurnPhase.saving;
-        if (!_disposed) notifyListeners();
+        notifyListeners();
+        if (_disposed) return;
         _showPersistedAssistant(assistantMessage);
         transientAssistantText = '';
         activeToolName = null;
         turnFailure = null;
         turnPhase = AssistantTurnPhase.idle;
         statusMessage = null;
-        try {
-          await _refreshLists();
-        } catch (_) {
-          errorMessage = conversationReadSafeError;
-        }
+        await _refreshLists(
+            projectIds: [scope.projectId],
+            onError: (_) {
+              if (_turnEpoch == epoch &&
+                  _isCurrentTarget(assistantMessage.conversationId, scope)) {
+                errorMessage = conversationReadSafeError;
+              }
+            });
       case AgentTurnFailed(:final failure, :final summary):
         _showTurnFailure(failure, summary: summary);
     }
@@ -908,8 +940,13 @@ final class ConversationController extends ChangeNotifier {
       );
       _threadRevision++;
       errorMessage = null;
-      await _refreshLists();
-      return true;
+      return await _refreshLists(onError: (error) {
+        if (_isCurrentTarget(conversationId, scope)) {
+          errorMessage = error is ConversationException
+              ? _safeWriteError(error.failure)
+              : conversationWriteSafeError;
+        }
+      });
     } on ConversationException catch (error) {
       if (_isCurrentTarget(conversationId, scope)) {
         errorMessage = _safeWriteError(error.failure);
@@ -969,6 +1006,7 @@ final class ConversationController extends ChangeNotifier {
       _retryUserMessageId = null;
     }
     if (activeThread?.conversation.conversationId == conversationId) {
+      _selectionRevision++;
       artifacts.clearPresentation();
       activeThread = null;
       _threadRevision++;
@@ -977,11 +1015,7 @@ final class ConversationController extends ChangeNotifier {
       retrievalApprovedForNextTurn = false;
     }
 
-    try {
-      await _refreshLists();
-    } catch (_) {
-      errorMessage = conversationReadSafeError;
-    }
+    await _refreshLists();
     notifyListeners();
     return true;
   }
@@ -993,21 +1027,17 @@ final class ConversationController extends ChangeNotifier {
   }
 
   Future<void> loadProjectConversations(String projectId) async {
-    if (!loadingProjectIds.add(projectId)) return;
+    if (_disposed || !loadingProjectIds.add(projectId)) return;
+    final read = _readProject(projectId, _reportListReadError);
     notifyListeners();
-    try {
-      projectConversations[projectId] =
-          await service.listConversationsForProject(projectId: projectId);
-    } catch (_) {
-      errorMessage = conversationReadSafeError;
-    } finally {
-      loadingProjectIds.remove(projectId);
-      notifyListeners();
-    }
+    await read;
+    notifyListeners();
   }
 
   Future<void> refreshAfterProjectDeleted(String projectId) async {
     if (_disposed) return;
+    _projectListRequests.remove(projectId);
+    loadingProjectIds.remove(projectId);
     projectConversations.remove(projectId);
     final active = activeThread;
     try {
@@ -1057,16 +1087,70 @@ final class ConversationController extends ChangeNotifier {
     }
   }
 
-  Future<void> _refreshLists() async {
-    final revision = ++_listRevision;
-    final updated = await service.listRecentConversations();
-    if (_listRevision != revision) return;
-    recent = updated;
-    for (final projectId in projectConversations.keys.toList()) {
-      final conversations =
+  Future<bool> _refreshLists({
+    Iterable<String?>? projectIds,
+    void Function(Object)? onError,
+  }) async {
+    if (_disposed) return false;
+    var succeeded = true;
+    void report(Object error) {
+      succeeded = false;
+      (onError ?? _reportListReadError)(error);
+    }
+
+    // A first expansion in flight also needs a post-mutation snapshot.
+    final candidates =
+        projectIds ?? {...projectConversations.keys, ...loadingProjectIds};
+    final recentRead = _readRecent(report);
+    Future<void>? lastProjectRead;
+    for (final id in candidates) {
+      if (id != null &&
+          (projectConversations.containsKey(id) ||
+              loadingProjectIds.contains(id))) {
+        // Claim each target now, but keep multi-space refreshes serial.
+        lastProjectRead = _readProject(id, report, after: lastProjectRead);
+      }
+    }
+    await Future.wait(
+        [recentRead, if (lastProjectRead != null) lastProjectRead]);
+    return succeeded;
+  }
+
+  void _reportListReadError(Object _) {
+    errorMessage = conversationReadSafeError;
+  }
+
+  Future<void> _readRecent(void Function(Object) onError) async {
+    final revision = ++_recentRevision;
+    try {
+      final updated = await service.listRecentConversations();
+      if (!_disposed && revision == _recentRevision) recent = updated;
+    } catch (error) {
+      if (!_disposed && revision == _recentRevision) onError(error);
+    }
+  }
+
+  Future<void> _readProject(String projectId, void Function(Object) onError,
+      {Future<void>? after}) async {
+    final request = Object();
+    _projectListRequests[projectId] = request;
+    try {
+      if (after != null) {
+        await after;
+        if (_projectListRequests[projectId] != request) return;
+      }
+      final updated =
           await service.listConversationsForProject(projectId: projectId);
-      if (_listRevision != revision) return;
-      projectConversations[projectId] = conversations;
+      if (_projectListRequests[projectId] == request) {
+        projectConversations[projectId] = updated;
+      }
+    } catch (error) {
+      if (_projectListRequests[projectId] == request) onError(error);
+    } finally {
+      if (_projectListRequests[projectId] == request) {
+        _projectListRequests.remove(projectId);
+        loadingProjectIds.remove(projectId);
+      }
     }
   }
 
@@ -1087,6 +1171,10 @@ final class ConversationController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _selectionRevision++;
+    _initialListLoad = null;
+    _projectListRequests.clear();
+    loadingProjectIds.clear();
     _pendingOpen = null;
     _pendingOlderPage = null;
     composer.dispose();

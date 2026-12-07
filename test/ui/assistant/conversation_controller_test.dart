@@ -31,6 +31,362 @@ import 'conversation_preflight_cases.dart';
 void main() {
   registerConversationPreflightTests();
 
+  group('message list refresh', () {
+    for (final projectId in <String?>[null, 'A', 'unopened']) {
+      test('send and reply refresh the lists for ${projectId ?? "Global"}',
+          () async {
+        final repository = _MemoryRepository();
+        final turn = _TurnHarness();
+        final controller = _controller(repository, start: turn.start);
+        addTearDown(controller.dispose);
+        for (final id in ['A', 'B', 'C']) {
+          await controller.loadProjectConversations(id);
+        }
+        final b = controller.projectConversations['B'];
+        final c = controller.projectConversations['C'];
+        repository.projectReads.clear();
+        if (projectId != null) {
+          controller.startNew(
+              scope: ConversationScope.learningSpace(projectId));
+        }
+        expect(await controller.send('synthetic question'), isTrue);
+        final userRecent = controller.recent.single;
+        final userProjects = List.of(repository.projectReads);
+        final userRecentReads = repository.recentReads;
+        repository.projectReads.clear();
+        final reply = await controller.service.appendAssistantMessage(
+          conversationId: userRecent.conversationId,
+          content: 'synthetic reply',
+        );
+        turn.complete(AgentTurnSuccess(assistantMessage: reply.message));
+        await _flush();
+
+        final expected = projectId == 'A' ? ['A'] : <String>[];
+        expect([userProjects, repository.projectReads], [expected, expected]);
+        expect([userRecentReads, repository.recentReads], [1, 2]);
+        expect(controller.recent.single, reply.conversation);
+        expect(
+            reply.conversation.updatedAt.isAfter(userRecent.updatedAt), isTrue);
+        if (projectId == 'A') {
+          expect(controller.projectConversations['A'], [reply.conversation]);
+        }
+        expect(controller.projectConversations['B'], same(b));
+        expect(controller.projectConversations['C'], same(c));
+        expect(
+            controller.projectConversations.containsKey('unopened'), isFalse);
+      });
+    }
+
+    test('later B refresh owns Recent while the delayed A list still updates',
+        () async {
+      final repository = _MemoryRepository();
+      final turns = <_TurnHarness>[];
+      final controller = _controller(repository,
+          start: ({required conversationId, required userMessageId}) {
+        final turn = _TurnHarness();
+        turns.add(turn);
+        return turn.session;
+      });
+      addTearDown(controller.dispose);
+      for (final id in ['A', 'B']) {
+        await repository.seedConversation('thread-$id', 'seed-$id',
+            scope: ConversationScope.learningSpace(id));
+        await controller.loadProjectConversations(id);
+      }
+      await controller.openConversation('thread-A');
+      expect(await controller.send('question A'), isTrue);
+      final replyA = await controller.service.appendAssistantMessage(
+          conversationId: 'thread-A', content: 'reply A');
+      final recentGate = repository.nextRecentGate = Completer<void>();
+      final aGate = repository.nextProjectGates['A'] = Completer<void>();
+      repository.projectReads.clear();
+      turns.first.complete(AgentTurnSuccess(assistantMessage: replyA.message));
+      await repository.recentReadStarted.future;
+
+      expect(await controller.openConversation('thread-B'), isTrue);
+      expect(await controller.send('question B'), isTrue);
+      final replyB = await controller.service.appendAssistantMessage(
+          conversationId: 'thread-B', content: 'reply B');
+      turns.last.complete(AgentTurnSuccess(assistantMessage: replyB.message));
+      await _flush();
+      final latestRecent = controller.recent;
+      expect(latestRecent, contains(replyB.conversation));
+      expect(controller.projectConversations['B'], [replyB.conversation]);
+
+      recentGate.complete();
+      aGate.complete();
+      await _flush();
+      expect(repository.projectReads.where((id) => id == 'A'), hasLength(1));
+      expect(repository.projectReads.where((id) => id == 'B'), hasLength(2));
+      expect(controller.recent, same(latestRecent));
+      expect(controller.projectConversations['A'], [replyA.conversation]);
+      expect(controller.projectConversations['B'], [replyB.conversation]);
+    });
+
+    test('a space deleted when the composer clears cannot start the old turn',
+        () async {
+      final repository = _MemoryRepository();
+      var starts = 0;
+      final controller = _controller(repository,
+          start: ({required conversationId, required userMessageId}) {
+        starts++;
+        return _TurnHarness().session;
+      });
+      addTearDown(controller.dispose);
+      await controller.loadProjectConversations('A');
+      controller.startNew(scope: ConversationScope.learningSpace('A'));
+      controller.composer.text = 'persisted';
+      late Future<void> deletion;
+      controller.composer.addListener(() {
+        repository.orphanConversation('conversation-1');
+        deletion = controller.refreshAfterProjectDeleted('A');
+      });
+      final saved = await controller.send('persisted');
+      await deletion;
+      expect(starts, 0);
+      expect(saved, isTrue);
+      expect(repository.messages.where(_isUser), hasLength(1));
+      expect(controller.currentScope.isUnavailableLearningSpace, isTrue);
+      expect(controller.recent.single.scope.isUnavailableLearningSpace, isTrue);
+      expect(controller.projectConversations.containsKey('A'), isFalse);
+      expect(controller.canRetry, isFalse);
+    });
+
+    test('a saved send cannot report success to a later visit to the same ID',
+        () async {
+      final repository = _MemoryRepository();
+      await repository.seedConversation('A', 'seed');
+      final preflight = Completer<void>();
+      var starts = 0;
+      final controller = _controller(repository, settingsGate: preflight,
+          start: ({required conversationId, required userMessageId}) {
+        starts++;
+        return _TurnHarness().session;
+      });
+      addTearDown(controller.dispose);
+      await controller.openConversation('A');
+      final sending = controller.send('saved');
+      final scope = ConversationScope.learningSpace('space');
+      await repository.moveConversation(
+          conversationId: 'A', targetScope: scope, movedAt: repository.tick());
+      final recent = repository.nextRecentGate = Completer<void>();
+      preflight.complete();
+      await repository.recentReadStarted.future;
+      expect(starts, 0);
+      expect(controller.startNew(), isTrue);
+      expect(await controller.openConversation('A'), isTrue);
+      recent.complete();
+      expect(await sending, isFalse);
+      expect(controller.activeThread!.messages.last.content, 'saved');
+      expect(controller.recent.single.scope, scope);
+      expect(controller.errorMessage, isNull);
+    });
+
+    test('retry refreshes its original space on an already-completed reply',
+        () async {
+      final repository = _MemoryRepository();
+      final first = _TurnHarness();
+      final retry = _TurnHarness();
+      final turns = [first, retry].iterator;
+      final controller = _controller(repository,
+          start: ({required conversationId, required userMessageId}) {
+        expect(turns.moveNext(), isTrue);
+        return turns.current.session;
+      });
+      addTearDown(controller.dispose);
+      for (final id in ['A', 'B']) {
+        await controller.loadProjectConversations(id);
+      }
+      controller.startNew(scope: ConversationScope.learningSpace('A'));
+      await controller.send('question');
+      repository.projectReads.clear();
+      first.complete(
+          const AgentTurnFailed(AgentTurnFailure.temporarilyUnavailable));
+      await _flush();
+      expect(repository.recentReads, 1);
+      expect(repository.projectReads, isEmpty);
+      expect(await controller.retryLastTurn(), isTrue);
+      expect(repository.messages.where(_isUser), hasLength(1));
+      expect(repository.recentReads, 1);
+      final reply = await controller.service.appendAssistantMessage(
+          conversationId: 'conversation-1', content: 'saved');
+      controller.addListener(() {
+        if (controller.turnPhase == AssistantTurnPhase.saving) {
+          controller.startNew(scope: ConversationScope.learningSpace('B'));
+        }
+      });
+      retry
+          .complete(AgentTurnAlreadyCompleted(assistantMessage: reply.message));
+      await _flush();
+      expect(controller.currentScope.projectId, 'B');
+      expect(repository.recentReads, 2);
+      expect(repository.projectReads, ['A']);
+      expect(controller.projectConversations['A'], [reply.conversation]);
+      expect(controller.projectConversations['B'], isEmpty);
+    });
+
+    test('a send supersedes the pending initial Recent and first expansion',
+        () async {
+      final repository = _MemoryRepository();
+      final controller = _controller(repository, start: _TurnHarness().start);
+      addTearDown(controller.dispose);
+      final recentGate = repository.nextRecentGate = Completer<void>();
+      final firstLoad = controller.load();
+      final projectGate = repository.nextProjectGates['A'] = Completer<void>();
+      final expansion = controller.loadProjectConversations('A');
+      controller.startNew(scope: ConversationScope.learningSpace('A'));
+      expect(await controller.send('new row'), isTrue);
+      final saved = controller.activeThread!.conversation;
+      expect(controller.projectConversations['A'], [saved]);
+      expect(controller.loadingProjectIds, isEmpty);
+
+      recentGate.complete();
+      projectGate.completeError(StateError('stale expansion'));
+      await Future.wait([firstLoad, expansion]);
+      expect(controller.recent, [saved]);
+      expect(controller.projectConversations['A'], [saved]);
+      expect(controller.errorMessage, isNull);
+    });
+
+    for (final action in ['reopen', 'move', 'delete space', 'delete thread']) {
+      test('a pending reply list yields to $action', () async {
+        final repository = _MemoryRepository();
+        final turn = _TurnHarness();
+        final controller = _controller(repository, start: turn.start);
+        addTearDown(controller.dispose);
+        for (final id in ['A', 'B']) {
+          await controller.loadProjectConversations(id);
+        }
+        controller.startNew(scope: ConversationScope.learningSpace('A'));
+        await controller.send('question');
+        final reply = await controller.service.appendAssistantMessage(
+            conversationId: 'conversation-1', content: 'answer');
+        final gate = repository.nextProjectGates['A'] = Completer<void>();
+        turn.complete(AgentTurnSuccess(assistantMessage: reply.message));
+        await _flush();
+        expect(repository.nextProjectGates, isEmpty);
+        repository.projectReads.clear();
+        switch (action) {
+          case 'reopen':
+            await repository.seedConversation('newer', 'seed',
+                scope: ConversationScope.learningSpace('A'));
+            await controller.loadProjectConversations('A');
+            expect(controller.projectConversations['A'], hasLength(2));
+          case 'move':
+            expect(
+                await controller.moveActiveConversation(
+                    ConversationScope.learningSpace('B')),
+                isTrue);
+            expect(repository.projectReads, ['A', 'B']);
+            expect(controller.projectConversations['A'], isEmpty);
+            expect(controller.projectConversations['B']!.single.conversationId,
+                'conversation-1');
+          case 'delete space':
+            repository.orphanConversation('conversation-1');
+            await controller.refreshAfterProjectDeleted('A');
+            expect(controller.projectConversations.containsKey('A'), isFalse);
+          case 'delete thread':
+            expect(await controller.deleteActiveConversation(), isTrue);
+            expect(controller.projectConversations['A'], isEmpty);
+            expect(controller.recent, isEmpty);
+        }
+        final current = controller.projectConversations['A'];
+        gate.complete();
+        await _flush();
+        expect(controller.projectConversations['A'], same(current));
+        expect(controller.errorMessage, isNull);
+      });
+    }
+
+    test('a queued read for a deleted space never recreates its list',
+        () async {
+      final repository = _MemoryRepository();
+      final controller = _controller(repository, start: _TurnHarness().start);
+      addTearDown(controller.dispose);
+      await repository.seedConversation('thread', 'seed');
+      for (final id in ['A', 'B']) {
+        await controller.loadProjectConversations(id);
+      }
+      repository.projectReads.clear();
+      final gate = repository.nextProjectGates['A'] = Completer<void>();
+      final deletingThread = controller.deleteConversation('thread');
+      await _waitUntil(() => repository.nextProjectGates.isEmpty);
+      await controller.refreshAfterProjectDeleted('B');
+      gate.complete();
+      expect(await deletingThread, isTrue);
+      expect(repository.projectReads, ['A', 'A']);
+      expect(controller.projectConversations.containsKey('B'), isFalse);
+    });
+
+    for (final failing in ['Recent', 'A']) {
+      test('a failed $failing read preserves the saved User and its old list',
+          () async {
+        final repository = _MemoryRepository();
+        final controller = _controller(repository, start: _TurnHarness().start);
+        addTearDown(controller.dispose);
+        await controller.loadProjectConversations('A');
+        final oldA = controller.projectConversations['A'];
+        final oldRecent = controller.recent;
+        controller.startNew(scope: ConversationScope.learningSpace('A'));
+        final gate = Completer<void>();
+        if (failing == 'Recent') {
+          repository.nextRecentGate = gate;
+        } else {
+          repository.nextProjectGates['A'] = gate;
+        }
+        final sending = controller.send('question');
+        await _waitUntil(() =>
+            repository.recentReads == 1 && repository.nextProjectGates.isEmpty);
+        gate.completeError(StateError('synthetic failure'));
+        expect(await sending, isTrue);
+        expect(controller.hasActiveTurn, isTrue);
+        expect(controller.errorMessage, conversationReadSafeError);
+        final saved = controller.activeThread!.conversation;
+        if (failing == 'Recent') {
+          expect(controller.recent, same(oldRecent));
+          expect(controller.projectConversations['A'], [saved]);
+        } else {
+          expect(controller.recent, [saved]);
+          expect(controller.projectConversations['A'], same(oldA));
+        }
+      });
+    }
+
+    for (final afterReply in [false, true]) {
+      test(
+          'dispose ignores in-flight lists after ${afterReply ? "reply" : "send"}',
+          () async {
+        final repository = _MemoryRepository();
+        final turn = _TurnHarness();
+        final controller = _controller(repository, start: turn.start);
+        await controller.loadProjectConversations('A');
+        controller.startNew(scope: ConversationScope.learningSpace('A'));
+        if (afterReply) await controller.send('question');
+        final beforeRecent = controller.recent;
+        final beforeA = controller.projectConversations['A'];
+        final recentGate = repository.nextRecentGate = Completer<void>();
+        final aGate = repository.nextProjectGates['A'] = Completer<void>();
+        Future<bool>? sending;
+        if (afterReply) {
+          final reply = await controller.service.appendAssistantMessage(
+              conversationId: 'conversation-1', content: 'answer');
+          turn.complete(AgentTurnSuccess(assistantMessage: reply.message));
+        } else {
+          sending = controller.send('question');
+        }
+        await repository.recentReadStarted.future;
+        controller.dispose();
+        recentGate.completeError(StateError('disposed'));
+        aGate.complete();
+        if (sending != null) expect(await sending, isFalse);
+        await _flush();
+        expect(controller.recent, same(beforeRecent));
+        expect(controller.projectConversations['A'], same(beforeA));
+        expect(controller.errorMessage, isNull);
+      });
+    }
+  });
+
   test(
       'pure text isolates notifications while semantic events remain immediate',
       () async {
@@ -723,6 +1079,9 @@ void main() {
         return _TurnHarness().session;
       });
       await controller.openConversation('history');
+      await controller.loadProjectConversations('project');
+      await controller.loadProjectConversations('unrelated');
+      repository.projectReads.clear();
       final sending = controller.send('from previous scope');
       final newScope = ConversationScope.learningSpace('project');
       await repository.moveConversation(
@@ -737,6 +1096,8 @@ void main() {
           'from previous scope');
       expect(controller.canRetry, isFalse);
       expect(controller.errorMessage, contains('对话范围已变更'));
+      expect(repository.projectReads, ['project']);
+      expect(controller.projectConversations['project'], controller.recent);
     });
 
     test('dispose during the first write prevents a late agent turn', () async {
@@ -2819,6 +3180,9 @@ final class _MemoryRepository extends Fake
   Completer<void>? deleteGate;
   Completer<void>? openGate;
   int threadReads = 0;
+  int recentReads = 0;
+  final projectReads = <String>[];
+  final nextProjectGates = <String, Completer<void>>{};
   Completer<void>? nextRecentGate;
   final recentReadStarted = Completer<void>();
   Completer<void>? attachGate;
@@ -2842,11 +3206,12 @@ final class _MemoryRepository extends Fake
     return orphan;
   }
 
-  Future<void> seedConversation(String conversationId, String messageId) {
+  Future<void> seedConversation(String conversationId, String messageId,
+      {ConversationScope? scope}) {
     return createWithFirstMessage(
       conversation: Conversation(
         conversationId: conversationId,
-        scope: ConversationScope.global(),
+        scope: scope ?? ConversationScope.global(),
         title: 'Synthetic $conversationId',
         createdAt: tick(),
         updatedAt: tick(),
@@ -3047,6 +3412,7 @@ final class _MemoryRepository extends Fake
   @override
   Future<List<Conversation>> listRecentConversations(
       {required int limit}) async {
+    recentReads++;
     if (listRecentThrows) {
       throw const ConversationException(
           ConversationFailure.temporarilyUnavailable);
@@ -3066,13 +3432,17 @@ final class _MemoryRepository extends Fake
     required String projectId,
     required int limit,
   }) async {
+    projectReads.add(projectId);
     if (listRecentThrows) {
       throw const ConversationException(
           ConversationFailure.temporarilyUnavailable);
     }
-    return _conversationsById.values
+    final snapshot = _conversationsById.values
         .where((conv) => conv.scope.projectId == projectId)
         .toList();
+    final gate = nextProjectGates.remove(projectId);
+    if (gate != null) await gate.future;
+    return snapshot;
   }
 
   @override

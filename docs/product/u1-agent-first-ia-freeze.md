@@ -102,6 +102,13 @@ Learning Space home opens an independent Main Workspace. C0 supplies the
 expansion with lazily loaded persisted conversations, while the home remains an
 independent destination.
 
+Saving a User Message refreshes Recent and the list for the message's Learning
+Space if that list has been opened. A persisted Assistant reply, including one
+recovered on retry, refreshes the lists for its turn's scope. Global messages
+refresh Recent alone. Recent and each opened space accept their own latest
+read, including when a message is saved during expansion. Deleting a space
+discards its list and any pending result for that space.
+
 ### 4.2 File Library
 
 File Library must not expand in the global Sidebar as a Folder/File tree:
@@ -280,6 +287,10 @@ ConversationScope
   configuration failure. For a persisted Conversation, sending waits for the
   user's attachment edits to finish before accepting another click.
   Browsing the File Library and expanding a Learning Space remain available.
+- The Assistant scrolls to the latest message for the visit that sent it.
+  Saving the first message keeps the draft's current visit. A late refresh
+  preserves the user's reading position after they switch conversations or
+  start a new draft, including when they reopen the original conversation.
 - Explicit File attachments are separate from conversation scope and from
   Project/Folder membership. Bank attachments remain deferred until stable Bank
   identity exists.
