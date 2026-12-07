@@ -484,6 +484,7 @@ final class ConversationController extends ChangeNotifier {
     notifyListeners();
 
     late final Conversation saved;
+    late final bool scopeChanged;
     try {
       final configurationFailure = await _loadConfigurationFailure();
       if (!_isCurrentTarget(selectedId, scope)) return false;
@@ -523,7 +524,13 @@ final class ConversationController extends ChangeNotifier {
       }
       _threadRevision++;
       if (composer.text == content) composer.clear();
-      if (saved.scope != scope) {
+      // Clearing the input can synchronously invalidate this scope.
+      if (_disposed ||
+          activeThread?.conversation.conversationId != saved.conversationId) {
+        return false;
+      }
+      scopeChanged = saved.scope != scope || currentScope != scope;
+      if (scopeChanged) {
         _clearTurnPresentation(clearRetry: true);
         errorMessage = '消息已保存，对话范围已变更，请确认后再继续';
       } else {
@@ -559,14 +566,15 @@ final class ConversationController extends ChangeNotifier {
     await _refreshLists(
       projectIds: [saved.scope.projectId],
       onError: (_) {
-        if (saved.scope == scope &&
-            _isCurrentTarget(saved.conversationId, scope)) {
+        if (!scopeChanged && _isCurrentTarget(saved.conversationId, scope)) {
           errorMessage = conversationReadSafeError;
         }
       },
     );
     notifyListeners();
-    return _isCurrentTarget(saved.conversationId, saved.scope);
+    return scopeChanged
+        ? !_disposed
+        : _isCurrentTarget(saved.conversationId, scope);
   }
 
   bool _isCurrentTarget(String? id, ConversationScope scope) =>

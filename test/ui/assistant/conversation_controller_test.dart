@@ -123,6 +123,35 @@ void main() {
       expect(controller.projectConversations['B'], [replyB.conversation]);
     });
 
+    test('a space deleted when the composer clears cannot start the old turn',
+        () async {
+      final repository = _MemoryRepository();
+      var starts = 0;
+      final controller = _controller(repository,
+          start: ({required conversationId, required userMessageId}) {
+        starts++;
+        return _TurnHarness().session;
+      });
+      addTearDown(controller.dispose);
+      await controller.loadProjectConversations('A');
+      controller.startNew(scope: ConversationScope.learningSpace('A'));
+      controller.composer.text = 'persisted';
+      late Future<void> deletion;
+      controller.composer.addListener(() {
+        repository.orphanConversation('conversation-1');
+        deletion = controller.refreshAfterProjectDeleted('A');
+      });
+      final saved = await controller.send('persisted');
+      await deletion;
+      expect(starts, 0);
+      expect(saved, isTrue);
+      expect(repository.messages.where(_isUser), hasLength(1));
+      expect(controller.currentScope.isUnavailableLearningSpace, isTrue);
+      expect(controller.recent.single.scope.isUnavailableLearningSpace, isTrue);
+      expect(controller.projectConversations.containsKey('A'), isFalse);
+      expect(controller.canRetry, isFalse);
+    });
+
     test('retry refreshes its original space on an already-completed reply',
         () async {
       final repository = _MemoryRepository();
