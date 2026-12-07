@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:math' show min;
 
 import 'package:uuid/uuid.dart';
 
@@ -214,23 +215,29 @@ final class BatchPracticeRepository
         'strategy': preferences.strategy.name,
         'manual_rating': preferences.manualRating ? 1 : 0
       });
-      for (var i = 0; i < snapshot.length; i++) {
-        final question = snapshot[i];
-        final fingerprint = question.practiceFingerprint;
-        if (fingerprint != questions[i].practiceFingerprint) {
-          throw _conflict;
+      const batchSize = 64;
+      for (var start = 0; start < snapshot.length; start += batchSize) {
+        final batch = txn.batch();
+        final end = min(start + batchSize, snapshot.length);
+        for (var i = start; i < end; i++) {
+          final question = snapshot[i];
+          final fingerprint = question.practiceFingerprint;
+          if (fingerprint != questions[i].practiceFingerprint) {
+            throw _conflict;
+          }
+          final view = PracticeQuestionViewAdapter.fromPersisted(question);
+          final isChoice = view.kind == PracticeQuestionKind.singleChoice ||
+              view.kind == PracticeQuestionKind.multipleChoice;
+          batch.insert(_items, {
+            'id': _uuid.v4(),
+            'session_id': id,
+            'position': i,
+            'question_id': question.storageId,
+            'fingerprint': fingerprint,
+            'modality': isChoice ? 'choice' : 'text'
+          });
         }
-        final view = PracticeQuestionViewAdapter.fromPersisted(question);
-        final isChoice = view.kind == PracticeQuestionKind.singleChoice ||
-            view.kind == PracticeQuestionKind.multipleChoice;
-        await txn.insert(_items, {
-          'id': _uuid.v4(),
-          'session_id': id,
-          'position': i,
-          'question_id': question.storageId,
-          'fingerprint': fingerprint,
-          'modality': isChoice ? 'choice' : 'text'
-        });
+        await batch.commit(noResult: true);
       }
       return _read(txn, await _header(txn, id));
     });
