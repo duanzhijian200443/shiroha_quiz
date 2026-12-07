@@ -42,8 +42,13 @@ final class U1WorkspaceFacade {
   final LibraryFileDeletionPort? _libraryFileDeletion;
   final McpWorkspaceProjection mcpProjection;
 
-  Future<List<LearningSpaceSummary>> listLearningSpaces() async {
-    final rows = await _projectService.listProjectsWithCounts();
+  Future<List<LearningSpaceSummary>> listLearningSpaces() =>
+      _readLearningSpaceSummaries();
+
+  Future<List<LearningSpaceSummary>> _readLearningSpaceSummaries(
+      {String? linkedFileId}) async {
+    final rows = await _projectService.listProjectsWithCounts(
+        linkedFileId: linkedFileId);
     return List<LearningSpaceSummary>.unmodifiable(
         rows.map((row) => LearningSpaceSummary(
               projectId: row.project.projectId,
@@ -192,15 +197,10 @@ final class U1WorkspaceFacade {
     final file = await _fileRepository.findById(fileId);
     if (file == null) return null;
     final folder = await _folderService.getFolderForFile(fileId);
-    final relatedIds =
-        (await _projectService.listProjectIdsForFile(fileId)).toSet();
-    final relatedSpaces = (await listLearningSpaces())
-        .where((space) => relatedIds.contains(space.projectId))
-        .toList(growable: false);
     return LibraryFileDetail(
       file: _fileSummary(file),
       folder: folder == null ? null : _folderSummary(folder),
-      relatedSpaces: List<LearningSpaceSummary>.unmodifiable(relatedSpaces),
+      relatedSpaces: await _readLearningSpaceSummaries(linkedFileId: fileId),
     );
   }
 

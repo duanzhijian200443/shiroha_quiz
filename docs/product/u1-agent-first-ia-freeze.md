@@ -238,6 +238,14 @@ for projection. Name search filters the files in the selected view. All,
 Unclassified, individual folders and the Learning Space file picker retain
 their complete candidate sets.
 
+File detail reads the summaries of the file's linked Learning Spaces in one
+SQLite statement, with the list's ordering and full relation counts. Matching
+preserves the case-sensitive Project IDs exposed by SQLite text decoding,
+including historical IDs with a leading byte-order mark. A readable link
+whose space is missing has no summary. An unreadable linked ID or invalid
+metadata in a matched space fails the detail read. Unrelated space metadata
+is outside this read. The link controls still offer every Learning Space.
+
 The future Folder contract is bounded to:
 
 ```text

@@ -17,6 +17,7 @@ import 'package:shiroha_quiz/application/u1_workspace/u1_workspace_dtos.dart';
 import 'package:shiroha_quiz/application/u1_workspace/u1_workspace_facade.dart';
 import 'package:shiroha_quiz/core/database/database_helper.dart';
 import 'package:shiroha_quiz/data/repositories/library_file_repository.dart';
+import 'package:shiroha_quiz/data/repositories/library_folder_repository.dart';
 import 'package:shiroha_quiz/data/repositories/project_repository.dart';
 import 'package:shiroha_quiz/data/repositories/question_repository.dart';
 import 'package:shiroha_quiz/domain/assets/library_file.dart';
@@ -32,6 +33,7 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import '../../support/fixture_project_summaries.dart';
 import '../../support/in_memory_recent_library_files.dart';
 
+part 'file_detail_space_cases.dart';
 part 'unclassified_asset_cases.dart';
 
 const _sha = 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad';
@@ -258,8 +260,10 @@ final class _Projects implements ProjectRepository {
   Future<List<Project>> listProjects() async => projects.values.toList();
 
   @override
-  Future<List<ProjectWithCounts>> listProjectsWithCounts() async =>
-      fixtureProjectSummaries(projects.values, files: files, banks: banks);
+  Future<List<ProjectWithCounts>> listProjectsWithCounts(
+          {String? linkedFileId}) async =>
+      fixtureProjectSummaries(projects.values,
+          files: files, banks: banks, linkedFileId: linkedFileId);
 
   @override
   Future<List<String>> listProjectBankNames(String projectId) async =>
@@ -421,7 +425,9 @@ void main() {
   late U1WorkspaceFacade facade;
 
   U1WorkspaceFacade buildFacade(LibraryFileRepositoryPort repository,
-      {ProjectRepository? projectRepository, StudyQuestionQueryPort? banks}) {
+      {ProjectRepository? projectRepository,
+      LibraryFolderRepositoryPort? folderRepository,
+      StudyQuestionQueryPort? banks}) {
     return U1WorkspaceFacade(
       projectService: ProjectService(
         repository: projectRepository ?? projects,
@@ -430,7 +436,7 @@ void main() {
       fileRepository: repository,
       fileIngestion: ingestion,
       folderService: LibraryFolderService(
-        repository: folders,
+        repository: folderRepository ?? folders,
         folderIdFactory: () => 'folder-new',
       ),
       studyQueryService: StudyQueryService(
@@ -469,6 +475,10 @@ void main() {
 
   _unclassifiedAssetCases((banks) => buildFacade(LibraryFileRepository(),
       projectRepository: SqliteProjectRepository(), banks: banks));
+
+  _fileDetailSpaceCases(() => buildFacade(LibraryFileRepository(),
+      projectRepository: SqliteProjectRepository(),
+      folderRepository: SqliteLibraryFolderRepository()));
 
   test('recent reads and projects only the legacy top twenty on SQLite',
       () async {

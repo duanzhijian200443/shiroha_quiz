@@ -176,8 +176,10 @@ final class _MockProjectRepository extends Fake implements ProjectRepository {
   Future<List<Project>> listProjects() async => projects.values.toList();
 
   @override
-  Future<List<ProjectWithCounts>> listProjectsWithCounts() async =>
-      fixtureProjectSummaries(projects.values, files: files, banks: banks);
+  Future<List<ProjectWithCounts>> listProjectsWithCounts(
+          {String? linkedFileId}) async =>
+      fixtureProjectSummaries(projects.values,
+          files: files, banks: banks, linkedFileId: linkedFileId);
 
   @override
   Future<Project?> getProject(String projectId) async => projects[projectId];

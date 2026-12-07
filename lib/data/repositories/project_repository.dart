@@ -59,26 +59,64 @@ class SqliteProjectRepository implements ProjectRepository {
   }
 
   @override
-  Future<List<ProjectWithCounts>> listProjectsWithCounts() async {
+  Future<List<ProjectWithCounts>> listProjectsWithCounts(
+      {String? linkedFileId}) async {
     final db = await _databaseHelper.database;
+    final (idColumn, source) = linkedFileId == null
+        ? ('p.project_id', '$_projectsTable AS p')
+        : (
+            'DISTINCT coalesce(p.project_id, link.project_id) AS project_id',
+            _projectsLinkedToFile
+          );
     final rows = await db.rawQuery('''
-      SELECT p.project_id, p.display_name, p.created_at,
+      SELECT $idColumn, p.display_name, p.created_at,
              (SELECT COUNT(*) FROM $_projectFilesTable
               WHERE project_id = p.project_id) AS file_count,
              (SELECT COUNT(*) FROM $_projectBanksTable
               WHERE project_id = p.project_id) AS bank_count
-      FROM $_projectsTable AS p
+      FROM $source
       ORDER BY p.created_at ASC, p.project_id ASC
-    ''');
-    return [
-      for (final row in rows)
-        (
-          project: _fromRow(row),
-          fileCount: row['file_count']! as int,
-          bankCount: row['bank_count']! as int,
-        ),
-    ];
+    ''', [if (linkedFileId != null) linkedFileId]);
+    final summaries = <ProjectWithCounts>[];
+    for (final row in rows) {
+      // A readable link with missing Project metadata has no summary. Leave
+      // malformed UTF-8 and non-text link IDs on the usual decoding path.
+      if (row case {'project_id': String(), 'display_name': null}
+          when linkedFileId != null) {
+        continue;
+      }
+      summaries.add((
+        project: _fromRow(row),
+        fileCount: row['file_count']! as int,
+        bankCount: row['bank_count']! as int,
+      ));
+    }
+    return summaries;
   }
+
+  static const _linkKeyBytes = 'CAST(link.project_id AS BLOB)';
+  static const _bomBytes = 'CAST(char(65279) AS BLOB)';
+
+  // The shipped FFI reader drops one leading BOM from TEXT. Detail formerly
+  // matched decoded relation IDs to decoded Project IDs. Look up both stored
+  // spellings of the same ID, counting and ordering each Project by its raw key.
+  // Compare and remove the stored bytes: SQLite's unicode() can report a BOM
+  // for malformed UTF-8. Byte slicing also preserves an embedded NUL.
+  static const _projectsLinkedToFile = '''
+    $_projectFilesTable AS link
+    LEFT JOIN $_projectsTable AS p ON p.project_id IN (
+      link.project_id,
+      CASE
+        WHEN typeof(link.project_id) <> 'text'
+          OR substr($_linkKeyBytes, 1, 2 * length($_bomBytes))
+               = CAST(char(65279, 65279) AS BLOB) THEN NULL
+        WHEN substr($_linkKeyBytes, 1, length($_bomBytes)) = $_bomBytes
+          THEN CAST(substr($_linkKeyBytes, length($_bomBytes) + 1) AS TEXT)
+        ELSE CAST($_bomBytes || $_linkKeyBytes AS TEXT)
+      END
+    )
+    WHERE link.file_id = ?
+  ''';
 
   @override
   Future<Project?> getProject(String projectId) async {
