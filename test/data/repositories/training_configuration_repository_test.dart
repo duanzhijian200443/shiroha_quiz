@@ -127,6 +127,25 @@ void main() {
           categoryKey: key,
           edit: _edit(banks: banks, name: name, order: order))));
 
+  void addStoredContent(Batch batch, String id, String bankName,
+      {CategoryKey key = _uncategorized, int order = 0}) {
+    batch.insert(trainingContentsTable, {
+      'content_id': id,
+      'category_key': _codec.encodeString(key),
+      'name': id,
+      'question_limit': 40,
+      'sort_order': order,
+      'revision': 1,
+    });
+    batch.insert(trainingContentMembersTable, {
+      'content_id': id,
+      'bank_name': bankName,
+      'weight_percent': 100,
+      'position': 0,
+      'binding_status': 'valid',
+    });
+  }
+
   Future<String> snapshot() async {
     final tables = await db.rawQuery(
         "SELECT name, sql FROM sqlite_master WHERE type = 'table' ORDER BY name");
@@ -156,7 +175,9 @@ void main() {
       if (event is SqfliteLoggerSqlEvent) {
         final sql =
             event.sql.trim().replaceAll(RegExp(r'\s+'), ' ').toUpperCase();
-        if (sql.startsWith('SELECT ')) reads.add(sql);
+        if (sql.startsWith('SELECT ') || sql.startsWith('WITH ')) {
+          reads.add(sql);
+        }
       }
     }));
     final observed = await factory.openDatabase(db.path,
@@ -182,6 +203,20 @@ void main() {
           timeZone: const _FixedLocalZone(),
           zoneName: 'fixed',
           clock: clock ?? (() => DateTime.utc(2026, 10, 5, 1)));
+
+  TodayController todayController() {
+    final controller = TodayController(
+        training: HomeTrainingDependencies(
+            today: today(),
+            contentQuery: repository,
+            command: repository,
+            configurationQuery: repository,
+            orderCommand: repository,
+            session: HomeTrainingFake()),
+        loadFocusedState: () => throw StateError('unexpected focused read'));
+    addTearDown(controller.dispose);
+    return controller;
+  }
 
   Future<void> question(String id, String bank, int state) async {
     await db.insert('questions', {
@@ -509,16 +544,7 @@ void main() {
       final observed = await observeSelects(reads);
       repository =
           TrainingConfigurationRepository(database: () async => observed);
-      final controller = TodayController(
-          training: HomeTrainingDependencies(
-              today: today(),
-              contentQuery: repository,
-              command: repository,
-              configurationQuery: repository,
-              orderCommand: repository,
-              session: HomeTrainingFake()),
-          loadFocusedState: () => throw StateError('unexpected focused read'));
-      addTearDown(controller.dispose);
+      final controller = todayController();
 
       void expectReads(
           {required int catalogs,
@@ -569,6 +595,214 @@ void main() {
           configured ? _uncategorized : null);
     });
   }
+
+  test('configuration and Today reads scale by category batches', () async {
+    final categories = [for (var i = 0; i < 4; i++) FolderCategoryKey('F$i')];
+    final first = db.batch();
+    for (final key in categories) {
+      final name = key.exactFolderName;
+      await bank(name, folder: name);
+      addStoredContent(first, '$name-0', name, key: key);
+      first.insert(trainingCategoryPreferencesTable, {
+        'category_key': _codec.encodeString(key),
+        'revision': 1,
+        'current_content_id': '$name-0',
+      });
+    }
+    await first.commit(noResult: true);
+    final reads = <String>[];
+    final observed = await observeSelects(reads);
+    repository =
+        TrainingConfigurationRepository(database: () async => observed);
+    final controller = todayController();
+    final selected = categories.first;
+
+    Future<Map<String, int>> measure(int perCategory) async {
+      final counts = <String, int>{};
+      void record(String path, int categoryReads) {
+        expect(reads.where((sql) => sql.contains('TRAINING_CONTENT_MEMBERS')),
+            hasLength(categoryReads),
+            reason: path);
+        counts[path] = reads.length;
+        reads.clear();
+      }
+
+      reads.clear();
+      final config = _success(await repository.readConfiguration());
+      expect(config.categories.map((c) => c.contents.length),
+          List.filled(categories.length, perCategory));
+      record('readConfiguration', categories.length);
+      final snapshot = _success(await today().readCurrent());
+      expect(snapshot.selection.currentContent!.content.contentId, 'F0-0');
+      record('readCurrent', categories.length);
+      final category = _success(await repository.listByCategory(selected));
+      expect(category.contents, hasLength(perCategory));
+      record('listByCategory', 1);
+      await controller.loadTraining();
+      expect(
+          _success(controller.trainingResult!).selection.categoryKey, selected);
+      expect(controller.currentCategory!.contents, hasLength(perCategory));
+      record('loadTraining', categories.length + 1);
+      return counts;
+    }
+
+    final one = await measure(1);
+    final extra = db.batch();
+    for (final key in categories) {
+      final name = key.exactFolderName;
+      for (var i = 1; i < 8; i++) {
+        addStoredContent(extra, '$name-$i', name, key: key);
+      }
+    }
+    await extra.commit(noResult: true);
+    expect(await measure(8), one);
+  });
+
+  test('empty, 256 and 257 listed contents retain order across bounded reads',
+      () async {
+    await bank('Even');
+    await bank('Odd');
+    final reads = <String>[];
+    final observed = await observeSelects(reads);
+    repository =
+        TrainingConfigurationRepository(database: () async => observed);
+    String id(int index) => 'id-${index.toString().padLeft(3, '0')}';
+    String bankName(int index) => index.isEven ? 'Even' : 'Odd';
+    var previous = 0;
+    for (final size in [0, 256, 257]) {
+      final batch = db.batch();
+      for (var i = size - 1; i >= previous; i--) {
+        addStoredContent(batch, id(i), bankName(i));
+      }
+      await batch.commit(noResult: true);
+      reads.clear();
+      final category =
+          _success(await repository.listByCategory(_uncategorized));
+      expect(
+          category.contents.map((view) =>
+              (view.content.contentId, view.content.members.single.bankName)),
+          [for (var i = 0; i < size; i++) (id(i), bankName(i))]);
+      final memberReads =
+          reads.where((sql) => sql.contains('TRAINING_CONTENT_MEMBERS'));
+      expect(memberReads.length, (size / 256).ceil());
+      expect(memberReads.map((sql) => '?'.allMatches(sql).length),
+          everyElement(lessThanOrEqualTo(256)));
+      previous = size;
+    }
+    await db.delete(trainingContentMembersTable,
+        where: 'content_id = ?', whereArgs: [id(256)]);
+    _failure(await repository.listByCategory(_uncategorized),
+        HomeTrainingFailure.unavailable);
+  });
+
+  test('Today retains its projection when the second category read fails',
+      () async {
+    await bank('Bank');
+    final content = await create();
+    await create(name: 'Another usable configuration', order: 2);
+    var connections = 0;
+    repository = TrainingConfigurationRepository(database: () async {
+      if (++connections == 2) {
+        await db.delete(trainingContentMembersTable,
+            where: 'content_id = ?', whereArgs: [content.contentId]);
+      }
+      return db;
+    });
+    final controller = todayController();
+    await controller.loadTraining();
+    expect(connections, 2);
+    expect(
+        _success(controller.trainingResult!)
+            .selection
+            .currentContent!
+            .content
+            .contentId,
+        content.contentId);
+    expect(controller.currentCategory, isNull);
+    await controller.loadTraining();
+    _failure(controller.trainingResult!, HomeTrainingFailure.unavailable);
+    expect(controller.currentCategory, isNull);
+    _failure(
+        await repository.readConfiguration(), HomeTrainingFailure.unavailable);
+    await db.execute(
+        'ALTER TABLE $trainingContentMembersTable RENAME TO saved_members');
+    _failure(await repository.listByCategory(_uncategorized),
+        HomeTrainingFailure.unavailable);
+  });
+
+  test('missing or colliding decoded content IDs fail the category as a whole',
+      () async {
+    await bank('Bank');
+    const bom = '\uFEFFopaque';
+    final stored = db.batch();
+    addStoredContent(stored, bom, 'Bank');
+    await stored.commit(noResult: true);
+    expect(_success(await repository.getById(bom)).content.contentId, 'opaque');
+    _failure(await repository.getById('opaque'), HomeTrainingFailure.notFound);
+    for (final hasAlias in [false, true]) {
+      if (hasAlias) {
+        final alias = db.batch();
+        addStoredContent(alias, 'opaque', 'Bank');
+        await alias.commit(noResult: true);
+      }
+      await unchanged(() async {
+        _failure(await repository.listByCategory(_uncategorized),
+            HomeTrainingFailure.unavailable);
+        _failure(await repository.readConfiguration(),
+            HomeTrainingFailure.unavailable);
+        _failure(await today().readCurrent(), HomeTrainingFailure.unavailable);
+      });
+    }
+  });
+
+  test(
+      'a folded lookup uses the actual alias and validates the preference by its own key',
+      () async {
+    await bank('Listed');
+    await bank('Resolved');
+    const single = '\uFEFFopaque';
+    const doubleBom = '\uFEFF$single';
+    final encoded = _codec.encodeString(_uncategorized);
+    final batch = db.batch();
+    addStoredContent(batch, doubleBom, 'Listed', order: -1);
+    addStoredContent(batch, 'regular', 'Listed');
+    addStoredContent(batch, single, 'Resolved', order: 9);
+    // The alias decodes to the same Category but is absent from its SQL listing.
+    batch.update(trainingContentsTable, {'category_key': '\uFEFF$encoded'},
+        where: 'content_id = ?', whereArgs: [single]);
+    await batch.commit(noResult: true);
+    await unchanged(() async {
+      final category =
+          _success(await repository.listByCategory(_uncategorized));
+      expect(category.contents.map((view) => view.content.contentId),
+          ['opaque', 'regular']);
+      final alias = category.contents.first.content;
+      expect(alias.sortOrder, 9);
+      expect(alias.members.single.bankName, 'Resolved');
+    });
+    // The displayed ID exists in the projection, but binding it finds no parent.
+    await db.insert(trainingCategoryPreferencesTable, {
+      'category_key': encoded,
+      'revision': 1,
+      'current_content_id': 'opaque',
+    });
+    await unchanged(() async {
+      _failure(await repository.listByCategory(_uncategorized),
+          HomeTrainingFailure.unavailable);
+    });
+    final preferred = db.batch();
+    addStoredContent(preferred, 'opaque', 'Listed');
+    preferred.update(trainingContentsTable, {'category_key': '\uFEFF$encoded'},
+        where: 'content_id = ?', whereArgs: ['opaque']);
+    await preferred.commit(noResult: true);
+    await unchanged(() async {
+      final category =
+          _success(await repository.listByCategory(_uncategorized));
+      expect(category.preference.currentContentId, 'opaque');
+      expect(
+          category.contents.first.content.members.single.bankName, 'Resolved');
+    });
+  });
 
   test('eligibility adapter is read-only and missing bank is ineligible',
       () async {
@@ -1059,9 +1293,20 @@ void main() {
       'unavailable persisted A remains structurally valid; runtime B never writes back',
       () async {
     await bank('Bank');
-    final a = await create(name: 'A');
+    await bank('Zero');
+    final a = await create(name: 'A', banks: ['Bank', 'Zero']);
     final b = await create(name: 'B', order: 2);
-    await invalidate(a);
+    await db.update(trainingContentMembersTable, {'position': 5},
+        where: 'content_id = ? AND bank_name = ?',
+        whereArgs: [a.contentId, 'Bank']);
+    await db.update(
+        trainingContentMembersTable,
+        {
+          'binding_status': 'invalidated',
+          'invalidation_reason': 'bankMissing',
+        },
+        where: 'content_id = ? AND bank_name = ?',
+        whereArgs: [a.contentId, 'Zero']);
     final selected = _success(await repository.selectCurrent(
         SelectTrainingContentRequest(
             target: _pref(_uncategorized, null), contentId: a.contentId)));
@@ -1072,7 +1317,19 @@ void main() {
       expect(current.state, TrainingCurrentContentState.usable);
       expect(current.currentContent!.content.contentId, b.contentId);
       expect(current.preference!.currentContentId, a.contentId);
-      expect(_success(await repository.getById(a.contentId)).usable, isFalse);
+      final single = _success(await repository.getById(a.contentId));
+      expect(single.usable, isFalse);
+      final listed = _success(await repository.listByCategory(_uncategorized))
+          .contents
+          .first;
+      expect(listed.usable, isFalse);
+      expect(listed.content.members, single.content.members);
+      expect(
+          listed.content.members
+              .map((m) => (m.bankName, m.position, m.weightPercent)),
+          [('Zero', 1, 0), ('Bank', 5, 100)]);
+      expect(listed.content.members.first.invalidationReason,
+          TrainingBindingInvalidationReason.bankMissing);
     });
     await validateTrainingContentV29Data(db);
   });
@@ -1210,6 +1467,22 @@ void main() {
     await unchanged(() async {
       _failure(await repository.listByCategory(_uncategorized),
           HomeTrainingFailure.unavailable);
+    });
+    final otherKey = FolderCategoryKey('Elsewhere');
+    await bank('Other', folder: 'Elsewhere');
+    final other = await create(key: otherKey, banks: ['Other']);
+    await db.update(trainingCategoryPreferencesTable,
+        {'current_content_id': other.contentId});
+    await unchanged(() async {
+      _failure(await repository.listByCategory(_uncategorized),
+          HomeTrainingFailure.unavailable);
+      expect(
+          _success(await repository.listByCategory(otherKey))
+              .contents
+              .single
+              .content
+              .contentId,
+          other.contentId);
     });
     await db.delete(trainingCategoryPreferencesTable);
     await db.update(trainingContentMembersTable, {'weight_percent': 99});

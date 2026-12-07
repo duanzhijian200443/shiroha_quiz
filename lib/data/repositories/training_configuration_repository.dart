@@ -174,7 +174,8 @@ final class TrainingConfigurationRepository
       readTrainingContent(db, id);
 
   Future<TrainingCategoryPreference> _preference(
-      DatabaseExecutor db, CategoryKey key) async {
+      DatabaseExecutor db, CategoryKey key,
+      {Map<String, TrainingContent> listedByLookupId = const {}}) async {
     final rows = await db.query(trainingCategoryPreferencesTable,
         where: 'category_key = ?', whereArgs: [_codec.encodeString(key)]);
     if (rows.isEmpty) {
@@ -189,8 +190,10 @@ final class TrainingConfigurationRepository
           ? null
           : CategoryVisualKey.values.byName(row['visual_key'] as String),
     );
-    if (preference.currentContentId != null) {
-      final content = await _content(db, preference.currentContentId!);
+    final id = preference.currentContentId;
+    if (id != null) {
+      // A preference can bind a different stored key than a listed alias.
+      final content = listedByLookupId[id] ?? await _content(db, id);
       if (content == null || content.categoryKey != key) {
         throw const _ConfigurationFailure(HomeTrainingFailure.unavailable);
       }
@@ -205,15 +208,14 @@ final class TrainingConfigurationRepository
         where: 'category_key = ?',
         whereArgs: [_codec.encodeString(key)],
         orderBy: 'sort_order ASC, content_id ASC');
-    final contents = <TrainingContentView>[];
-    for (final row in rows) {
-      contents.add(projectTrainingContent(
-          (await _content(db, row['content_id'] as String))!, catalog));
-    }
+    final ids = [for (final row in rows) row['content_id'] as String];
+    final listed = await readListedTrainingContents(db, ids);
     return TrainingCategorySnapshot(
         categoryKey: key,
-        preference: await _preference(db, key),
-        contents: contents);
+        preference: await _preference(db, key, listedByLookupId: listed),
+        contents: [
+          for (final id in ids) projectTrainingContent(listed[id]!, catalog)
+        ]);
   }
 
   @override
