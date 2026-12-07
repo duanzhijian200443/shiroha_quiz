@@ -3,6 +3,8 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
+// ignore: depend_on_referenced_packages
+import 'package:sqflite_common/sqflite_logger.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:shiroha_quiz/application/home_training_result.dart';
 import 'package:shiroha_quiz/application/training/training_configuration_contracts.dart';
@@ -20,6 +22,10 @@ import 'package:shiroha_quiz/application/training/today_training_contracts.dart'
 import 'package:shiroha_quiz/application/study_query/study_query_dtos.dart';
 import 'package:shiroha_quiz/application/study_query/study_query_time_zone.dart';
 import 'package:shiroha_quiz/services/today/today_training_query_adapter.dart';
+import 'package:shiroha_quiz/ui/dependencies/home_training_dependencies.dart';
+import 'package:shiroha_quiz/ui/home/today_controller.dart';
+
+import '../../support/home_training_fakes.dart';
 
 const _uncategorized = UncategorizedCategoryKey();
 const _codec = CategoryKeyCodec();
@@ -140,6 +146,23 @@ void main() {
     final before = await snapshot();
     await action();
     expect(await snapshot(), before);
+  }
+
+  Future<Database> observeSelects(List<String> reads) async {
+    // Observe only this connection to the synthetic fixture.
+    // ignore: experimental_member_use
+    final factory = SqfliteDatabaseFactoryLogger(databaseFactoryFfiNoIsolate,
+        options: SqfliteLoggerOptions(log: (event) {
+      if (event is SqfliteLoggerSqlEvent) {
+        final sql =
+            event.sql.trim().replaceAll(RegExp(r'\s+'), ' ').toUpperCase();
+        if (sql.startsWith('SELECT ')) reads.add(sql);
+      }
+    }));
+    final observed = await factory.openDatabase(db.path,
+        options: OpenDatabaseOptions(singleInstance: false));
+    addTearDown(observed.close);
+    return observed;
   }
 
   Future<void> invalidate(TrainingContent content) async {
@@ -419,6 +442,7 @@ void main() {
     await bank(globalWrongBookBankName, folder: 'Reserved');
     await bank(hiddenExamBankName);
     await bank('🔥 用户普通库', folder: 'Math');
+    await bank(' $globalWrongBookBankName ');
     await db.execute('CREATE TABLE custom_folders (name TEXT PRIMARY KEY)');
     await db.insert('custom_folders', {'name': 'Empty'});
     await db
@@ -440,12 +464,16 @@ void main() {
             'bank',
             globalWrongBookBankName,
             hiddenExamBankName,
-            '🔥 用户普通库'
+            '🔥 用户普通库',
+            ' $globalWrongBookBankName '
           ]));
       expect(banks['Bank']!.categoryKey, FolderCategoryKey(' 📁 未分类题库 '));
       expect(banks['bank']!.categoryKey, _uncategorized);
       expect(banks['Bank']!.ordinaryTrainingEligible, isTrue);
+      expect(banks['bank']!.ordinaryTrainingEligible, isTrue);
       expect(banks['🔥 用户普通库']!.ordinaryTrainingEligible, isTrue);
+      expect(banks[' $globalWrongBookBankName ']!.ordinaryTrainingEligible,
+          isTrue);
       expect(banks[globalWrongBookBankName]!.ordinaryTrainingEligible, isFalse);
       expect(banks[hiddenExamBankName]!.ordinaryTrainingEligible, isFalse);
     });
@@ -464,11 +492,92 @@ void main() {
     });
   });
 
+  for (final ordinaryCount in [0, 20]) {
+    test('catalog SQL on first Today load with $ordinaryCount ordinary banks',
+        () async {
+      final configured = ordinaryCount > 0;
+      await bank(globalWrongBookBankName);
+      await bank(hiddenExamBankName);
+      for (var i = 0; i < ordinaryCount; i++) {
+        await bank('Ordinary $i');
+      }
+      if (configured) {
+        await question('extra', 'Ordinary 0', 0);
+        await create(banks: ['Ordinary 0']);
+      }
+      final reads = <String>[];
+      final observed = await observeSelects(reads);
+      repository =
+          TrainingConfigurationRepository(database: () async => observed);
+      final controller = TodayController(
+          training: HomeTrainingDependencies(
+              today: today(),
+              contentQuery: repository,
+              command: repository,
+              configurationQuery: repository,
+              orderCommand: repository,
+              session: HomeTrainingFake()),
+          loadFocusedState: () => throw StateError('unexpected focused read'));
+      addTearDown(controller.dispose);
+
+      void expectReads(
+          {required int catalogs,
+          required int aggregates,
+          required int maxSelects}) {
+        final questions = reads.where((sql) => sql.contains('FROM QUESTIONS'));
+        expect(
+            questions.where((sql) =>
+                sql ==
+                    'SELECT DISTINCT BANK_NAME FROM QUESTIONS ORDER BY BANK_NAME' ||
+                sql.endsWith(
+                    'FROM QUESTIONS GROUP BY BANK_NAME ORDER BY BANK_NAME')),
+            hasLength(catalogs));
+        expect(
+            questions.where((sql) => sql.startsWith('SELECT 1 FROM QUESTIONS')),
+            isEmpty);
+        expect(questions, hasLength(catalogs + aggregates));
+        expect(reads.length, lessThanOrEqualTo(maxSelects));
+        reads.clear();
+      }
+
+      reads.clear();
+      final catalog = _success(await repository.capture());
+      expectReads(catalogs: 1, aggregates: 0, maxSelects: 3);
+      expect(catalog.banks, hasLength(ordinaryCount + 2));
+      expect(catalog.banks.where((bank) => bank.ordinaryTrainingEligible),
+          hasLength(ordinaryCount));
+
+      final projection = _success(await today().readCurrent());
+      // A usable content adds the Category review, new count and summary reads.
+      final aggregates = configured ? 3 : 0;
+      expectReads(
+          catalogs: 1, aggregates: aggregates, maxSelects: configured ? 13 : 8);
+      expect(projection.categories, configured ? [_uncategorized] : []);
+
+      await controller.loadTraining();
+      // Only a selected Category causes a second catalog for its detail.
+      expectReads(
+          catalogs: configured ? 2 : 1,
+          aggregates: aggregates,
+          maxSelects: configured ? 20 : 8);
+      expect(
+          _success(controller.trainingResult!).selection.state,
+          configured
+              ? TrainingCurrentContentState.usable
+              : TrainingCurrentContentState.unconfigured);
+      expect(controller.currentCategory?.categoryKey,
+          configured ? _uncategorized : null);
+    });
+  }
+
   test('eligibility adapter is read-only and missing bank is ineligible',
       () async {
     await bank('Bank');
+    final reads = <String>[];
+    final observed = await observeSelects(reads);
+    reads.clear();
     await unchanged(() async {
-      final adapter = DatabaseOrdinaryTrainingBankEligibility(db);
+      final adapter = DatabaseOrdinaryTrainingBankEligibility(observed);
       expect(
           _success(await adapter.evaluate(OrdinaryTrainingBankInput('Bank'))),
           OrdinaryTrainingBankEligibilityStatus.eligible);
@@ -477,7 +586,83 @@ void main() {
               await adapter.evaluate(OrdinaryTrainingBankInput('Missing'))),
           OrdinaryTrainingBankEligibilityStatus.ineligible);
     });
+    expect(reads, [
+      'SELECT 1 FROM QUESTIONS WHERE BANK_NAME = ? LIMIT 1',
+      'SELECT 1 FROM QUESTIONS WHERE BANK_NAME = ? LIMIT 1',
+    ]);
   });
+
+  test('null or blank persisted bank names fail the catalog without repair',
+      () async {
+    await bank('Valid');
+    for (final invalid in [null, '', '   ', '\uFEFF']) {
+      await db.update('questions', {'bank_name': invalid});
+      await unchanged(() async {
+        _failure(await repository.capture(), HomeTrainingFailure.unavailable);
+        _failure(await today().readCurrent(), HomeTrainingFailure.unavailable);
+      });
+    }
+  });
+
+  test(
+      'sole BOM-prefixed bank keeps its visible alias ineligible and rejects creation',
+      () async {
+    const stored = '\uFEFFBank';
+    await bank(stored);
+    await unchanged(() async {
+      final entry = _success(await repository.capture()).banks.single;
+      expect(entry.bankName, 'Bank');
+      expect(entry.ordinaryTrainingEligible, isFalse);
+      final policy = DatabaseOrdinaryTrainingBankEligibility(db);
+      expect(_success(await policy.evaluate(OrdinaryTrainingBankInput(stored))),
+          OrdinaryTrainingBankEligibilityStatus.eligible);
+      expect(
+          _success(
+              await policy.evaluate(OrdinaryTrainingBankInput(entry.bankName))),
+          OrdinaryTrainingBankEligibilityStatus.ineligible);
+      for (final name in [entry.bankName, stored]) {
+        _failure(
+            await repository.create(CreateTrainingContentRequest(
+                categoryKey: _uncategorized, edit: _edit(banks: [name]))),
+            HomeTrainingFailure.invalidInput);
+      }
+      final home = _success(await today().readCurrent());
+      expect(home.selection.state, TrainingCurrentContentState.unconfigured);
+      _failure(home.summary, HomeTrainingFailure.unavailable);
+    });
+  });
+
+  test('BOM aliases use the displayed key even when another stored key matches',
+      () async {
+    const single = '\uFEFFBank';
+    const inner = 'Inner\uFEFFBank';
+    await bank(single);
+    await bank('\uFEFF$single');
+    await bank('\uFEFF$hiddenExamBankName');
+    await bank(inner);
+    final catalog = _success(await repository.capture());
+    expect(
+        {for (final b in catalog.banks) b.bankName: b.ordinaryTrainingEligible},
+        {'Bank': false, single: true, hiddenExamBankName: false, inner: true});
+    final content = await create(banks: [single]);
+    expect(content.members.single.bankName, single);
+    expect(await db.query(trainingContentsTable), hasLength(1));
+  });
+
+  for (final visible in ['Bank', hiddenExamBankName]) {
+    test('BOM collision with existing $visible fails without mutation',
+        () async {
+      await bank(visible);
+      await bank('\uFEFF$visible');
+      await unchanged(() async {
+        _failure(await repository.capture(), HomeTrainingFailure.unavailable);
+        _failure(
+            await repository.create(CreateTrainingContentRequest(
+                categoryKey: _uncategorized, edit: _edit(banks: [visible]))),
+            HomeTrainingFailure.unavailable);
+      });
+    });
+  }
 
   test(
       'create single and multi-bank persists ordered members with revision 1 and no selection',

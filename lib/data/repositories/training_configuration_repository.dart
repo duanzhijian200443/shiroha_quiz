@@ -128,20 +128,28 @@ final class TrainingConfigurationRepository
         categories.add(FolderCategoryKey(row['name'] as String));
       }
     }
-    final eligibility = DatabaseOrdinaryTrainingBankEligibility(db);
     final banks = <TrainingCatalogBank>[];
-    for (final row in await db.rawQuery(
-        'SELECT DISTINCT bank_name FROM questions ORDER BY bank_name')) {
+    for (final row in await db.rawQuery('''
+      SELECT bank_name, unicode(bank_name) AS first_code_point
+      FROM questions GROUP BY bank_name ORDER BY bank_name
+    ''')) {
       final name = row['bank_name'] as String;
+      final input = OrdinaryTrainingBankInput(name);
+      var eligible =
+          DatabaseOrdinaryTrainingBankEligibility.allowsExistingBank(input);
+      // FFI can strip one leading BOM on TEXT reads. Recheck the displayed
+      // name because it may match another stored key or no key at all.
+      if (eligible && row['first_code_point'] == 0xfeff) {
+        final checked =
+            await DatabaseOrdinaryTrainingBankEligibility(db).evaluate(input);
+        eligible = switch (checked) {
+          HomeTrainingSuccess(:final value) =>
+            value == OrdinaryTrainingBankEligibilityStatus.eligible,
+          HomeTrainingFailed() =>
+            throw const _ConfigurationFailure(HomeTrainingFailure.unavailable),
+        };
+      }
       final key = mappings[name] ?? const UncategorizedCategoryKey();
-      final result =
-          await eligibility.evaluate(OrdinaryTrainingBankInput(name));
-      final eligible = switch (result) {
-        HomeTrainingSuccess(:final value) =>
-          value == OrdinaryTrainingBankEligibilityStatus.eligible,
-        HomeTrainingFailed() =>
-          throw const _ConfigurationFailure(HomeTrainingFailure.unavailable),
-      };
       categories.add(key);
       banks.add(TrainingCatalogBank(
           bankName: name,
