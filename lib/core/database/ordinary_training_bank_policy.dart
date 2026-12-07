@@ -16,11 +16,16 @@ final class DatabaseOrdinaryTrainingBankEligibility
 
   final DatabaseExecutor db;
 
+  /// Whether [input] qualifies if it exists. A name read from `questions` in
+  /// the current transaction already satisfies that existence check.
+  static bool allowsExistingBank(OrdinaryTrainingBankInput input) =>
+      input.bankName != globalWrongBookBankName &&
+      input.bankName != hiddenExamBankName;
+
   @override
   Future<HomeTrainingResult<OrdinaryTrainingBankEligibilityStatus>> evaluate(
       OrdinaryTrainingBankInput input) async {
-    if (input.bankName == globalWrongBookBankName ||
-        input.bankName == hiddenExamBankName) {
+    if (!allowsExistingBank(input)) {
       return const HomeTrainingSuccess(
           OrdinaryTrainingBankEligibilityStatus.ineligible);
     }

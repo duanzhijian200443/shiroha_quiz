@@ -128,25 +128,18 @@ final class TrainingConfigurationRepository
         categories.add(FolderCategoryKey(row['name'] as String));
       }
     }
-    final eligibility = DatabaseOrdinaryTrainingBankEligibility(db);
     final banks = <TrainingCatalogBank>[];
     for (final row in await db.rawQuery(
         'SELECT DISTINCT bank_name FROM questions ORDER BY bank_name')) {
       final name = row['bank_name'] as String;
       final key = mappings[name] ?? const UncategorizedCategoryKey();
-      final result =
-          await eligibility.evaluate(OrdinaryTrainingBankInput(name));
-      final eligible = switch (result) {
-        HomeTrainingSuccess(:final value) =>
-          value == OrdinaryTrainingBankEligibilityStatus.eligible,
-        HomeTrainingFailed() =>
-          throw const _ConfigurationFailure(HomeTrainingFailure.unavailable),
-      };
       categories.add(key);
       banks.add(TrainingCatalogBank(
           bankName: name,
           categoryKey: key,
-          ordinaryTrainingEligible: eligible));
+          ordinaryTrainingEligible:
+              DatabaseOrdinaryTrainingBankEligibility.allowsExistingBank(
+                  OrdinaryTrainingBankInput(name))));
     }
     return TrainingCatalogSnapshot(
       categories: categories.toList()..sort(compareTrainingCategories),
