@@ -22,6 +22,8 @@ V1 compatibility row 只保留给旧消费者，不作为 typed 页面展示来�
   禁止 `getQuestionsByBank`、`searchQuestions`、`DatabaseHelper`、raw SQL
   或 UI 自行 join sidecar。
 - 普通浏览首批至多读取并解码 50 道题，滚动或点击加载更多时读取后续页。首批在同一数据库快照内统计完整题数，`onLoadFinished` 成功仍报告题库总数。普通题库按创建时间倒序，全局错题本按最近失误时间倒序，同时间按存储 ID、行键倒序续读。续页沿用 SQLite 排序键的原值和类型，包括既有读取支持的历史非整型失误时间。展示时的整数投影独立于游标比较。
+- 普通题库按 SQLite 的 `created_at DESC, COALESCE(id, '') DESC, rowid DESC` 全序分页。文本 ID 的游标保留数据库原始字节，兼容前导 BOM、空 ID 和历史 NULL 行。续页从上页末行的三个键值直接定位，即使该行已删除仍可继续。同一时刻、同一 ID 的大量行按 rowid 续读。每个索引范围最多取 50 个轻量键，选出当前页后才读取题目和 sidecar。
+- 可写数据库通过原有校验后，为非空题库名安装非唯一查询索引，覆盖新库、现有 v40 和升级后的数据库。仅建索引遇到 SQLite 的 `BUSY`、`LOCKED` 或 `FULL`（含对应扩展码）时，本次打开沿用无索引查询，下次可写打开再尝试安装。原有校验失败及其余建索引错误继续向调用方传播。显式只读打开沿用现有索引执行同一排序。此索引可重建，B0 接受缺少它的旧包，沿用可写打开流程重建。SQLite `user_version`、业务数据和备份容器格式沿用原契约。
 - 当前请求读到任一 corrupt / partial / unsafe sidecar 时，Repository 立即抛错，页面清除全部已展示题目并显示
   固定安全错误页（固定文案、重试按钮、`onLoadFinished(null)`），禁止
   legacy fallback，禁止展示异常正文、payload、storageId、sourceId、路径
