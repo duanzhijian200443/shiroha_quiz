@@ -156,7 +156,7 @@ final class _EmptyConversations extends Fake
 final class _MemoryConversations extends Fake
     implements ConversationRepositoryPort {
   bool failListReads = false;
-  ConversationThreadSlice? olderPage;
+  FutureOr<ConversationThreadSlice>? olderPage;
 
   @override
   Future<ConversationThreadSlice> loadConversation({
@@ -1928,6 +1928,49 @@ void main() {
     expect(tester.getTopLeft(anchor).dy, closeTo(before, 1));
     expect(find.byKey(const ValueKey<String>('c0-message-history-80')),
         findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('an older page continues when only AssistantScreen is removed',
+      (tester) async {
+    final page = Completer<ConversationThreadSlice>();
+    final repository = _MemoryConversations()..olderPage = page.future;
+    final controller = ConversationController(
+        _conversationService(repo: repository),
+        agentSettingsService: _agentSettingsService(),
+        startAgentTurn: _failedAgentTurn)
+      ..activeThread =
+          _syntheticHistory(2, firstSequence: 3, hasMoreBefore: true);
+    final facade = _facade();
+    final spaces = LearningSpacesController(facade);
+    final files = FileLibraryController(facade);
+    addTearDown(controller.dispose);
+    addTearDown(spaces.dispose);
+    addTearDown(files.dispose);
+    final screen = MaterialApp(
+        home: AssistantScreen(
+      spacesController: spaces,
+      fileController: files,
+      conversationController: controller,
+      showGlobalMenu: false,
+    ));
+    await tester.pumpWidget(screen);
+    await tester.pumpAndSettle();
+    final older = find.byKey(const ValueKey('c0-load-older-messages'));
+    await tester.ensureVisible(older);
+    await tester.tap(older);
+    await tester.pump();
+    expect(tester.widget<TextButton>(older).onPressed, isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+    page.complete(_syntheticHistory(2));
+    await tester.pump();
+    expect(
+        controller.activeThread!.messages.map((m) => m.sequence), [1, 2, 3, 4]);
+    expect(controller.isLoadingOlder, isFalse);
+    await tester.pumpWidget(screen);
+    await tester.pumpAndSettle();
+    expect(older, findsNothing);
+    expect(find.byKey(const ValueKey('c0-message-history-1')), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 

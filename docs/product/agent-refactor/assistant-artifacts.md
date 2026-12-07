@@ -46,6 +46,14 @@ from older messages. This anchor also survives the successful transient-to-histo
 projection, including a reply taller than the viewport. Following the latest
 reply remains a presentation choice.
 
+The workspace controller loads each older page once at a time for the displayed
+Conversation, thread revision and before-sequence cursor. Starting a history
+switch retires that page request immediately. If the switch fails, the
+displayed Conversation can retry its cursor. A draft, reopened Conversation
+or refreshed thread has its own pagination state. Only its current request
+can prepend messages, report a read failure or finish the loading indication.
+Removing AssistantScreen preserves the workspace controller's pending page.
+
 Pure text deltas update only the transient reply's listener; the first delta's
 phase change and tool, Web, artifact and terminal state still notify the main
 controller immediately. Text remains complete and ordered in the same transient
