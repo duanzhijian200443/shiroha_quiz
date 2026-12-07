@@ -16,8 +16,7 @@ final class DatabaseOrdinaryTrainingBankEligibility
 
   final DatabaseExecutor db;
 
-  /// Whether [input] qualifies if it exists. A name read from `questions` in
-  /// the current transaction already satisfies that existence check.
+  /// Whether [input] qualifies once its exact lookup key is known to exist.
   static bool allowsExistingBank(OrdinaryTrainingBankInput input) =>
       input.bankName != globalWrongBookBankName &&
       input.bankName != hiddenExamBankName;

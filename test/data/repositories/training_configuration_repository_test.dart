@@ -527,7 +527,10 @@ void main() {
         final questions = reads.where((sql) => sql.contains('FROM QUESTIONS'));
         expect(
             questions.where((sql) =>
-                sql.startsWith('SELECT DISTINCT BANK_NAME FROM QUESTIONS')),
+                sql ==
+                    'SELECT DISTINCT BANK_NAME FROM QUESTIONS ORDER BY BANK_NAME' ||
+                sql.endsWith(
+                    'FROM QUESTIONS GROUP BY BANK_NAME ORDER BY BANK_NAME')),
             hasLength(catalogs));
         expect(
             questions.where((sql) => sql.startsWith('SELECT 1 FROM QUESTIONS')),
@@ -592,7 +595,7 @@ void main() {
   test('null or blank persisted bank names fail the catalog without repair',
       () async {
     await bank('Valid');
-    for (final invalid in [null, '', '   ']) {
+    for (final invalid in [null, '', '   ', '\uFEFF']) {
       await db.update('questions', {'bank_name': invalid});
       await unchanged(() async {
         _failure(await repository.capture(), HomeTrainingFailure.unavailable);
@@ -600,6 +603,66 @@ void main() {
       });
     }
   });
+
+  test(
+      'sole BOM-prefixed bank keeps its visible alias ineligible and rejects creation',
+      () async {
+    const stored = '\uFEFFBank';
+    await bank(stored);
+    await unchanged(() async {
+      final entry = _success(await repository.capture()).banks.single;
+      expect(entry.bankName, 'Bank');
+      expect(entry.ordinaryTrainingEligible, isFalse);
+      final policy = DatabaseOrdinaryTrainingBankEligibility(db);
+      expect(_success(await policy.evaluate(OrdinaryTrainingBankInput(stored))),
+          OrdinaryTrainingBankEligibilityStatus.eligible);
+      expect(
+          _success(
+              await policy.evaluate(OrdinaryTrainingBankInput(entry.bankName))),
+          OrdinaryTrainingBankEligibilityStatus.ineligible);
+      for (final name in [entry.bankName, stored]) {
+        _failure(
+            await repository.create(CreateTrainingContentRequest(
+                categoryKey: _uncategorized, edit: _edit(banks: [name]))),
+            HomeTrainingFailure.invalidInput);
+      }
+      final home = _success(await today().readCurrent());
+      expect(home.selection.state, TrainingCurrentContentState.unconfigured);
+      _failure(home.summary, HomeTrainingFailure.unavailable);
+    });
+  });
+
+  test('BOM aliases use the displayed key even when another stored key matches',
+      () async {
+    const single = '\uFEFFBank';
+    const inner = 'Inner\uFEFFBank';
+    await bank(single);
+    await bank('\uFEFF$single');
+    await bank('\uFEFF$hiddenExamBankName');
+    await bank(inner);
+    final catalog = _success(await repository.capture());
+    expect(
+        {for (final b in catalog.banks) b.bankName: b.ordinaryTrainingEligible},
+        {'Bank': false, single: true, hiddenExamBankName: false, inner: true});
+    final content = await create(banks: [single]);
+    expect(content.members.single.bankName, single);
+    expect(await db.query(trainingContentsTable), hasLength(1));
+  });
+
+  for (final visible in ['Bank', hiddenExamBankName]) {
+    test('BOM collision with existing $visible fails without mutation',
+        () async {
+      await bank(visible);
+      await bank('\uFEFF$visible');
+      await unchanged(() async {
+        _failure(await repository.capture(), HomeTrainingFailure.unavailable);
+        _failure(
+            await repository.create(CreateTrainingContentRequest(
+                categoryKey: _uncategorized, edit: _edit(banks: [visible]))),
+            HomeTrainingFailure.unavailable);
+      });
+    });
+  }
 
   test(
       'create single and multi-bank persists ordered members with revision 1 and no selection',
