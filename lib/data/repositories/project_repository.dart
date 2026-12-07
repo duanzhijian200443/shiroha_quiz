@@ -94,21 +94,25 @@ class SqliteProjectRepository implements ProjectRepository {
     return summaries;
   }
 
+  static const _linkKeyBytes = 'CAST(link.project_id AS BLOB)';
+  static const _bomBytes = 'CAST(char(65279) AS BLOB)';
+
   // The shipped FFI reader drops one leading BOM from TEXT. Detail formerly
   // matched decoded relation IDs to decoded Project IDs. Look up both stored
   // spellings of the same ID, counting and ordering each Project by its raw key.
-  // Removing the BOM as bytes also preserves any embedded NUL in legacy keys.
+  // Compare and remove the stored bytes: SQLite's unicode() can report a BOM
+  // for malformed UTF-8. Byte slicing also preserves an embedded NUL.
   static const _projectsLinkedToFile = '''
     $_projectFilesTable AS link
     LEFT JOIN $_projectsTable AS p ON p.project_id IN (
       link.project_id,
       CASE
         WHEN typeof(link.project_id) <> 'text'
-          OR substr(link.project_id, 1, 2) = char(65279, 65279) THEN NULL
-        WHEN unicode(link.project_id) = 65279
-          THEN CAST(substr(CAST(link.project_id AS BLOB),
-                      length(CAST(char(65279) AS BLOB)) + 1) AS TEXT)
-        ELSE char(65279) || link.project_id
+          OR substr($_linkKeyBytes, 1, 2 * length($_bomBytes))
+               = CAST(char(65279, 65279) AS BLOB) THEN NULL
+        WHEN substr($_linkKeyBytes, 1, length($_bomBytes)) = $_bomBytes
+          THEN CAST(substr($_linkKeyBytes, length($_bomBytes) + 1) AS TEXT)
+        ELSE CAST($_bomBytes || $_linkKeyBytes AS TEXT)
       END
     )
     WHERE link.file_id = ?

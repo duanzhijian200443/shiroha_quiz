@@ -10,6 +10,21 @@ part of 'u1_workspace_facade_test.dart';
     );
 
 void _fileDetailSpaceCases(U1WorkspaceFacade Function() buildFacade) {
+  Future<void> expectUnreadableRelation(
+      U1WorkspaceFacade facade, String file) async {
+    Object? legacyFailure;
+    try {
+      await SqliteProjectRepository().listProjectIdsForFile(file);
+    } catch (error) {
+      legacyFailure = error;
+    }
+    expect(legacyFailure, isNotNull);
+    await expectLater(
+        facade.getLibraryFileDetail(file),
+        throwsA(isA<Object>().having((error) => error.runtimeType,
+            'relation decoding failure', legacyFailure.runtimeType)));
+  }
+
   test(
       'file detail reads only linked summaries among 256 spaces and refreshes links',
       () async {
@@ -241,17 +256,7 @@ void _fileDetailSpaceCases(U1WorkspaceFacade Function() buildFacade) {
       await db.rawInsert(
           "INSERT INTO project_files(project_id, file_id) VALUES (CAST(x'ff' AS TEXT), ?)",
           [file]);
-      Object? legacyFailure;
-      try {
-        await SqliteProjectRepository().listProjectIdsForFile(file);
-      } catch (error) {
-        legacyFailure = error;
-      }
-      expect(legacyFailure, isNotNull);
-      await expectLater(
-          facade.getLibraryFileDetail(file),
-          throwsA(isA<Object>().having((error) => error.runtimeType,
-              'relation decoding failure', legacyFailure.runtimeType)));
+      await expectUnreadableRelation(facade, file);
       await db.rawDelete(
           "DELETE FROM project_files WHERE project_id = CAST(x'ff' AS TEXT)");
       await db.rawInsert(
@@ -262,5 +267,38 @@ void _fileDetailSpaceCases(U1WorkspaceFacade Function() buildFacade) {
     }
     await expectLater(
         facade.getLibraryFileDetail(file), throwsA(isA<TypeError>()));
+  });
+
+  test('file detail rejects malformed bytes that SQLite can read as a BOM',
+      () async {
+    await _openObservedDatabase((_) {});
+    final db = await DatabaseHelper.instance.database;
+    final facade = buildFacade();
+    final library = LibraryFileRepository();
+    await library.save(_file('target', 1));
+    await library.save(_file('other', 2));
+    await db.insert('projects',
+        {'project_id': 'valid', 'display_name': 'Good', 'created_at': 1});
+    await facade.attachFile(projectId: 'valid', fileId: 'other');
+
+    // CF BB BF is invalid UTF-8. SQLite unicode() can report U+FEFF for it.
+    await db.execute('PRAGMA foreign_keys = OFF');
+    try {
+      await db.rawInsert(
+          "INSERT INTO project_files VALUES (CAST(x'CFBBBF76616C6964' AS TEXT), ?)",
+          ['target']);
+    } finally {
+      await db.execute('PRAGMA foreign_keys = ON');
+    }
+    await expectUnreadableRelation(facade, 'target');
+
+    // Prepending a real BOM can match a second stored spelling. Returning
+    // that Project must still expose the same undecodable bytes to FFI.
+    await db.rawInsert(
+        "INSERT INTO projects VALUES (CAST(x'EFBBBFCFBBBF76616C6964' AS TEXT), ?, ?)",
+        ['Legacy', 1]);
+    await expectUnreadableRelation(facade, 'target');
+    final other = (await facade.getLibraryFileDetail('other'))!;
+    expect(other.relatedSpaces.single.projectId, 'valid');
   });
 }
