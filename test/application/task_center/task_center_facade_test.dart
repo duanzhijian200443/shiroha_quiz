@@ -46,6 +46,18 @@ T _success<T>(HomeTrainingResult<T> result) =>
 HomeTrainingFailure _failure<T>(HomeTrainingResult<T> result) =>
     (result as HomeTrainingFailed<T>).failure;
 
+class _CountingTaskManager extends TaskManager {
+  _CountingTaskManager() : super.forTesting();
+
+  int targetLookups = 0;
+
+  @override
+  TaskCenterTaskTarget? taskCenterTarget(String id) {
+    targetLookups++;
+    return super.taskCenterTarget(id);
+  }
+}
+
 class _HeldDelete extends ImportTaskRepository {
   final entered = Completer<void>();
   final release = Completer<void>();
@@ -93,6 +105,51 @@ void main() {
       .singleWhere((item) => item.target.taskId == id);
   Future<TaskCenterCompletedSnapshot> snapshot() async =>
       _success(await facade.snapshotCompletedForCleanup());
+
+  test('large list read projects tasks in order without per-ID lookups',
+      () async {
+    final countingManager = _CountingTaskManager();
+    addTearDown(countingManager.dispose);
+    final ids = List.generate(1024, (i) => 'task-$i');
+    countingManager.tasks
+        .addAll(ids.map((id) => _task(id, status: TaskStatus.pendingReview)));
+    final last = countingManager.tasks.last
+      ..parsedData = [{}, {}]
+      ..warnings = ['warning']
+      ..diagnostics![TaskManager.keyReviewDraftRevision] = 3;
+    facade = TaskCenterFacade(
+        taskManager: countingManager,
+        coordinator: ImportTaskCoordinator(taskManager: countingManager));
+
+    final items = _success(await facade.read()).items;
+    expect(countingManager.targetLookups, 0);
+    expect(items.map((item) => item.target.taskId), ids);
+    final item = items.last;
+    expect(item.counts.questionCount, 2);
+    expect(item.counts.warningCount, 1);
+    expect(item.target.expectedAttemptNumber, 1);
+    expect(item.target.expectedAttemptToken, 'token-${last.id}');
+    expect(item.target.expectedTraceId, 'trace-${last.id}');
+    expect(item.target.expectedReviewRevision, 3);
+
+    last.diagnostics![TaskManager.keyReviewDraftRevision] = 4;
+    expect(_failure(await facade.requestReview(item.target)),
+        HomeTrainingFailure.stale);
+    expect(countingManager.targetLookups, greaterThan(0));
+  });
+
+  test('duplicate task IDs fail the list read', () async {
+    manager.tasks.addAll([_task('duplicate'), _task('duplicate')]);
+    expect(_failure(await facade.read()), HomeTrainingFailure.unavailable);
+  });
+
+  test('an invalid attempt identity fails the entire list read', () async {
+    manager.tasks.addAll([
+      _task('valid'),
+      _task('invalid')..diagnostics![TaskManager.keyAttemptNumber] = '1',
+    ]);
+    expect(_failure(await facade.read()), HomeTrainingFailure.unavailable);
+  });
 
   test(
       'detail alone admits bounded current-attempt trace and recorded duration',
@@ -258,6 +315,8 @@ void main() {
     final legacy = await item('legacy');
     expect(legacy.attemptStatus, isNull);
     expect(legacy.target.expectedAttemptNumber, isNull);
+    expect(legacy.target.expectedAttemptToken, isNull);
+    expect(legacy.target.expectedTraceId, isNull);
     expect(legacy.target.expectedReviewRevision, isNull);
     expect(legacy.eventTime.kind, isNull);
     await add(_task('completed', metadata: false));

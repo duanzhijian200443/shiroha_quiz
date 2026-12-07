@@ -2,6 +2,7 @@ import 'dart:math';
 import '../../application/home_training_result.dart';
 import '../../application/task_center/task_center_contracts.dart';
 import '../../application/task_center/retry_file_selection.dart';
+import '../../data/models/task_center_task_identity.dart';
 import '../task_manager.dart';
 import '../import_pipeline/import_task_coordinator.dart';
 
@@ -90,7 +91,7 @@ final class TaskCenterFacade
       warningCount: task.warnings?.length);
 
   TaskCenterItem _project(ImportTask task) {
-    final target = _manager.taskCenterTarget(task.id);
+    final target = captureTaskCenterTaskTarget(task.id, task.diagnostics);
     if (target == null) {
       throw const HomeTrainingContractException(
           HomeTrainingFailure.unavailable);
