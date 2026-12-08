@@ -548,12 +548,14 @@ final class BatchPracticeRepository
       final questionId = row['question_id'] as String;
       final fingerprint = row['fingerprint'] as String;
       final question = views[questionId];
+      final wasInvalid = row['invalid'] == 1;
+      final sourceMatches = !wasInvalid &&
+          !completed &&
+          question?.practiceFingerprint == fingerprint;
       // A completed answer card is a receipt. Later source changes cannot
       // revise its settled item count or its idempotent confirmation result.
-      final invalid = row['invalid'] == 1 ||
-          (!completed &&
-              row['settled'] != 1 &&
-              question?.practiceFingerprint != fingerprint);
+      final invalid =
+          wasInvalid || (!completed && row['settled'] != 1 && !sourceMatches);
       var aiState = BatchAiState.values.byName(row['ai_state'] as String);
       var ticket = row['ticket'] as String?;
       if (invalid && row['invalid'] == 0) {
@@ -571,11 +573,9 @@ final class BatchPracticeRepository
           id: row['id'] as String,
           questionId: questionId,
           fingerprint: fingerprint,
-          view: invalid ||
-                  completed ||
-                  question?.practiceFingerprint != fingerprint
-              ? null
-              : PracticeQuestionViewAdapter.fromPersisted(question!),
+          view: sourceMatches
+              ? PracticeQuestionViewAdapter.fromPersisted(question!)
+              : null,
           modality:
               AnswerAttemptModality.fromDbValue(row['modality'] as String),
           payload: row['payload'] as String?,

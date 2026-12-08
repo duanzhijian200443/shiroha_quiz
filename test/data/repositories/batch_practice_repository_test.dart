@@ -494,6 +494,46 @@ void main() {
   });
 
   test(
+      'a source change preserves the settled receipt and invalidates its repeat',
+      () async {
+    final question = await seed('repeat', content: 'Original stem');
+    var round = await startImmediate([question]);
+    final firstId = round.items.single.id;
+    final answer = textAnswer('wrong');
+    round = await repo.edit(round, firstId, answer);
+    round = await repo.revealItem(
+        round, firstId, (verdict: PracticeVerdict.incorrect, feedback: ''));
+    round = await repo.confirmItem(round, firstId, false, 1);
+    expect(round.phase, BatchPracticePhase.answering);
+    expect(round.items.map((item) => item.view?.stemText),
+        ['Original stem', 'Original stem']);
+    final repeatId = round.items.last.id;
+    expect(repeatId, isNot(firstId));
+    final receipt = (await db.query('practice_confirmations')).single;
+
+    await db.update('questions', {'content': 'Changed stem'},
+        where: 'id=?', whereArgs: [question.storageId]);
+    final changed = (await repo.loadById(round.id))!;
+    expect(changed.revision, round.revision + 1);
+    final settled = changed.items.first;
+    expect((settled.id, settled.settled, settled.invalid, settled.view),
+        (firstId, true, false, null));
+    expect((settled.payload, settled.finalCorrect), (answer, false));
+    final repeat = changed.items.last;
+    expect((repeat.id, repeat.settled, repeat.invalid, repeat.view),
+        (repeatId, false, true, null));
+
+    await db.update('questions', {'content': 'Original stem'},
+        where: 'id=?', whereArgs: [question.storageId]);
+    final restored = (await repo.loadById(round.id))!;
+    expect(restored.revision, changed.revision);
+    expect(restored.items.first.view?.stemText, 'Original stem');
+    expect(restored.items.last.invalid, isTrue);
+    expect(restored.items.last.view, isNull);
+    expect((await db.query('practice_confirmations')).single, receipt);
+  });
+
+  test(
       'manual decisions, stale edits and malformed choices are bounded by stored state',
       () async {
     final question = await seed('choice', type: 0, answer: 'A');
@@ -696,6 +736,13 @@ void main() {
         await materializeExactQuestions(db, [storageId], maxIds: 1);
     var session = await start(questions);
     final id = session.items.single.id;
+    await db.update('question_v2_payloads', {'payload_json': 'broken'},
+        where: 'question_id=?', whereArgs: [storageId]);
+    await expectRollback(() => repo.move(session, 0),
+        throwsA(isA<QuestionV2PayloadException>()));
+    await db.update('question_v2_payloads',
+        {'payload_json': frozen.payloadRow['payload_json']},
+        where: 'question_id=?', whereArgs: [storageId]);
     await expectLater(
         repo.edit(
             session, id, AnswerAttemptPayload.legacyChoice(labels: ['B'])),
