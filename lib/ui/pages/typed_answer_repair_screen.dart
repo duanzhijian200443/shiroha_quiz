@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show setEquals;
 import 'package:flutter/material.dart';
 
 import '../../application/safe_write/typed_answer_command.dart';
@@ -39,7 +40,8 @@ class TypedAnswerRepairScreen extends StatefulWidget {
       _TypedAnswerRepairScreenState();
 }
 
-class _TypedAnswerRepairScreenState extends State<TypedAnswerRepairScreen> {
+class _TypedAnswerRepairScreenState extends State<TypedAnswerRepairScreen>
+    implements PopEntry<bool> {
   // Fixed redacted user-facing messages: no internal data, SQL, payload,
   // storage id, or content ever enters these strings.
   static const String _unsupportedMessage = '答案包含不支持的内容，请修改后重试';
@@ -49,9 +51,10 @@ class _TypedAnswerRepairScreenState extends State<TypedAnswerRepairScreen> {
   static const String _clearChoiceHint = '不选择任何选项并保存将清空答案';
 
   final TextEditingController _answerController = TextEditingController();
-  late final Set<String> _selectedOptionIds = <String>{
+  late final Set<String> _initialOptionIds = <String>{
     if (widget.draft.answer case ChoiceAnswer(:final optionIds)) ...optionIds,
   };
+  late final Set<String> _selectedOptionIds = {..._initialOptionIds};
 
   /// Editable text the editor opened with. Saving identical text preserves
   /// the original answer exactly (lossless no-op round-trip).
@@ -65,6 +68,45 @@ class _TypedAnswerRepairScreenState extends State<TypedAnswerRepairScreen> {
   RichContent? _previewContent;
   String? _errorMessage;
   bool _isSaving = false;
+  ModalRoute<bool>? _route;
+
+  @override
+  final ValueNotifier<bool> canPopNotifier = ValueNotifier(true);
+
+  void _updateEditor(VoidCallback update) {
+    setState(update);
+    // Native back needs the new permission even before the next UI frame.
+    final unchanged = _useCheckboxEditor
+        ? setEquals(_selectedOptionIds, _initialOptionIds)
+        : _answerController.text == _initialText;
+    canPopNotifier.value = !_isSaving && unchanged;
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final route = ModalRoute.of<bool>(context);
+    if (route != _route) {
+      _route?.unregisterPopEntry(this);
+      _route = route;
+      route?.registerPopEntry(this);
+    }
+  }
+
+  @override
+  void onPopInvoked(bool didPop) => onPopInvokedWithResult(didPop, null);
+
+  @override
+  void onPopInvokedWithResult(bool didPop, bool? result) {
+    final route = _route;
+    if (!didPop &&
+        !canPopNotifier.value &&
+        !_isSaving &&
+        route != null &&
+        route.isCurrent) {
+      _confirmDiscard(route);
+    }
+  }
 
   /// Checkbox editing is used only for reachable choice states the checkbox
   /// editor can represent losslessly: at least two options and either no
@@ -135,6 +177,8 @@ class _TypedAnswerRepairScreenState extends State<TypedAnswerRepairScreen> {
 
   @override
   void dispose() {
+    _route?.unregisterPopEntry(this);
+    canPopNotifier.dispose();
     _answerController.dispose();
     super.dispose();
   }
@@ -142,25 +186,64 @@ class _TypedAnswerRepairScreenState extends State<TypedAnswerRepairScreen> {
   void _updatePreview(String text) {
     switch (TypedAnswerInputParser.parse(text)) {
       case TypedAnswerInputParsed(:final content):
-        setState(() {
+        _updateEditor(() {
           _previewContent = content;
           _errorMessage = null;
         });
       case TypedAnswerInputEmpty():
-        setState(() {
+        _updateEditor(() {
           _previewContent = null;
           _errorMessage = null;
         });
       case TypedAnswerInputUnsupported():
-        setState(() {
+        _updateEditor(() {
           _previewContent = null;
           _errorMessage = _unsupportedMessage;
         });
     }
   }
 
+  Future<void> _confirmDiscard(ModalRoute<bool> route) async {
+    final discard = await showDialog<bool>(
+      context: context,
+      useRootNavigator: false,
+      builder: (dialogContext) {
+        final dialogRoute = ModalRoute.of(dialogContext)!;
+        void choose(bool discard) {
+          if (dialogRoute.isCurrent) {
+            Navigator.pop(dialogContext, discard);
+          }
+        }
+
+        return AlertDialog(
+          title: const Text('放弃本次编辑？'),
+          content: const Text('答案的改动尚未保存。'),
+          actions: [
+            TextButton(
+              onPressed: () => choose(false),
+              child: const Text('继续编辑'),
+            ),
+            FilledButton(
+              onPressed: () => choose(true),
+              child: const Text('放弃编辑'),
+            ),
+          ],
+        );
+      },
+    );
+    if (mounted && discard == true && route.isCurrent) {
+      Navigator.pop(context);
+    }
+  }
+
   Future<void> _save() async {
-    if (_isSaving || _readOnlyUnsupported) return;
+    final route = _route;
+    if (_isSaving ||
+        _readOnlyUnsupported ||
+        route == null ||
+        !route.isCurrent) {
+      return;
+    }
 
     final QuestionAnswer? newAnswer;
     if (_useCheckboxEditor) {
@@ -194,7 +277,7 @@ class _TypedAnswerRepairScreenState extends State<TypedAnswerRepairScreen> {
       }
     }
 
-    setState(() {
+    _updateEditor(() {
       _isSaving = true;
       _errorMessage = null;
     });
@@ -204,23 +287,36 @@ class _TypedAnswerRepairScreenState extends State<TypedAnswerRepairScreen> {
         expectedDraft: widget.draft,
         newAnswer: newAnswer,
       );
+    } catch (error) {
       if (!mounted) return;
-      Navigator.of(context).pop(true);
-    } on TypedAnswerMutationException catch (error) {
-      if (!mounted) return;
-      setState(() {
+      _updateEditor(() {
         _isSaving = false;
-        _errorMessage = error.failure == TypedAnswerMutationFailure.stale
+        _errorMessage = error is TypedAnswerMutationException &&
+                error.failure == TypedAnswerMutationFailure.stale
             ? _staleMessage
             : _saveFailedMessage;
       });
+      return;
+    }
+    if (!mounted || !route.isActive) return;
+    final navigator = Navigator.of(context);
+    if (route.isCurrent) {
+      navigator.pop(true);
+    } else {
+      // A covering route keeps its own result; the caller still receives ours.
+      navigator.removeRoute(route, true);
     }
   }
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('修正答案')),
+      appBar: AppBar(
+        leading: BackButton(onPressed: () {
+          if (_route?.isCurrent == true) Navigator.maybePop(context);
+        }),
+        title: const Text('修正答案'),
+      ),
       body: SingleChildScrollView(
         padding: const EdgeInsets.all(16),
         child: Column(
@@ -307,7 +403,7 @@ class _TypedAnswerRepairScreenState extends State<TypedAnswerRepairScreen> {
             onChanged: _isSaving
                 ? null
                 : (checked) {
-                    setState(() {
+                    _updateEditor(() {
                       if (checked ?? false) {
                         _selectedOptionIds.add(option.optionId);
                       } else {
@@ -384,6 +480,7 @@ class _TypedAnswerRepairScreenState extends State<TypedAnswerRepairScreen> {
       children: [
         TextField(
           controller: _answerController,
+          readOnly: _isSaving,
           onChanged: _updatePreview,
           minLines: 3,
           maxLines: null,
