@@ -5,18 +5,7 @@ void _registerOrdinaryQuestionListSeekCases(String Function() databasePath) {
     test(
         'ordinary pages seek every tied key in SQLite order, even after anchor deletion ($encoding)',
         () async {
-      final path = databasePath();
-      if (encoding != 'UTF-8') {
-        final empty = await databaseFactory.openDatabase(path);
-        await empty.execute("PRAGMA encoding='$encoding'");
-        await empty.execute('CREATE TABLE encoding_seed (i INTEGER)');
-        await empty.execute('DROP TABLE encoding_seed');
-        await empty.close();
-      }
-      final db = await DatabaseHelper.instance.openPathForTesting(path);
-      addTearDown(db.close);
-      expect((await db.rawQuery('PRAGMA encoding')).single.values.single,
-          encoding);
+      final db = await _openPagingDatabase(databasePath(), encoding);
       // IDs have TEXT affinity but a legacy TEXT PRIMARY KEY also accepts BLOBs,
       // multiple NULLs and one empty string. Give each row a unique visible stem.
       await db.rawInsert("""

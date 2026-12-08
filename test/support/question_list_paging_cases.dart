@@ -21,9 +21,24 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'question_presentation_read_fixtures.dart';
 
 part 'ordinary_question_list_seek_cases.dart';
+part 'wrong_book_question_list_seek_cases.dart';
 
 const _bank = 'synthetic page bank';
 String _id(int i) => '11111111-2222-4333-8444-${i.toString().padLeft(12, '0')}';
+
+Future<Database> _openPagingDatabase(String path, String encoding) async {
+  if (encoding != 'UTF-8') {
+    final empty = await databaseFactory.openDatabase(path);
+    await empty.execute("PRAGMA encoding='$encoding'");
+    await empty.execute('CREATE TABLE encoding_seed (i INTEGER)');
+    await empty.execute('DROP TABLE encoding_seed');
+    await empty.close();
+  }
+  final db = await DatabaseHelper.instance.openPathForTesting(path);
+  addTearDown(db.close);
+  expect((await db.rawQuery('PRAGMA encoding')).single.values.single, encoding);
+  return db;
+}
 
 /// Observe the actual result returned by SQLite before any repository slicing.
 /// Each mapper decode accesses the JSON alias once, including legacy detection.
@@ -165,6 +180,7 @@ class _Port extends Fake
 
 void registerQuestionListPagingCases(String Function() databasePath) {
   _registerOrdinaryQuestionListSeekCases(databasePath);
+  _registerWrongBookQuestionListSeekCases(databasePath);
   for (final size in [1000, 10000]) {
     test(
         '$size tied typed rows: bounded SQLite and decode counts, whole-bank visible search',
