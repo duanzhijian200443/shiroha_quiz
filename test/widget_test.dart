@@ -566,8 +566,8 @@ void main() {
       final reviews = ReviewEngineService();
       final beforeMidnight = DateTime(2026, 8, 30, 23, 59, 57);
       for (var i = 0; i < 7; i++) {
-        // Review the first question twice, once on each local day.
-        final questionId = i == 6 ? 'profile0' : 'profile$i';
+        // Repeat the first question before midnight and again the next day.
+        final questionId = i == 2 || i == 6 ? 'profile0' : 'profile$i';
         await reviews.submitReview(questionId, 3);
         // Pin synthetic logs around local midnight for both SQLite runtimes.
         final reviewedAt = beforeMidnight.add(Duration(seconds: i));

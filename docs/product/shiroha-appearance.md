@@ -221,8 +221,10 @@ The heatmap uses the same snapshot for its visible window. SQLite builds
 without local-time conversion use the system local calendar to group the same
 persisted review logs.
 
-The heatmap retains the exact date calculation, 12×7 cells, record source,
-statistics and count thresholds (zero, 1–9, 10–29, 30–59, 60+). Zero uses the
+The 12×7 heatmap shows 84 consecutive local calendar dates, from 83 calendar
+days before today through today. Each cell looks up the same local year, month
+and day key as review history, including across daylight-saving changes. The
+count thresholds are zero, 1–9, 10–29, 30–59 and 60+. Zero uses the
 existing divider color (72% opacity in dark). Nonzero shades interpolate the
 divider toward brandAccent at 30%, 55%, 78%, and 100%; light intensity darkens
 and dark intensity brightens. All empty cells remain identical; no learning

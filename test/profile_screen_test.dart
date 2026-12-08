@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -11,6 +13,7 @@ import 'package:shiroha_quiz/ui/theme/app_theme.dart';
 import 'package:shiroha_quiz/ui/theme/shiroha_theme_tokens.dart';
 import 'package:shiroha_quiz/application/appearance/appearance_settings_service.dart';
 import 'package:shiroha_quiz/main.dart' show globalThemeNotifier;
+import 'fixtures/profile_heatmap_calendar_probe.dart' as calendar;
 import 'support/theme_visual_evidence.dart';
 
 void main() {
@@ -30,6 +33,7 @@ void main() {
     TextScaler textScaler = TextScaler.noScaling,
     ThemeData? theme,
     Map<DateTime, int> heatmap = const {},
+    DateTime? heatmapToday,
     ProfileStudyStatsQuery? studyStatsQuery,
     VoidCallback? onOpenFileLibrary,
     AiConfigPresentationService? aiConfigService,
@@ -62,6 +66,7 @@ void main() {
               profileCatalog: _ProfileAgentCatalog(),
             ),
             studyStatsQuery: query,
+            heatmapToday: heatmapToday,
             onOpenFileLibrary: onOpenFileLibrary,
             appearanceSettings: AppearanceSettingsService(
                 appearanceSettings ?? _AppearanceSettings()),
@@ -216,6 +221,61 @@ void main() {
     expect(stats.dailyCounts, {day: 4, DateTime(2000, 1, 2): 0});
     expect(() => stats.dailyCounts[day] = 1, throwsUnsupportedError);
   });
+
+  for (final (zone, offsets) in [
+    ('America/New_York', [-300, -240, -240, -300]),
+    ('Asia/Shanghai', [480, 480, 480, 480]),
+  ]) {
+    test('84 spring and autumn heatmap keys in $zone', () async {
+      final result = await Process.run(
+        'dart',
+        ['test/fixtures/profile_heatmap_calendar_probe.dart'],
+        environment: {'TZ': zone},
+      );
+      expect(result.exitCode, 0, reason: result.stderr.toString());
+      final counts = List.generate(84, (i) => i + 1);
+      expect(jsonDecode(result.stdout as String), {
+        'offsets': offsets,
+        'windows': [counts, counts],
+      });
+    },
+        skip: Platform.isWindows
+            ? 'Windows Dart does not use IANA TZ names.'
+            : false);
+  }
+
+  for (final (firstUtc, today) in calendar.profileCalendarWindows) {
+    testWidgets(
+        'colors each local calendar day through ${today.month}/${today.day}',
+        (tester) async {
+      final days = calendar.expectedProfileDays(firstUtc);
+      const levels = [1, 10, 30, 60, 0];
+      final counts = {
+        for (final (i, day) in days.indexed) day: levels[i % levels.length],
+      };
+      counts.remove(days[4]); // Other zero-count dates remain in the history.
+      final theme = AppTheme.lightTheme;
+      await pumpProfile(tester,
+          theme: theme, heatmap: counts, heatmapToday: today);
+
+      final divider = theme.colorScheme.outlineVariant;
+      final accent = theme.extension<ShirohaThemeTokens>()!.brandAccent;
+      final colors = [
+        Color.lerp(divider, accent, .30),
+        Color.lerp(divider, accent, .55),
+        Color.lerp(divider, accent, .78),
+        accent,
+        divider,
+      ];
+      for (final (i, date) in days.indexed) {
+        final key = ValueKey('profile-heatmap-cell-${i ~/ 7}-${i % 7}');
+        final cell = tester.widget<Container>(find.byKey(key));
+        expect((cell.decoration! as BoxDecoration).color,
+            colors[i % colors.length],
+            reason: 'cell $i for $date');
+      }
+    });
+  }
 
   testWidgets('reviews outside the heatmap still count towards both totals', (
     tester,
@@ -498,18 +558,19 @@ void main() {
       testWidgets('profile polish sample $appearance populated=$populated',
           (tester) async {
         globalThemeNotifier.value = ShirohaAppearance.fromLegacy(appearance);
-        final now = DateTime.now();
-        final today = DateTime(now.year, now.month, now.day);
+        final today = DateTime(2026, 3, 10);
         final heatmap = populated
             ? <DateTime, int>{
                 today: 80,
-                today.subtract(const Duration(days: 1)): 42,
-                today.subtract(const Duration(days: 2)): 18,
-                today.subtract(const Duration(days: 3)): 4,
+                DateTime(2026, 3, 9): 42,
+                DateTime(2026, 3, 8): 18,
+                DateTime(2026, 3, 7): 4,
               }
             : <DateTime, int>{};
         await pumpProfile(tester,
-            theme: AppTheme.getTheme(appearance), heatmap: heatmap);
+            theme: AppTheme.getTheme(appearance),
+            heatmap: heatmap,
+            heatmapToday: today);
         await captureThemeEvidence(tester, visualKey,
             'profile-${populated ? 'records' : 'empty'}-$appearance');
         expect(
