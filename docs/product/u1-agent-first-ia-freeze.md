@@ -238,15 +238,23 @@ for projection. Name search filters the files in the selected view. All,
 Unclassified, individual folders and the Learning Space file picker retain
 their complete candidate sets.
 
-The File Library’s “＋ → 上传文件” picker accepts one or more files. The workspace
-submits files in picker order through the existing single-file ingestion action.
-Each success creates a separate unclassified file, even when names match. A
-missing path or failed ingestion counts as one failure, and processing continues
-with the next file. If any files were added, the live owner refreshes the current
-view once at the end. For multiple files, feedback gives the number added and
-the number that failed. Cancelling closes the picker without writing or
-refreshing. Disposing the owner lets an already submitted file finish and stops
-further submissions, refreshes and feedback for that selection.
+The File Library’s “＋ → 上传文件” picker accepts one or more files. Before the
+first submission, the workspace checks the entries the picker returned. If a
+path occurs more than once, all entries for that path must carry the same
+nonblank source identifier. A conflicting or missing identifier prevents
+ingestion of every entry in that group. Source identifiers are used only for
+this comparison. Distinct paths can have the same display name.
+
+The workspace submits readable entries in picker order through the existing
+single-file ingestion action. Each success creates a separate unclassified
+file. A missing or ambiguous path or a failed ingestion counts as one failure
+per returned entry, and processing continues. A native picker may omit items
+it could not read. Feedback reports how many files were added and includes a
+failure count only when a returned entry failed. If any files were added, the
+live owner refreshes the current view once at the end. Cancelling closes the
+picker without writing or refreshing. Disposing the owner lets an already
+submitted file finish and stops further submissions, refreshes and feedback
+for that selection.
 
 File detail reads the summaries of the file's linked Learning Spaces in one
 SQLite statement, with the list's ordering and full relation counts. Matching

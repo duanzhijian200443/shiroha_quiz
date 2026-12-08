@@ -2620,6 +2620,85 @@ void main() {
         expect(picker.multipleRequests, [true]);
       }
 
+      PlatformFile cachedFile(String? identifier) => PlatformFile(
+            path: 'cache/notes.txt',
+            name: 'notes.txt',
+            size: 3,
+            identifier: identifier,
+          );
+
+      for (final (reason, firstSource, lastSource) in [
+        ('conflicting identifiers', 'source-a', 'source-b'),
+        ('missing first identifier', null, 'source-b'),
+        ('missing last identifier', 'source-a', null),
+        ('blank identifiers', ' ', ' '),
+      ]) {
+        testWidgets('skips the whole shared cache path with $reason',
+            (tester) async {
+          await pick(
+              tester,
+              FilePickerResult([
+                cachedFile(firstSource),
+                PlatformFile(path: 'kept.txt', name: 'kept.txt', size: 3),
+                cachedFile(firstSource),
+                cachedFile(lastSource),
+              ]));
+          expect(ingestion.paths, ['kept.txt']);
+          expect(library.files.any((file) => file.displayName == 'kept.txt'),
+              isTrue);
+          expect(folders.listReads, 1);
+          expect(find.text('已添加 1 个文件，已知失败 3 个'), findsOneWidget);
+        }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+      }
+
+      testWidgets('accepts a shared cache path for the same identified source',
+          (tester) async {
+        await pick(
+            tester,
+            FilePickerResult([
+              cachedFile('source-a'),
+              cachedFile('source-a'),
+            ]));
+        expect(ingestion.paths, ['cache/notes.txt', 'cache/notes.txt']);
+        expect(folders.listReads, 1);
+        expect(find.text('已添加 2 个文件'), findsOneWidget);
+      }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+      testWidgets('handles repeated desktop paths without a mobile identifier',
+          (tester) async {
+        await pick(
+            tester,
+            FilePickerResult([
+              PlatformFile(path: 'same/notes.txt', name: 'notes.txt', size: 3),
+              PlatformFile(path: 'other/notes.txt', name: 'notes.txt', size: 3),
+              PlatformFile(path: 'same/notes.txt', name: 'notes.txt', size: 3),
+            ]));
+        expect(ingestion.paths, ['other/notes.txt']);
+        expect(find.text('已添加 1 个文件，已知失败 2 个'), findsOneWidget);
+      }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
+
+      testWidgets('reports just the two delivered successes at distinct paths',
+          (tester) async {
+        await pick(
+            tester,
+            FilePickerResult([
+              PlatformFile(path: 'first/notes.txt', name: 'notes.txt', size: 3),
+              PlatformFile(path: 'last/notes.txt', name: 'notes.txt', size: 3),
+            ]));
+        expect(ingestion.paths, ['first/notes.txt', 'last/notes.txt']);
+        final added =
+            library.files.where((file) => file.displayName == 'notes.txt');
+        expect(added.map((file) => file.fileId).toSet(), hasLength(2));
+        expect(folders.listReads, 1);
+        final snack = find.byType(SnackBar);
+        expect(find.descendant(of: snack, matching: find.text('已添加 2 个文件')),
+            findsOneWidget);
+        expect(find.descendant(of: snack, matching: find.textContaining('失败')),
+            findsNothing);
+      },
+          variant: const TargetPlatformVariant(
+              {TargetPlatform.android, TargetPlatform.windows}));
+
       for (final missingPath in [false, true]) {
         testWidgets(
             'keeps two same-name files when the middle item fails (missing path=$missingPath)',
@@ -2652,7 +2731,7 @@ void main() {
           final added =
               library.files.where((file) => file.displayName == 'notes.txt');
           expect(added.map((file) => file.fileId).toSet(), hasLength(2));
-          expect(find.text('已添加 2 个文件，失败 1 个'), findsOneWidget);
+          expect(find.text('已添加 2 个文件，已知失败 1 个'), findsOneWidget);
           expect(tester.takeException(), isNull);
         });
       }

@@ -688,7 +688,8 @@ class FileLibraryController extends ChangeNotifier {
     final message = switch ((added, failed)) {
       (1, 0) => '文件已添加到“未分类”',
       (0, 1) => ingestionError ?? '无法读取所选文件',
-      _ => '已添加 $added 个文件，失败 $failed 个',
+      (_, 0) => '已添加 $added 个文件',
+      _ => '已添加 $added 个文件，已知失败 $failed 个',
     };
     if (added > 0 && !_disposed) {
       await load();
