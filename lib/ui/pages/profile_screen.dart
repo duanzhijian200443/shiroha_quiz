@@ -19,6 +19,7 @@ import '../theme/shiroha_theme_tokens.dart';
 import '../dependencies/local_authorization_scope.dart';
 import '../dependencies/android_device_scope.dart';
 import 'external_authorization_screen.dart';
+import 'profile_heatmap_calendar.dart';
 
 class ProfileScreen extends StatefulWidget {
   const ProfileScreen({
@@ -27,6 +28,7 @@ class ProfileScreen extends StatefulWidget {
     required this.agentSettingsService,
     this.isActive = true,
     required this.studyStatsQuery,
+    this.heatmapToday,
     this.backupRestore,
     this.onRestoreCompleted,
     this.onOpenFileLibrary,
@@ -41,6 +43,8 @@ class ProfileScreen extends StatefulWidget {
   final AgentSettingsService agentSettingsService;
   final bool isActive;
   final ProfileStudyStatsQuery studyStatsQuery;
+  @visibleForTesting
+  final DateTime? heatmapToday;
   final BackupRestoreCoordinator? backupRestore;
   final VoidCallback? onRestoreCompleted;
   final VoidCallback? onOpenFileLibrary;
@@ -214,17 +218,15 @@ class _ProfileScreenState extends State<ProfileScreen> {
 
   Widget _buildHeatmap(ThemeData theme) {
     final tokens = theme.extension<ShirohaThemeTokens>()!;
-    final now = DateTime.now();
-    final today = DateTime(now.year, now.month, now.day);
-    final startDate = today.subtract(const Duration(days: 83));
+    final today = widget.heatmapToday ?? DateTime.now();
 
     return Row(
       mainAxisAlignment: MainAxisAlignment.center,
-      children: List<Widget>.generate(12, (week) {
+      children: List<Widget>.generate(profileHeatmapWeeks, (week) {
         return Column(
-          children: List<Widget>.generate(7, (day) {
-            final currentDate = startDate.add(Duration(days: week * 7 + day));
-            final count = _stats.dailyCounts[currentDate] ?? 0;
+          children: List<Widget>.generate(DateTime.daysPerWeek, (day) {
+            final count = profileHeatmapCellCount(
+                _stats.dailyCounts, today, week * DateTime.daysPerWeek + day);
 
             final Color cellColor;
             if (count == 0) {
