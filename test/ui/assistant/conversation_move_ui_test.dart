@@ -389,11 +389,18 @@ void main() {
     settings.encoded = null;
     settings.readGate!.complete();
     await tester.pumpAndSettle();
+    expect(convController.turnFailure, AgentTurnFailure.agentUnconfigured);
+    expect(convController.isSending, isFalse);
+    expect(convController.isDraft, isTrue);
+    expect(tester.widget<TextField>(composer).controller!.text, 'my draft');
+    expect(convRepo.conversations.keys, ['history']);
+    expect(convRepo.messagesByConv, isEmpty);
     expect(tester.widget<ListTile>(projectHistory).onTap, isNotNull);
     await tester.tap(projectHistory);
     await tester.pumpAndSettle();
     expect(convController.activeThread!.conversation.conversationId, 'history');
-    expect(tester.widget<TextField>(composer).controller!.text, 'my draft');
+    expect(tester.widget<TextField>(composer).controller!.text, isEmpty);
+    expect(convRepo.messagesByConv, isEmpty);
   });
 
   testWidgets(
