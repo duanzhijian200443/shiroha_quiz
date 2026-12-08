@@ -21,7 +21,7 @@ final class OpaqueCursor {
   /// user-supplied cursors as invalid requests.
   factory OpaqueCursor.fromEncoded(String value) {
     if (value.isEmpty ||
-        value.length > _maxCursorLength ||
+        value.length > maxEncodedLength ||
         !_cursorCharset.hasMatch(value)) {
       throw ArgumentError.value(
         value,
@@ -32,7 +32,8 @@ final class OpaqueCursor {
     return OpaqueCursor._(value);
   }
 
-  static const int _maxCursorLength = 256;
+  /// Maximum length of an encoded application token.
+  static const int maxEncodedLength = 256;
   static final RegExp _cursorCharset = RegExp(r'^[A-Za-z0-9._~-]+$');
 
   final String value;

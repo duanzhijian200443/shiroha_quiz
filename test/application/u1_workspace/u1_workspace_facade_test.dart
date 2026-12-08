@@ -329,9 +329,10 @@ final class _QuestionPort extends Fake implements StudyQuestionQueryPort {
         ? 0
         : banks.indexWhere((bank) => bank.bankName == afterBankName) + 1;
     final remaining = banks.skip(start).toList();
-    return StudyPage<QuestionBankSummary>(
+    return StudyPage.byTextKey(
       items: remaining.take(limit).toList(),
-      hasMore: remaining.length > limit,
+      nextTextKey:
+          remaining.length > limit ? remaining[limit - 1].bankName : null,
     );
   }
 }

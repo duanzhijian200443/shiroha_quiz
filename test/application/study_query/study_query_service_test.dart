@@ -2,20 +2,27 @@
 //
 // Covers the six frozen read semantics (banks, overview, due summary,
 // search, detail, weak questions), the READ_ONLY proof, and the fixed
-// failure mapping. All databases are synthetic in-memory sqflite FFI
-// handles; the clock and timezone resolver are injected for determinism.
+// failure mapping. All databases are synthetic sqflite FFI handles.
+// The clock and timezone resolver are injected for determinism.
+import 'dart:convert';
+import 'dart:io';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shiroha_quiz/application/study_query/study_query_clock.dart';
 import 'package:shiroha_quiz/application/study_query/study_query_dtos.dart';
 import 'package:shiroha_quiz/application/study_query/study_query_error.dart';
 import 'package:shiroha_quiz/application/study_query/study_query_ports.dart';
 import 'package:shiroha_quiz/application/study_query/study_query_service.dart';
+import 'package:shiroha_quiz/core/database/database_helper.dart';
 import 'package:shiroha_quiz/data/repositories/question_repository.dart';
 import 'package:shiroha_quiz/data/repositories/review_repository.dart';
 import 'package:shiroha_quiz/domain/content/content_node.dart';
 import 'package:shiroha_quiz/domain/question/question_draft_v2.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import 'study_query_test_support.dart';
+
+part 'bank_catalog_cursor_cases.dart';
 
 final class _FixedClock implements StudyClock {
   const _FixedClock(this.now);
@@ -220,6 +227,8 @@ void main() {
   tearDown(resetTestDatabase);
 
   group('A list question banks', () {
+    _bankCatalogCursorCases();
+
     test('mixed typed+legacy banks with counts and folders', () async {
       final page = await _service().listQuestionBanks();
 
