@@ -293,25 +293,24 @@ class _AssistantScreenState extends State<AssistantScreen> {
   }
 
   Future<void> _showContextPicker() async {
-    final refreshed =
-        await widget.conversationController.refreshAttachableFiles();
-    if (!mounted) return;
-    if (!refreshed) {
-      _feedback(
-        widget.conversationController.errorMessage ?? conversationReadSafeError,
-      );
-      return;
-    }
+    final controller = widget.conversationController;
+    final selection = controller.selectionRevision;
+    bool isCurrentSelection() =>
+        widget.conversationController == controller &&
+        controller.selectionRevision == selection &&
+        controller.canChangeConversation;
+    final refreshed = await controller.refreshAttachableFiles(onReadError: () {
+      if (mounted && isCurrentSelection()) _feedback(conversationReadSafeError);
+    });
+    if (!mounted || !isCurrentSelection() || !refreshed) return;
     final fileId = await showModalBottomSheet<String>(
       context: context,
       showDragHandle: true,
       isScrollControlled: true,
-      builder: (_) => _FileContextPicker(
-        controller: widget.conversationController,
-      ),
+      builder: (_) => _FileContextPicker(controller: controller),
     );
-    if (!mounted || fileId == null) return;
-    await widget.conversationController.toggleFile(fileId);
+    if (!mounted || fileId == null || !isCurrentSelection()) return;
+    await controller.toggleFile(fileId);
   }
 
   Future<void> _showDraftSpacePicker() async {

@@ -77,7 +77,7 @@ final class ConversationController extends ChangeNotifier {
   final Map<String, List<Conversation>> projectConversations =
       <String, List<Conversation>>{};
   final Set<String> loadingProjectIds = <String>{};
-  final Set<String> draftFileIds = <String>{};
+  final _draftFiles = <String, ConversationFileRef>{};
   final TextEditingController composer = TextEditingController();
   final Set<String> _pendingAttachmentWrites = <String>{};
   bool retrievalApprovedForNextTurn = false;
@@ -102,7 +102,10 @@ final class ConversationController extends ChangeNotifier {
         page.beforeSequence == activeThread?.nextBeforeSequence;
   }
 
-  bool isRefreshingAttachableFiles = false;
+  ({int revision, int selection})? _pendingFilePicker;
+  bool get isRefreshingAttachableFiles =>
+      _pendingFilePicker ==
+      (revision: _attachableFilesRevision, selection: _selectionRevision);
   bool isMovingConversation = false;
   String? errorMessage;
   String? statusMessage;
@@ -163,6 +166,7 @@ final class ConversationController extends ChangeNotifier {
   int _threadRevision = 0;
   int _selectionRevision = 0;
   int _recentRevision = 0;
+  int _attachableFilesRevision = 0;
   final _projectListRequests = <String, Object>{};
   bool _disposed = false;
 
@@ -224,31 +228,42 @@ final class ConversationController extends ChangeNotifier {
         AssistantTurnPhase.cancelled => '已停止生成',
       };
 
-  List<ConversationFileRef> get selectedFiles {
-    final active = activeThread;
-    if (active != null) return active.files;
-    final selected = draftFileIds;
-    return attachableFiles
-        .where((file) => selected.contains(file.fileId))
-        .toList(growable: false);
+  List<ConversationFileRef> get selectedFiles =>
+      activeThread?.files ?? _draftFiles.values.toList(growable: false);
+
+  bool _updateAttachableFiles(List<ConversationFileRef> files, int revision) {
+    if (_disposed || revision != _attachableFilesRevision) return false;
+    attachableFiles = files;
+    // The picker exposes one page. Only refresh metadata for existing selections.
+    for (final file in files) {
+      if (_draftFiles.containsKey(file.fileId)) _draftFiles[file.fileId] = file;
+    }
+    return true;
   }
 
   Future<void> load() async {
     if (_disposed) return;
     final revision = ++_recentRevision;
+    final filesRevision = ++_attachableFilesRevision;
     _initialListLoad = revision;
     errorMessage = null;
     notifyListeners();
     if (_initialListLoad != revision) return;
     try {
-      // A later message may supersede only the Recent part of this load.
+      // Recent conversations and file candidates can be superseded separately.
       final (updated, files) = await (
         service.listRecentConversations().then<List<Conversation>?>(
             (rows) => rows,
             onError: (Object _) => null),
-        service.listAttachableFiles(),
+        service.listAttachableFiles().then<List<ConversationFileRef>?>(
+            (rows) => rows,
+            onError: (Object _) => null),
       ).wait;
       if (_initialListLoad != revision) return;
+      if (files == null && filesRevision == _attachableFilesRevision) {
+        errorMessage = conversationReadSafeError;
+        return;
+      }
       if (_recentRevision == revision) {
         if (updated == null) {
           errorMessage = conversationReadSafeError;
@@ -256,7 +271,7 @@ final class ConversationController extends ChangeNotifier {
         }
         recent = updated;
       }
-      attachableFiles = files;
+      if (files != null) _updateAttachableFiles(files, filesRevision);
     } catch (_) {
       if (_initialListLoad == revision) {
         errorMessage = conversationReadSafeError;
@@ -269,20 +284,30 @@ final class ConversationController extends ChangeNotifier {
     }
   }
 
-  Future<bool> refreshAttachableFiles() async {
-    if (isRefreshingAttachableFiles) return false;
-    isRefreshingAttachableFiles = true;
+  Future<bool> refreshAttachableFiles({VoidCallback? onReadError}) async {
+    if (_disposed || isRefreshingAttachableFiles) return false;
+    final request =
+        (revision: ++_attachableFilesRevision, selection: _selectionRevision);
+    _pendingFilePicker = request;
     errorMessage = null;
     notifyListeners();
     try {
-      attachableFiles = await service.listAttachableFiles();
-      return true;
+      final files = await service.listAttachableFiles();
+      return request.selection == _selectionRevision &&
+          _updateAttachableFiles(files, request.revision);
     } catch (_) {
-      errorMessage = conversationReadSafeError;
+      if (!_disposed &&
+          request.selection == _selectionRevision &&
+          request.revision == _attachableFilesRevision) {
+        errorMessage = conversationReadSafeError;
+        onReadError?.call();
+      }
       return false;
     } finally {
-      isRefreshingAttachableFiles = false;
-      if (!_disposed) notifyListeners();
+      if (_pendingFilePicker == request) {
+        _pendingFilePicker = null;
+        notifyListeners();
+      }
     }
   }
 
@@ -301,7 +326,7 @@ final class ConversationController extends ChangeNotifier {
     composer.clear();
     _threadRevision++;
     draftScope = scope ?? ConversationScope.global();
-    draftFileIds.clear();
+    _draftFiles.clear();
     retrievalApprovedForNextTurn = false;
     _clearTurnPresentation(clearRetry: true);
     errorMessage = null;
@@ -436,7 +461,7 @@ final class ConversationController extends ChangeNotifier {
       _selectionRevision++;
       activeThread = loaded;
       _threadRevision++;
-      draftFileIds.clear();
+      _draftFiles.clear();
       retrievalApprovedForNextTurn = false;
       _clearTurnPresentation(clearRetry: true);
       artifacts.restoreConversation(conversationId);
@@ -481,10 +506,10 @@ final class ConversationController extends ChangeNotifier {
       notifyListeners();
       return false;
     }
-    final draftAttachments = List<String>.of(draftFileIds);
-    final approvedFileIds = retrievalApprovedForNextTurn
-        ? selectedFiles.map((file) => file.fileId).toList(growable: false)
-        : const <String>[];
+    final fileIds =
+        selectedFiles.map((file) => file.fileId).toList(growable: false);
+    final approvedFileIds =
+        retrievalApprovedForNextTurn ? fileIds : const <String>[];
     isSending = true;
     errorMessage = null;
     statusMessage = null;
@@ -507,13 +532,13 @@ final class ConversationController extends ChangeNotifier {
         final created = await service.startWithUserMessage(
           scope: scope,
           content: content,
-          fileIds: draftAttachments,
+          fileIds: fileIds,
         );
         if (!_isCurrentTarget(selectedId, scope)) return false;
         activeThread = created;
         saved = created.conversation;
         target = created.messages.last;
-        draftFileIds.clear();
+        _draftFiles.clear();
       } else {
         final appended = await service.appendUserMessage(
           conversationId: selectedId,
@@ -559,7 +584,10 @@ final class ConversationController extends ChangeNotifier {
       }
     } on ConversationException catch (error) {
       if (_isCurrentTarget(selectedId, scope)) {
-        errorMessage = _safeWriteError(error.failure);
+        errorMessage = selectedId == null &&
+                error.failure == ConversationFailure.fileNotFound
+            ? '所选文件已不存在，请移除已删除的附件后重试'
+            : _safeWriteError(error.failure);
       }
       return false;
     } catch (_) {
@@ -883,13 +911,19 @@ final class ConversationController extends ChangeNotifier {
 
   Future<bool> toggleFile(String fileId) async {
     if (!canChangeConversation || isUpdatingAttachments) return false;
-    retrievalApprovedForNextTurn = false;
     if (isDraft) {
-      if (!draftFileIds.add(fileId)) draftFileIds.remove(fileId);
+      if (_draftFiles.remove(fileId) == null) {
+        final file =
+            attachableFiles.where((file) => file.fileId == fileId).firstOrNull;
+        if (file == null) return false;
+        _draftFiles[fileId] = file;
+      }
+      retrievalApprovedForNextTurn = false;
       errorMessage = null;
       notifyListeners();
       return true;
     }
+    retrievalApprovedForNextTurn = false;
     final selected = activeThread!;
     final conversationId = selected.conversation.conversationId;
     final scope = selected.conversation.scope;
@@ -1011,7 +1045,7 @@ final class ConversationController extends ChangeNotifier {
       activeThread = null;
       _threadRevision++;
       draftScope = ConversationScope.global();
-      draftFileIds.clear();
+      _draftFiles.clear();
       retrievalApprovedForNextTurn = false;
     }
 

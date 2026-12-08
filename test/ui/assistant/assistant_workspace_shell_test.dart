@@ -39,6 +39,8 @@ import 'package:shiroha_quiz/domain/conversations/conversation_message.dart';
 import 'package:shiroha_quiz/domain/projects/project.dart';
 import 'package:shiroha_quiz/domain/question/question_draft_v2.dart';
 import 'package:shiroha_quiz/core/database/database_helper.dart';
+import 'package:shiroha_quiz/data/repositories/conversation_repository.dart';
+import 'package:shiroha_quiz/data/repositories/library_file_repository.dart';
 import 'package:shiroha_quiz/data/repositories/question_repository.dart';
 import 'package:shiroha_quiz/ui/assistant/assistant_screen.dart';
 import 'package:shiroha_quiz/ui/assistant/assistant_content_renderer.dart';
@@ -158,6 +160,7 @@ final class _MemoryConversations extends Fake
   bool failListReads = false;
   FutureOr<ConversationThreadSlice>? olderPage;
   _PendingRead<void>? nextRecentRead;
+  _PendingRead<List<ConversationFileRef>>? nextFileRead;
 
   @override
   Future<ConversationThreadSlice> loadConversation({
@@ -211,8 +214,12 @@ final class _MemoryConversations extends Fake
 
   @override
   Future<List<ConversationFileRef>> listAttachableFiles(
-          {required int limit}) async =>
-      candidates.take(limit).toList(growable: false);
+      {required int limit}) async {
+    final pending = nextFileRead;
+    nextFileRead = null;
+    if (pending != null) return pending.read();
+    return candidates.take(limit).toList(growable: false);
+  }
 
   @override
   Future<AppendMessageResult> appendMessage({
@@ -3398,6 +3405,280 @@ void main() {
       find.byKey(const ValueKey<String>('c0-recent-conversation-test')),
       findsOneWidget,
     );
+  });
+
+  testWidgets('an attachment picker stays with the draft that opened it',
+      (tester) async {
+    final repo = _MemoryConversations();
+    await tester.pumpWidget(MaterialApp(
+      home: AssistantWorkspaceShell(
+        facade: _facade(),
+        conversationService: _conversationService(repo: repo),
+        agentSettingsService: _agentSettingsService(),
+        startAgentTurn: _failedAgentTurn,
+      ),
+    ));
+    await tester.pumpAndSettle();
+    final add = find.byKey(const ValueKey('u1-ux0-add-context'));
+    final picker = find.byKey(const ValueKey('c0-context-picker'));
+    final controller = tester
+        .widget<AssistantScreen>(find.byType(AssistantScreen))
+        .conversationController;
+    Future<_PendingRead<List<ConversationFileRef>>> startPickerRead() async {
+      final read =
+          repo.nextFileRead = _PendingRead<List<ConversationFileRef>>();
+      await tester.tap(add);
+      await tester.pump();
+      expect(read.started.isCompleted, isTrue);
+      return read;
+    }
+
+    for (final switchDraft in [false, true]) {
+      for (final fails in [false, true]) {
+        final old = await startPickerRead();
+        final _PendingRead<List<ConversationFileRef>> newer;
+        if (switchDraft) {
+          await tester
+              .tap(find.byKey(const ValueKey('u1-ux0-new-conversation')));
+          newer = await startPickerRead();
+        } else {
+          newer = repo.nextFileRead = _PendingRead<List<ConversationFileRef>>();
+          unawaited(controller.load());
+          await tester.pump();
+          expect(newer.started.isCompleted, isTrue);
+        }
+        if (fails) {
+          old.result.completeError(StateError('superseded file read'));
+        } else {
+          old.result.complete(repo.candidates);
+        }
+        await tester.pump();
+        expect(picker, findsNothing);
+        expect(find.byType(SnackBar), findsNothing);
+        expect(controller.errorMessage, isNull);
+        if (switchDraft) expect(controller.isRefreshingAttachableFiles, isTrue);
+        newer.result.complete(repo.candidates);
+        await tester.pumpAndSettle();
+        if (switchDraft) {
+          expect(picker, findsOneWidget);
+          await tester.binding.handlePopRoute();
+          await tester.pumpAndSettle();
+        }
+      }
+    }
+
+    final oldLoad =
+        repo.nextFileRead = _PendingRead<List<ConversationFileRef>>();
+    final loading = controller.load();
+    await tester.pump();
+    expect(oldLoad.started.isCompleted, isTrue);
+    await tester.tap(add);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(picker, findsOneWidget);
+    oldLoad.result.completeError(StateError('superseded load'));
+    await loading;
+    expect(controller.errorMessage, isNull);
+    expect(controller.startNew(), isTrue);
+    await tester.tap(find.byKey(const ValueKey('c0-context-file-file-notes')));
+    await tester.pumpAndSettle();
+    expect(controller.selectedFiles, isEmpty);
+    expect(find.byKey(const ValueKey('c0-context-file-notes')), findsNothing);
+
+    final failed = await startPickerRead();
+    failed.result.completeError(StateError('current file read'));
+    await tester.pumpAndSettle();
+    expect(
+        find.descendant(
+            of: find.byType(SnackBar),
+            matching: find.text(conversationReadSafeError)),
+        findsOneWidget);
+  });
+
+  group('first-message draft attachments on SQLite', () {
+    final turns = <List<String>?>[];
+    final files = LibraryFileRepository();
+    final service = _conversationService(repo: SqliteConversationRepository());
+    late Database db;
+
+    setUp(() async {
+      sqfliteFfiInit();
+      await DatabaseHelper.resetRuntimeProfileForTesting();
+      final previous = databaseFactoryOrNull;
+      databaseFactoryOrNull = databaseFactoryFfiNoIsolate;
+      addTearDown(() async {
+        await DatabaseHelper.resetRuntimeProfileForTesting();
+        databaseFactoryOrNull = previous;
+      });
+      db = await DatabaseHelper.instance.database;
+      turns.clear();
+    });
+
+    Future<void> addFile(String id, int createdAt) => files.save(LibraryFile(
+          fileId: id,
+          displayName: '$id.pdf',
+          mimeType: 'application/pdf',
+          sizeBytes: 1,
+          sha256: _sha,
+          storageKey: 'library/$id',
+          createdAt:
+              DateTime.fromMillisecondsSinceEpoch(createdAt, isUtc: true),
+        ));
+
+    Finder key(String name) => find.byKey(ValueKey(name));
+
+    Future<void> pumpDraft(WidgetTester tester) async {
+      await tester.binding.setSurfaceSize(const Size(1300, 800));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(MaterialApp(
+        home: AssistantWorkspaceShell(
+          facade: _facade(),
+          conversationService: service,
+          agentSettingsService: _agentSettingsService(),
+          startAgentTurn: ({required conversationId, required userMessageId}) {
+            turns.add(null);
+            return _failedAgentTurn(
+                conversationId: conversationId, userMessageId: userMessageId);
+          },
+          startRetrievalTurn: (
+              {required conversationId,
+              required userMessageId,
+              required approval}) {
+            turns.add(approval.approvedFileIds);
+            return _failedAgentTurn(
+                conversationId: conversationId, userMessageId: userMessageId);
+          },
+        ),
+      ));
+      await tester.pumpAndSettle();
+    }
+
+    Future<void> tap(WidgetTester tester, Finder finder) async {
+      await tester.tap(finder);
+      await tester.pumpAndSettle();
+    }
+
+    Future<void> select(WidgetTester tester, String id) async {
+      await tap(tester, key('u1-ux0-add-context'));
+      await tap(tester, key('c0-context-file-$id'));
+      expect(key('c0-context-$id'), findsOneWidget);
+    }
+
+    Future<void> remove(WidgetTester tester, String id) async {
+      final chip = key('c0-context-$id');
+      final tooltip =
+          MaterialLocalizations.of(tester.element(chip)).deleteButtonTooltip;
+      await tap(
+          tester, find.descendant(of: chip, matching: find.byTooltip(tooltip)));
+      expect(chip, findsNothing);
+    }
+
+    Future<void> closePicker(WidgetTester tester) async {
+      expect(key('c0-context-picker'), findsOneWidget);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+    }
+
+    testWidgets('keeps, removes and sends files outside the newest 100',
+        (tester) async {
+      await addFile('remove', 1);
+      await addFile('retain', 2);
+      await pumpDraft(tester);
+      await select(tester, 'retain');
+      await select(tester, 'remove');
+      final controller = tester
+          .widget<AssistantScreen>(find.byType(AssistantScreen))
+          .conversationController;
+      for (var i = 0; i < 99; i++) {
+        await addFile('new-$i', 3 + i);
+      }
+      await db.update('library_files', {'display_name': 'renamed.pdf'},
+          where: 'file_id = ?', whereArgs: ['retain']);
+      await controller.load();
+      await tester.pumpAndSettle();
+      expect(controller.attachableFiles, hasLength(100));
+      expect(controller.attachableFiles.last.fileId, 'retain');
+      expect(controller.attachableFiles.map((f) => f.fileId),
+          isNot(contains('remove')));
+      expect(find.text('renamed.pdf'), findsOneWidget);
+      expect(
+          tester
+              .widgetList<InputChip>(find.byType(InputChip))
+              .map((chip) => chip.key),
+          [
+            const ValueKey('c0-context-retain'),
+            const ValueKey('c0-context-remove')
+          ]);
+
+      final consent = key('rag1-turn-content-approval');
+      await tap(tester, consent);
+      await remove(tester, 'remove');
+      expect(tester.widget<CheckboxListTile>(consent).value, isFalse);
+
+      await addFile('newest', 102);
+      await tap(tester, key('u1-ux0-add-context'));
+      expect(controller.attachableFiles, hasLength(100));
+      expect(controller.attachableFiles.first.fileId, 'newest');
+      expect(controller.attachableFiles.map((f) => f.fileId),
+          isNot(contains('retain')));
+      await closePicker(tester);
+      expect(find.text('renamed.pdf'), findsOneWidget);
+      await tap(tester, consent);
+      await tester.enterText(key('u1-ux0-composer'), 'first question');
+      await tap(tester, key('u1-ux0-send'));
+      final thread =
+          await service.loadConversation(conversationId: 'conversation-test');
+      expect(thread.files.map((f) => f.fileId), ['retain']);
+      expect(thread.messages.single.content, 'first question');
+      expect(turns, [
+        ['retain']
+      ]);
+      expect(key('c0-context-retain'), findsOneWidget);
+    });
+
+    testWidgets('a deleted selection can be removed after a failed first send',
+        (tester) async {
+      await addFile('deleted', 1);
+      await addFile('keep', 2);
+      await pumpDraft(tester);
+      await select(tester, 'keep');
+      await select(tester, 'deleted');
+      final composer = key('u1-ux0-composer');
+      const content = 'keep this draft';
+      await tester.enterText(composer, content);
+      await files.deleteLibraryFile(
+          fileId: 'deleted', expectedStorageKey: 'library/deleted');
+      await tap(tester, key('u1-ux0-add-context'));
+      expect(key('c0-context-file-keep'), findsOneWidget);
+      expect(key('c0-context-file-deleted'), findsNothing);
+      await closePicker(tester);
+      await tap(tester, key('u1-ux0-send'));
+      expect(turns, isEmpty);
+      for (final table in [
+        'conversations',
+        'conversation_messages',
+        'conversation_files'
+      ]) {
+        expect(await db.query(table), isEmpty, reason: table);
+      }
+      expect(tester.widget<TextField>(composer).controller!.text, content);
+      expect(
+          find.descendant(
+              of: _timeline, matching: find.textContaining('移除已删除的附件后重试')),
+          findsOneWidget);
+      expect(key('c0-context-deleted'), findsOneWidget);
+      await remove(tester, 'deleted');
+      final consent = key('rag1-turn-content-approval');
+      await tap(tester, consent);
+      await tap(tester, consent);
+      await tap(tester, key('u1-ux0-send'));
+      final thread =
+          await service.loadConversation(conversationId: 'conversation-test');
+      expect(thread.messages.single.content, content);
+      expect(thread.files.map((f) => f.fileId), ['keep']);
+      expect(turns, [null]);
+      expect(tester.widget<TextField>(composer).controller!.text, isEmpty);
+    });
   });
 
   test('send stays successful when the post-save recency refresh fails',
