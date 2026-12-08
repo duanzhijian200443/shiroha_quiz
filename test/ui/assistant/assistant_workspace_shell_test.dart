@@ -365,11 +365,40 @@ final class _FileWrites {
   }
 }
 
+final class _UploadPicker extends FilePicker {
+  _UploadPicker(this.selection);
+
+  final FilePickerResult? selection;
+  final multipleRequests = <bool>[];
+
+  @override
+  Future<FilePickerResult?> pickFiles({
+    String? dialogTitle,
+    String? initialDirectory,
+    FileType type = FileType.any,
+    List<String>? allowedExtensions,
+    Function(FilePickerStatus)? onFileLoading,
+    bool allowCompression = true,
+    int compressionQuality = 30,
+    bool allowMultiple = false,
+    bool withData = false,
+    bool withReadStream = false,
+    bool lockParentWindow = false,
+    bool readSequential = false,
+  }) async {
+    multipleRequests.add(allowMultiple);
+    return selection;
+  }
+}
+
 final class _Ingestion implements FileIngestionPort {
-  _Ingestion(this.files, this.writes);
+  _Ingestion(this.files, [this.writes]);
 
   final _Files files;
   final _FileWrites? writes;
+  final paths = <String>[];
+  String? unreadablePath;
+  int _saved = 0;
 
   @override
   Future<LibraryFile> ingest({
@@ -377,14 +406,19 @@ final class _Ingestion implements FileIngestionPort {
     required String displayName,
     String? mimeType,
   }) async {
+    paths.add(externalPath);
     await writes?.record();
-    return files.values['file-picked'] = LibraryFile(
-      fileId: 'file-picked',
+    if (externalPath == unreadablePath) {
+      throw StateError('synthetic read failure');
+    }
+    final fileId = 'file-picked-${++_saved}';
+    return files.values[fileId] = LibraryFile(
+      fileId: fileId,
       displayName: displayName,
       mimeType: mimeType!,
       sizeBytes: 3,
       sha256: _sha,
-      storageKey: 'library/file-picked',
+      storageKey: 'library/$fileId',
       createdAt: DateTime.utc(2026),
     );
   }
@@ -673,7 +707,7 @@ U1WorkspaceFacade _facade({
   _Projects? projects,
   _Folders? folders,
   LibraryFileDeletionPort? deletion,
-  _FileWrites? ingestionWrites,
+  FileIngestionPort? ingestion,
 }) {
   final resolvedFiles = files ?? _Files();
   resolvedFiles.values['file-notes'] = LibraryFile(
@@ -707,7 +741,7 @@ U1WorkspaceFacade _facade({
       projectIdFactory: () => 'project-created',
     ),
     fileRepository: resolvedFiles,
-    fileIngestion: _Ingestion(resolvedFiles, ingestionWrites),
+    fileIngestion: ingestion ?? _Ingestion(resolvedFiles),
     folderService: LibraryFolderService(
       repository: resolvedFolders,
       folderIdFactory: () => 'folder-created',
@@ -2349,18 +2383,20 @@ void main() {
     late _Folders folders;
     late _Projects projects;
     late _FileWrites writes;
+    late _Ingestion ingestion;
     late U1WorkspaceFacade facade;
 
     setUp(() {
       writes = _FileWrites();
       files = _Files();
+      ingestion = _Ingestion(files, writes);
       folders = _Folders(files, writes: writes);
       projects = _Projects(fileWrites: writes);
       facade = _facade(
         files: files,
         folders: folders,
         projects: projects,
-        ingestionWrites: writes,
+        ingestion: ingestion,
         deletion: _Deletion(files, writes: writes),
       );
       folders.values[archive] = LibraryFolder(
@@ -2455,7 +2491,7 @@ void main() {
           () => library.ingest(
               externalPath: 'picked.txt', displayName: 'picked.txt'),
           true,
-          () => files.values['file-picked']?.displayName == 'picked.txt'
+          () => files.values['file-picked-1']?.displayName == 'picked.txt'
         ),
         (
           'permanently delete',
@@ -2555,6 +2591,217 @@ void main() {
 
     Finder key(String id) => find.byKey(ValueKey(id));
 
+    Future<void> openUploadPicker(
+      WidgetTester tester,
+      FileLibraryController library, [
+      LibraryFilePicker? picker,
+    ]) async {
+      await tester.pumpWidget(MaterialApp(
+        home: FileLibraryWorkspace(controller: library, pickFile: picker),
+      ));
+      await tester.tap(key('u1-library-add-menu'));
+      await tester.pumpAndSettle();
+      await tester.tap(key('u1-add-library-file'));
+      await tester.pumpAndSettle();
+    }
+
+    group('upload selection', () {
+      late FileLibraryController library;
+      // Widget tests start without a registered platform picker.
+      setUpAll(FilePickerIO.registerWith);
+      setUp(() => library = FileLibraryController(facade));
+      tearDown(() {
+        if (!library.isDisposed) library.dispose();
+      });
+
+      Future<void> pick(
+          WidgetTester tester, FilePickerResult? selection) async {
+        final previous = FilePicker.platform;
+        final picker = _UploadPicker(selection);
+        FilePicker.platform = picker;
+        addTearDown(() => FilePicker.platform = previous);
+        await openUploadPicker(tester, library);
+        expect(picker.multipleRequests, [true]);
+      }
+
+      PlatformFile cachedFile(String? identifier) => PlatformFile(
+            path: 'cache/notes.txt',
+            name: 'notes.txt',
+            size: 3,
+            identifier: identifier,
+          );
+
+      for (final (reason, firstSource, lastSource) in [
+        ('conflicting identifiers', 'source-a', 'source-b'),
+        ('missing first identifier', null, 'source-b'),
+        ('missing last identifier', 'source-a', null),
+        ('blank identifiers', ' ', ' '),
+      ]) {
+        testWidgets('skips the whole shared cache path with $reason',
+            (tester) async {
+          await pick(
+              tester,
+              FilePickerResult([
+                cachedFile(firstSource),
+                PlatformFile(path: 'kept.txt', name: 'kept.txt', size: 3),
+                cachedFile(firstSource),
+                cachedFile(lastSource),
+              ]));
+          expect(ingestion.paths, ['kept.txt']);
+          expect(library.files.any((file) => file.displayName == 'kept.txt'),
+              isTrue);
+          expect(folders.listReads, 1);
+          expect(find.text('已添加 1 个文件，已知失败 3 个'), findsOneWidget);
+        }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+      }
+
+      testWidgets('accepts a shared cache path for the same identified source',
+          (tester) async {
+        await pick(
+            tester,
+            FilePickerResult([
+              cachedFile('source-a'),
+              cachedFile('source-a'),
+            ]));
+        expect(ingestion.paths, ['cache/notes.txt', 'cache/notes.txt']);
+        expect(folders.listReads, 1);
+        expect(find.text('已添加 2 个文件'), findsOneWidget);
+      }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+      testWidgets('handles repeated desktop paths without a mobile identifier',
+          (tester) async {
+        await pick(
+            tester,
+            FilePickerResult([
+              PlatformFile(path: 'same/notes.txt', name: 'notes.txt', size: 3),
+              PlatformFile(path: 'other/notes.txt', name: 'notes.txt', size: 3),
+              PlatformFile(path: 'same/notes.txt', name: 'notes.txt', size: 3),
+            ]));
+        expect(ingestion.paths, ['other/notes.txt']);
+        expect(find.text('已添加 1 个文件，已知失败 2 个'), findsOneWidget);
+      }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
+
+      testWidgets('reports just the two delivered successes at distinct paths',
+          (tester) async {
+        await pick(
+            tester,
+            FilePickerResult([
+              PlatformFile(path: 'first/notes.txt', name: 'notes.txt', size: 3),
+              PlatformFile(path: 'last/notes.txt', name: 'notes.txt', size: 3),
+            ]));
+        expect(ingestion.paths, ['first/notes.txt', 'last/notes.txt']);
+        final added =
+            library.files.where((file) => file.displayName == 'notes.txt');
+        expect(added.map((file) => file.fileId).toSet(), hasLength(2));
+        expect(folders.listReads, 1);
+        final snack = find.byType(SnackBar);
+        expect(find.descendant(of: snack, matching: find.text('已添加 2 个文件')),
+            findsOneWidget);
+        expect(find.descendant(of: snack, matching: find.textContaining('失败')),
+            findsNothing);
+      },
+          variant: const TargetPlatformVariant(
+              {TargetPlatform.android, TargetPlatform.windows}));
+
+      for (final missingPath in [false, true]) {
+        testWidgets(
+            'keeps two same-name files when the middle item fails (missing path=$missingPath)',
+            (tester) async {
+          ingestion.unreadablePath = 'unreadable.txt';
+          final first = writes.next = _PendingRead<void>();
+          await pick(
+              tester,
+              FilePickerResult([
+                PlatformFile(
+                    path: 'first/notes.txt', name: 'notes.txt', size: 3),
+                PlatformFile(
+                    path: missingPath ? null : 'unreadable.txt',
+                    name: 'unreadable.txt',
+                    size: 3),
+                PlatformFile(
+                    path: 'last/notes.txt', name: 'notes.txt', size: 3),
+              ]));
+          expect(first.started.isCompleted, isTrue);
+          expect(ingestion.paths, ['first/notes.txt']);
+          expect(folders.listReads, 0);
+          first.result.complete();
+          await tester.pumpAndSettle();
+          expect(ingestion.paths, [
+            'first/notes.txt',
+            if (!missingPath) 'unreadable.txt',
+            'last/notes.txt'
+          ]);
+          expect(folders.listReads, 1);
+          final added =
+              library.files.where((file) => file.displayName == 'notes.txt');
+          expect(added.map((file) => file.fileId).toSet(), hasLength(2));
+          expect(find.text('已添加 2 个文件，已知失败 1 个'), findsOneWidget);
+          expect(tester.takeException(), isNull);
+        });
+      }
+
+      for (final selection in [null, FilePickerResult([])]) {
+        testWidgets(
+            'cancels without writes or refresh (null=${selection == null})',
+            (tester) async {
+          await pick(tester, selection);
+          expect(writes.calls, 0);
+          expect(folders.listReads, 0);
+          expect(find.byType(SnackBar), findsNothing);
+        });
+      }
+
+      for (final (path, expectedWrites, feedback) in [
+        ('picked.txt', 1, '文件已添加到“未分类”'),
+        ('unreadable.txt', 1, '无法添加文件，请确认文件可读取后重试'),
+        (null, 0, '无法读取所选文件'),
+        ('', 0, '无法读取所选文件'),
+        ('  ', 0, '无法读取所选文件'),
+      ]) {
+        testWidgets('preserves single-file feedback (path=$path)',
+            (tester) async {
+          ingestion.unreadablePath = 'unreadable.txt';
+          await pick(
+              tester,
+              FilePickerResult([
+                PlatformFile(path: path, name: 'picked.txt', size: 3),
+              ]));
+          expect(writes.calls, expectedWrites);
+          expect(folders.listReads, path == 'picked.txt' ? 1 : 0);
+          expect(
+              find.descendant(
+                  of: find.byType(SnackBar), matching: find.text(feedback)),
+              findsOneWidget);
+        });
+      }
+
+      for (final fails in [false, true]) {
+        testWidgets('disposal settles only the submitted file (failure=$fails)',
+            (tester) async {
+          final first = writes.next = _PendingRead<void>();
+          await pick(
+              tester,
+              FilePickerResult([
+                PlatformFile(path: 'first.txt', name: 'first.txt', size: 3),
+                PlatformFile(path: 'second.txt', name: 'second.txt', size: 3),
+              ]));
+          expect(first.started.isCompleted, isTrue);
+          library.dispose();
+          if (fails) {
+            first.result.completeError(StateError('synthetic write failure'));
+          } else {
+            first.result.complete();
+          }
+          await tester.pumpAndSettle();
+          expect(ingestion.paths, ['first.txt']);
+          expect(files.values.containsKey('file-picked-1'), !fails);
+          expect(folders.listReads, 0);
+          expect(find.byType(SnackBar), findsNothing);
+          expect(tester.takeException(), isNull);
+        });
+      }
+    });
+
     FileLibraryController currentLibrary(WidgetTester tester) => tester
         .widget<FileLibraryWorkspace>(find.byType(FileLibraryWorkspace))
         .controller;
@@ -2590,15 +2837,7 @@ void main() {
           (tester) async {
         final library = FileLibraryController(facade);
         final picker = _PendingRead<FilePickerResult?>();
-        await tester.pumpWidget(MaterialApp(
-            home: FileLibraryWorkspace(
-          controller: library,
-          pickFile: picker.read,
-        )));
-        await tester.tap(key('u1-library-add-menu'));
-        await tester.pumpAndSettle();
-        await tester.tap(key('u1-add-library-file'));
-        await tester.pumpAndSettle();
+        await openUploadPicker(tester, library, picker.read);
         expect(picker.started.isCompleted, isTrue);
         await tester.pumpWidget(const SizedBox.shrink());
         final before = reads();
@@ -2608,11 +2847,11 @@ void main() {
         ]));
         await tester.pumpAndSettle();
         expect(writes.calls, dispose ? 0 : 1);
-        expect(files.values.containsKey('file-picked'), !dispose);
+        expect(files.values.containsKey('file-picked-1'), !dispose);
         if (dispose) {
           expect(reads(), before);
         } else {
-          expect(library.files.any((item) => item.fileId == 'file-picked'),
+          expect(library.files.any((item) => item.fileId == 'file-picked-1'),
               isTrue);
           library.dispose();
         }

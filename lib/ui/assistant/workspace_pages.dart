@@ -1,4 +1,5 @@
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import '../../application/file_library/library_file_deletion.dart';
@@ -20,24 +21,44 @@ class FileLibraryWorkspace extends StatelessWidget {
 
   Future<void> _addFile(BuildContext context) async {
     final result = await (pickFile?.call() ??
-        FilePicker.platform.pickFiles(allowMultiple: false));
+        FilePicker.platform.pickFiles(allowMultiple: true));
     if (controller.isDisposed || result == null || result.files.isEmpty) return;
-    final selected = result.files.single;
-    final path = selected.path;
-    if (path == null) {
-      if (context.mounted) _feedback(context, '无法读取所选文件');
-      return;
-    }
-    final success = await controller.ingest(
-      externalPath: path,
-      displayName: selected.name,
-    );
+    final outcome =
+        await controller.ingestFiles(_uploadSelection(result.files));
     if (context.mounted && !controller.isDisposed) {
-      _feedback(
-        context,
-        success ? '文件已添加到“未分类”' : controller.errorMessage!,
-      );
+      _feedback(context, outcome.message);
     }
+  }
+
+  List<({String? path, String name})> _uploadSelection(
+      List<PlatformFile> files) {
+    final selection = <({String? path, String name})>[];
+    final firstByPath = <String, PlatformFile>{};
+    final ambiguousPaths = <String>{};
+    for (final file in files) {
+      final path = kIsWeb ? null : file.path;
+      selection.add((path: path, name: file.name));
+      if (path == null) continue;
+      final first = firstByPath[path];
+      if (first == null) {
+        firstByPath[path] = file;
+        continue;
+      }
+      // Android can return one cache path for different original documents.
+      final source = first.identifier;
+      if (source == null ||
+          source.trim().isEmpty ||
+          source != file.identifier) {
+        ambiguousPaths.add(path);
+      }
+    }
+    return [
+      for (final file in selection)
+        (
+          path: ambiguousPaths.contains(file.path) ? null : file.path,
+          name: file.name
+        ),
+    ];
   }
 
   @override
