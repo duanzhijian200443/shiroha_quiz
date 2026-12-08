@@ -525,6 +525,38 @@ void main() {
   });
 
   test(
+      'late initial file load preserves newer metadata, removals and selection order',
+      () async {
+    ConversationFileRef file(String id, String label) => ConversationFileRef(
+        fileId: id, displayName: label, mimeType: 'text/plain', sizeBytes: 1);
+    final original = file('a', 'old.txt');
+    final renamed = file('a', 'new.txt');
+    final second = file('b', 'second.txt');
+    final repository = _MemoryRepository()
+      ..attachableFiles.addAll([original, second]);
+    final controller = _controller(repository, start: _TurnHarness().start);
+    await controller.load();
+    await controller.toggleFile('b');
+    await controller.toggleFile('a');
+    final gate = repository.nextRecentGate = Completer<void>();
+    final initial = controller.load();
+    await repository.recentReadStarted.future;
+    repository.attachableFiles
+      ..clear()
+      ..add(renamed);
+    await controller.refreshAttachableFiles();
+    expect(controller.selectedFiles, [second, renamed]);
+    await controller.toggleFile('b');
+    gate.complete();
+    await initial;
+    expect(controller.attachableFiles, [renamed]);
+    expect(controller.selectedFiles, [renamed]);
+    expect(await controller.toggleFile('b'), isFalse);
+    expect(await controller.send('first'), isTrue);
+    expect(repository.lastCreatedFileIds, ['a']);
+  });
+
+  test(
       'persists User before starting exact target and projects final Assistant',
       () async {
     final repository = _MemoryRepository();
@@ -970,7 +1002,8 @@ void main() {
       // A legitimate catalog refresh can change the visible page of candidates.
       repository.attachableFiles.clear();
       expect(await controller.refreshAttachableFiles(), isTrue);
-      expect(controller.selectedFiles, isEmpty);
+      expect(controller.attachableFiles, isEmpty);
+      expect(controller.selectedFiles.single.fileId, 'selected');
       settings.complete();
       expect(await sending, isTrue);
       final message = repository.messages.last;
