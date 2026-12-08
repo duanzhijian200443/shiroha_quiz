@@ -48,6 +48,33 @@ void main() {
     });
     tearDown(() => controller.dispose());
 
+    test(
+        'a later blocked attachment target supersedes the pending history read',
+        () async {
+      await controller.openConversation('B');
+      final attachmentGate = repo.attachGate = Completer<void>();
+      final attaching = controller.toggleFile('file-b');
+      expect(controller.isUpdatingAttachments, isTrue);
+      expect(controller.startNew(), isTrue);
+      controller.composer.text = 'my temporary draft';
+      final visit = controller.selectionRevision;
+      final historyGate = repo.openGate = Completer<void>();
+      final older = controller.openConversation('A');
+      expect(await controller.openConversation('B'), isFalse);
+      final rejection = controller.errorMessage;
+      expect(rejection, contains('附件更新'));
+      controller.composer.text = 'latest edit to my draft';
+      historyGate.complete();
+      expect(await older, isFalse);
+      attachmentGate.complete();
+      expect(await attaching, isTrue);
+      expect(controller.isDraft, isTrue);
+      expect(controller.selectionRevision, visit);
+      expect(controller.composer.text, 'latest edit to my draft');
+      expect(controller.errorMessage, rejection);
+      expect(repo.messages, hasLength(2));
+    });
+
     test('only a successful current open swaps the latest inputs', () async {
       await controller.openConversation('B');
       controller.composer.text = 'for B';

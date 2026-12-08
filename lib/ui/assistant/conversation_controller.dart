@@ -401,7 +401,12 @@ final class ConversationController extends ChangeNotifier {
     return true;
   }
 
-  Future<bool> openConversation(String conversationId) async {
+  Future<bool> openConversation(
+    String conversationId, {
+    bool Function()? canOpen,
+  }) async {
+    // A later selection supersedes its predecessor even when admission fails.
+    _pendingOpen = null;
     if (!canChangeConversation) {
       errorMessage = isMovingConversation ? '请等待对话移动完成' : '请先停止当前生成';
       notifyListeners();
@@ -413,6 +418,10 @@ final class ConversationController extends ChangeNotifier {
       return false;
     }
     final request = (conversationId: conversationId, token: Object());
+    bool canPublish() =>
+        _pendingOpen == request &&
+        canChangeConversation &&
+        (canOpen?.call() ?? true);
     _pendingOpen = request;
     _pendingOlderPage = null;
     errorMessage = null;
@@ -421,7 +430,7 @@ final class ConversationController extends ChangeNotifier {
       final loaded = await service.loadConversation(
         conversationId: conversationId,
       );
-      if (_pendingOpen != request || !canChangeConversation) return false;
+      if (!canPublish()) return false;
       final switching =
           activeThread?.conversation.conversationId != conversationId;
       if (switching) _rememberUnsentText();
@@ -442,10 +451,10 @@ final class ConversationController extends ChangeNotifier {
       }
       return true;
     } on ConversationException catch (error) {
-      if (_pendingOpen == request) errorMessage = _safeReadError(error.failure);
+      if (canPublish()) errorMessage = _safeReadError(error.failure);
       return false;
     } catch (_) {
-      if (_pendingOpen == request) errorMessage = conversationReadSafeError;
+      if (canPublish()) errorMessage = conversationReadSafeError;
       return false;
     } finally {
       if (_pendingOpen == request) {

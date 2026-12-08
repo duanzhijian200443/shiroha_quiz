@@ -309,7 +309,13 @@ ConversationScope
 - Within an open Assistant workspace, each saved Conversation keeps its own
   unsent text. A successful history switch restores the destination's text,
   including an empty input. Edits made while opening stay with the outgoing
-  Conversation. A failed or superseded open leaves the current input in place.
+  Conversation. A later history selection supersedes an earlier read even if
+  the new selection is blocked by an attachment edit. A history tap in the
+  compact drawer continues on the Assistant page after the drawer closes.
+  Leaving the initiating route, opening another workspace destination or
+  switching away from the Assistant tab cancels a pending history selection.
+  A failed or superseded open preserves the current text, attachments and
+  per-turn file approval. Only the current open can report a read failure.
   New Conversation starts with an empty input. Text from a transient draft is
   discarded when the user starts another draft or successfully opens history.
   Deleting a Conversation discards its unsent text. Closing the workspace

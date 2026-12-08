@@ -68,7 +68,7 @@ class _AssistantWorkspaceShellState extends State<AssistantWorkspaceShell> {
   late final ConversationController _conversationController;
   _WorkspaceDestination _destination = _WorkspaceDestination.conversation;
   String? _projectId;
-  int? _pendingSpaceHome;
+  int? _pendingNavigation;
 
   @override
   void initState() {
@@ -97,7 +97,7 @@ class _AssistantWorkspaceShellState extends State<AssistantWorkspaceShell> {
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    final pending = _pendingSpaceHome;
+    final pending = _pendingNavigation;
     if (ModalRoute.isCurrentOf(context) == false &&
         pending != null &&
         !_spacesController.hasSpaceAction &&
@@ -175,7 +175,7 @@ class _AssistantWorkspaceShellState extends State<AssistantWorkspaceShell> {
 
   Future<void> _openSpaceHome(String projectId) async {
     final intent = _spacesController.beginNavigation();
-    _pendingSpaceHome = intent;
+    _pendingNavigation = intent;
     final route = ModalRoute.of(context);
     await _spacesController.openHome(
       projectId,
@@ -186,16 +186,23 @@ class _AssistantWorkspaceShellState extends State<AssistantWorkspaceShell> {
         _destination = _WorkspaceDestination.learningSpaceHome;
       }),
     );
-    if (_pendingSpaceHome == intent) _pendingSpaceHome = null;
+    if (_pendingNavigation == intent) _pendingNavigation = null;
   }
 
   Future<void> _openConversation(String conversationId) async {
     final intent = _spacesController.beginNavigation();
-    final opened =
-        await _conversationController.openConversation(conversationId);
-    if (!mounted || !opened || !_spacesController.ownsNavigation(intent)) {
-      return;
-    }
+    _pendingNavigation = intent;
+    final route = ModalRoute.of(context);
+    bool canOpen() =>
+        mounted &&
+        _spacesController.ownsNavigation(intent) &&
+        route?.isCurrent == true;
+    final opened = await _conversationController.openConversation(
+      conversationId,
+      canOpen: canOpen,
+    );
+    if (_pendingNavigation == intent) _pendingNavigation = null;
+    if (!opened || !canOpen()) return;
     setState(() => _destination = _WorkspaceDestination.conversation);
   }
 
