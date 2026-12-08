@@ -237,6 +237,8 @@ void main() {
       controller.startNew(scope: ConversationScope.learningSpace('A'));
       expect(await controller.send('new row'), isTrue);
       final saved = controller.activeThread!.conversation;
+      expect(controller.recent, [saved]);
+      expect(controller.isLoading, isFalse);
       expect(controller.projectConversations['A'], [saved]);
       expect(controller.loadingProjectIds, isEmpty);
 
@@ -501,12 +503,50 @@ void main() {
     expect(notifications, 0);
   });
 
-  test('refreshes attachable files after the initial empty snapshot', () async {
+  test('the latest recent read owns its rows, error and loading state',
+      () async {
+    final repository = _MemoryRepository();
+    final controller = _controller(repository, start: _TurnHarness().start);
+    addTearDown(controller.dispose);
+    await repository.seedConversation('a', 'first');
+    await controller.load();
+    final original = controller.recent;
+    final oldGate = repository.nextRecentGate = Completer<void>();
+    final old = controller.load();
+    await repository.seedConversation('b', 'second');
+    final newerGate = repository.nextRecentGate = Completer<void>();
+    final newer = controller.load();
+
+    oldGate.completeError(StateError('old read'));
+    await old;
+    expect(controller.recent, same(original));
+    expect(controller.errorMessage, isNull);
+    expect(controller.isLoading, isTrue);
+    newerGate.completeError(StateError('current read'));
+    await newer;
+    expect(controller.recent, same(original));
+    expect(controller.errorMessage, conversationReadSafeError);
+    expect(controller.isLoading, isFalse);
+
+    final retryGate = repository.nextRecentGate = Completer<void>();
+    final retry = controller.load();
+    expect(controller.errorMessage, isNull);
+    await repository.seedConversation('c', 'third');
+    await controller.load();
+    expect(controller.isLoading, isFalse);
+    retryGate.complete();
+    await retry;
+    expect(controller.recent.map((row) => row.conversationId), ['a', 'b', 'c']);
+    expect(controller.errorMessage, isNull);
+  });
+
+  test('the first picker read includes files added since startup', () async {
     final repository = _MemoryRepository();
     final controller = _controller(
       repository,
       start: _TurnHarness().start,
     );
+    addTearDown(controller.dispose);
     await controller.load();
     expect(controller.attachableFiles, isEmpty);
 
@@ -525,7 +565,7 @@ void main() {
   });
 
   test(
-      'late initial file load preserves newer metadata, removals and selection order',
+      'a history reload preserves picker metadata, removals and selection order',
       () async {
     ConversationFileRef file(String id, String label) => ConversationFileRef(
         fileId: id, displayName: label, mimeType: 'text/plain', sizeBytes: 1);
@@ -535,9 +575,10 @@ void main() {
     final repository = _MemoryRepository()
       ..attachableFiles.addAll([original, second]);
     final controller = _controller(repository, start: _TurnHarness().start);
-    await controller.load();
-    await controller.toggleFile('b');
-    await controller.toggleFile('a');
+    addTearDown(controller.dispose);
+    expect(await controller.refreshAttachableFiles(), isTrue);
+    expect(await controller.toggleFile('b'), isTrue);
+    expect(await controller.toggleFile('a'), isTrue);
     final gate = repository.nextRecentGate = Completer<void>();
     final initial = controller.load();
     await repository.recentReadStarted.future;
@@ -987,9 +1028,9 @@ void main() {
         },
       );
       final scope = ConversationScope.learningSpace('space-a');
-      await controller.load();
       controller.startNew(scope: scope);
-      await controller.toggleFile('selected');
+      expect(await controller.refreshAttachableFiles(), isTrue);
+      expect(await controller.toggleFile('selected'), isTrue);
       controller.setRetrievalApproval(true);
       final sending = controller.send('from draft A');
       expect(await controller.openConversation('history'), isFalse);
@@ -3454,7 +3495,7 @@ final class _MemoryRepository extends Fake
     final gate = nextRecentGate;
     if (gate != null) {
       nextRecentGate = null;
-      recentReadStarted.complete();
+      if (!recentReadStarted.isCompleted) recentReadStarted.complete();
       await gate.future;
     }
     return snapshot;

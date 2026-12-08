@@ -158,6 +158,8 @@ final class _EmptyConversations extends Fake
 final class _MemoryConversations extends Fake
     implements ConversationRepositoryPort {
   bool failListReads = false;
+  int recentReads = 0;
+  int fileReads = 0;
   FutureOr<ConversationThreadSlice>? olderPage;
   _PendingRead<void>? nextRecentRead;
   _PendingRead<List<ConversationFileRef>>? nextFileRead;
@@ -215,6 +217,7 @@ final class _MemoryConversations extends Fake
   @override
   Future<List<ConversationFileRef>> listAttachableFiles(
       {required int limit}) async {
+    fileReads++;
     final pending = nextFileRead;
     nextFileRead = null;
     if (pending != null) return pending.read();
@@ -250,6 +253,7 @@ final class _MemoryConversations extends Fake
   @override
   Future<List<Conversation>> listRecentConversations(
       {required int limit}) async {
+    recentReads++;
     if (failListReads) throw StateError('list read failure');
     final rows = conversations.reversed.take(limit).toList(growable: false);
     final pending = nextRecentRead;
@@ -3316,23 +3320,61 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     });
   }
-  testWidgets('context picker refreshes files added after initial load',
+  testWidgets('Recent stays available while Add Context reads or retries files',
       (tester) async {
     final conversations = _MemoryConversations()..candidates.clear();
+    final service = _conversationService(repo: conversations);
+    await service.startWithUserMessage(
+        scope: ConversationScope.global(), content: 'Saved question');
+    final fileRead =
+        conversations.nextFileRead = _PendingRead<List<ConversationFileRef>>();
     await tester.binding.setSurfaceSize(const Size(1300, 800));
     addTearDown(() => tester.binding.setSurfaceSize(null));
     await tester.pumpWidget(
       MaterialApp(
         home: AssistantWorkspaceShell(
           facade: _facade(),
-          conversationService: _conversationService(repo: conversations),
+          conversationService: service,
           agentSettingsService: _agentSettingsService(),
           startAgentTurn: _failedAgentTurn,
         ),
       ),
     );
+    await tester.pump();
+    final controller = tester
+        .widget<AssistantScreen>(find.byType(AssistantScreen))
+        .conversationController;
+    final recent = find.byKey(const ValueKey('c0-recent-conversation-test'));
+    final add = find.byKey(const ValueKey('u1-ux0-add-context'));
+    final picker = find.byKey(const ValueKey('c0-context-picker'));
+    expect(conversations.recentReads, 1);
+    expect(conversations.fileReads, 0);
+    expect(recent.hitTestable(), findsOneWidget);
+
+    await tester.tap(add);
+    await tester.pump();
+    expect(fileRead.started.isCompleted, isTrue);
+    await tester.tap(add);
+    await tester.pump();
+    expect(conversations.fileReads, 1);
+    expect(controller.isRefreshingAttachableFiles, isTrue);
+    expect(controller.isLoading, isFalse);
+    expect(recent.hitTestable(), findsOneWidget);
+    expect(picker, findsNothing);
+
+    fileRead.result.completeError(StateError('file read failed'));
     await tester.pumpAndSettle();
-    expect(conversations.candidates, isEmpty);
+    expect(controller.isRefreshingAttachableFiles, isFalse);
+    expect(controller.errorMessage, isNull);
+    expect(
+        find.descendant(
+            of: find.byType(SnackBar),
+            matching: find.text(conversationReadSafeError)),
+        findsOneWidget);
+    expect(recent.hitTestable(), findsOneWidget);
+    expect(picker, findsNothing);
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pumpAndSettle();
 
     conversations.candidates.add(
       const ConversationFileRef(
@@ -3342,15 +3384,42 @@ void main() {
         sizeBytes: 8,
       ),
     );
-    await tester.tap(
-      find.byKey(const ValueKey<String>('u1-ux0-add-context')),
-    );
+    await tester.tap(add);
     await tester.pumpAndSettle();
-
+    expect(conversations.fileReads, 2);
+    expect(conversations.recentReads, 1);
     expect(
       find.byKey(const ValueKey<String>('c0-context-file-file-live')),
       findsOneWidget,
     );
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    await tester.tap(recent);
+    await tester.pumpAndSettle();
+    expect(controller.activeThread!.messages.single.content, 'Saved question');
+    expect(conversations.fileReads, 2);
+
+    conversations.failListReads = true;
+    await controller.load();
+    await tester.pumpAndSettle();
+    final historyRetry = find.descendant(
+        of: find.widgetWithText(ListTile, conversationReadSafeError),
+        matching: find.byIcon(Icons.refresh));
+    expect(historyRetry, findsOneWidget);
+    expect(recent.hitTestable(), findsOneWidget);
+    await tester.tap(add);
+    await tester.pumpAndSettle();
+    expect(controller.errorMessage, conversationReadSafeError);
+    expect(picker, findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    conversations.failListReads = false;
+    await tester.ensureVisible(historyRetry);
+    await tester.tap(historyRetry);
+    await tester.pumpAndSettle();
+    expect(controller.errorMessage, isNull);
+    expect(conversations.recentReads, 3);
+    expect(conversations.fileReads, 3);
   });
 
   testWidgets(
@@ -3433,42 +3502,30 @@ void main() {
       return read;
     }
 
-    for (final switchDraft in [false, true]) {
-      for (final fails in [false, true]) {
-        final old = await startPickerRead();
-        final _PendingRead<List<ConversationFileRef>> newer;
-        if (switchDraft) {
-          await tester
-              .tap(find.byKey(const ValueKey('u1-ux0-new-conversation')));
-          newer = await startPickerRead();
-        } else {
-          newer = repo.nextFileRead = _PendingRead<List<ConversationFileRef>>();
-          unawaited(controller.load());
-          await tester.pump();
-          expect(newer.started.isCompleted, isTrue);
-        }
-        if (fails) {
-          old.result.completeError(StateError('superseded file read'));
-        } else {
-          old.result.complete(repo.candidates);
-        }
-        await tester.pump();
-        expect(picker, findsNothing);
-        expect(find.byType(SnackBar), findsNothing);
-        expect(controller.errorMessage, isNull);
-        if (switchDraft) expect(controller.isRefreshingAttachableFiles, isTrue);
-        newer.result.complete(repo.candidates);
-        await tester.pumpAndSettle();
-        if (switchDraft) {
-          expect(picker, findsOneWidget);
-          await tester.binding.handlePopRoute();
-          await tester.pumpAndSettle();
-        }
+    for (final fails in [false, true]) {
+      final old = await startPickerRead();
+      await tester.tap(find.byKey(const ValueKey('u1-ux0-new-conversation')));
+      final newer = await startPickerRead();
+      final before = controller.attachableFiles;
+      if (fails) {
+        old.result.completeError(StateError('superseded file read'));
+      } else {
+        old.result.complete([]);
       }
+      await tester.pump();
+      expect(picker, findsNothing);
+      expect(find.byType(SnackBar), findsNothing);
+      expect(controller.errorMessage, isNull);
+      expect(controller.attachableFiles, same(before));
+      expect(controller.isRefreshingAttachableFiles, isTrue);
+      newer.result.complete(repo.candidates);
+      await tester.pumpAndSettle();
+      expect(picker, findsOneWidget);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
     }
 
-    final oldLoad =
-        repo.nextFileRead = _PendingRead<List<ConversationFileRef>>();
+    final oldLoad = repo.nextRecentRead = _PendingRead<void>();
     final loading = controller.load();
     await tester.pump();
     expect(oldLoad.started.isCompleted, isTrue);
@@ -3476,6 +3533,7 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
     expect(picker, findsOneWidget);
+    await controller.load();
     oldLoad.result.completeError(StateError('superseded load'));
     await loading;
     expect(controller.errorMessage, isNull);
@@ -3485,14 +3543,21 @@ void main() {
     expect(controller.selectedFiles, isEmpty);
     expect(find.byKey(const ValueKey('c0-context-file-notes')), findsNothing);
 
-    final failed = await startPickerRead();
-    failed.result.completeError(StateError('current file read'));
-    await tester.pumpAndSettle();
-    expect(
-        find.descendant(
-            of: find.byType(SnackBar),
-            matching: find.text(conversationReadSafeError)),
-        findsOneWidget);
+    final pending = await startPickerRead();
+    final recent = repo.nextRecentRead = _PendingRead<void>();
+    final lastLoad = controller.load();
+    await tester.pump();
+    expect(recent.started.isCompleted, isTrue);
+    expect(controller.isRefreshingAttachableFiles, isTrue);
+    await tester.pumpWidget(const SizedBox.shrink());
+    pending.result.completeError(StateError('disposed picker'));
+    recent.result.completeError(StateError('disposed Recent'));
+    await lastLoad;
+    await tester.pump();
+    expect(controller.errorMessage, isNull);
+    expect(controller.isLoading, isFalse);
+    expect(controller.isRefreshingAttachableFiles, isFalse);
+    expect(tester.takeException(), isNull);
   });
 
   group('first-message draft attachments on SQLite', () {
@@ -3594,12 +3659,12 @@ void main() {
       }
       await db.update('library_files', {'display_name': 'renamed.pdf'},
           where: 'file_id = ?', whereArgs: ['retain']);
-      await controller.load();
-      await tester.pumpAndSettle();
+      await tap(tester, key('u1-ux0-add-context'));
       expect(controller.attachableFiles, hasLength(100));
       expect(controller.attachableFiles.last.fileId, 'retain');
       expect(controller.attachableFiles.map((f) => f.fileId),
           isNot(contains('remove')));
+      await closePicker(tester);
       expect(find.text('renamed.pdf'), findsOneWidget);
       expect(
           tester
@@ -3729,6 +3794,9 @@ void main() {
       find.byKey(const ValueKey<String>('a0-agent-cancel')),
       findsOneWidget,
     );
+    await tester.tap(find.byKey(const ValueKey('u1-ux0-add-context')));
+    await tester.pump();
+    expect(conversations.fileReads, 0);
 
     turn.events.add(
       const AgentTurnWebSearchEvent(AgentProviderWebSearchPhase.searching),

@@ -288,8 +288,12 @@ ConversationScope
 - Clicking New Conversation creates only a transient draft. The first valid
   User Message atomically persists the Conversation, Message, and selected File
   relations.
-- The picker lists the 100 most recent Files. Selected Files outside that page
-  stay visible and removable in the draft and are included in the first send.
+- The Assistant loads recent conversations independently at startup and on
+  history retry. Opening the attachment picker reads the 100 most recent
+  Files once for that opening. If the read is slow or fails, recent
+  conversations remain available. The user can reopen the picker to retry.
+  Selected Files outside that page stay visible and removable in the draft
+  and are included in the first send.
   If a selected File has been deleted, the send preserves the draft and creates
   no Conversation, Message or File relation. Removing it lets the user resend
   the same text. Only the latest candidate read can update the picker or report

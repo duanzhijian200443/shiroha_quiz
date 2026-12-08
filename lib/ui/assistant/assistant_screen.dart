@@ -294,6 +294,9 @@ class _AssistantScreenState extends State<AssistantScreen> {
 
   Future<void> _showContextPicker() async {
     final controller = widget.conversationController;
+    if (!controller.canChangeConversation || controller.isUpdatingAttachments) {
+      return;
+    }
     final selection = controller.selectionRevision;
     bool isCurrentSelection() =>
         widget.conversationController == controller &&

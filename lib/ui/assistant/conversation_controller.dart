@@ -84,7 +84,7 @@ final class ConversationController extends ChangeNotifier {
 
   ConversationThreadSlice? activeThread;
   ConversationScope draftScope = ConversationScope.global();
-  int? _initialListLoad;
+  bool _loadingRecent = false;
   ({String conversationId, Object token})? _pendingOpen;
   ({
     String conversationId,
@@ -92,7 +92,7 @@ final class ConversationController extends ChangeNotifier {
     int beforeSequence,
     Object token
   })? _pendingOlderPage;
-  bool get isLoading => _initialListLoad != null || _pendingOpen != null;
+  bool get isLoading => _loadingRecent || _pendingOpen != null;
   bool isSending = false;
   bool get isLoadingOlder {
     final page = _pendingOlderPage;
@@ -102,10 +102,9 @@ final class ConversationController extends ChangeNotifier {
         page.beforeSequence == activeThread?.nextBeforeSequence;
   }
 
-  ({int revision, int selection})? _pendingFilePicker;
+  int? _pendingFilePickerSelection;
   bool get isRefreshingAttachableFiles =>
-      _pendingFilePicker ==
-      (revision: _attachableFilesRevision, selection: _selectionRevision);
+      _pendingFilePickerSelection == _selectionRevision;
   bool isMovingConversation = false;
   String? errorMessage;
   String? statusMessage;
@@ -166,7 +165,6 @@ final class ConversationController extends ChangeNotifier {
   int _threadRevision = 0;
   int _selectionRevision = 0;
   int _recentRevision = 0;
-  int _attachableFilesRevision = 0;
   final _projectListRequests = <String, Object>{};
   bool _disposed = false;
 
@@ -231,81 +229,37 @@ final class ConversationController extends ChangeNotifier {
   List<ConversationFileRef> get selectedFiles =>
       activeThread?.files ?? _draftFiles.values.toList(growable: false);
 
-  bool _updateAttachableFiles(List<ConversationFileRef> files, int revision) {
-    if (_disposed || revision != _attachableFilesRevision) return false;
-    attachableFiles = files;
-    // The picker exposes one page. Only refresh metadata for existing selections.
-    for (final file in files) {
-      if (_draftFiles.containsKey(file.fileId)) _draftFiles[file.fileId] = file;
-    }
-    return true;
-  }
-
   Future<void> load() async {
     if (_disposed) return;
-    final revision = ++_recentRevision;
-    final filesRevision = ++_attachableFilesRevision;
-    _initialListLoad = revision;
+    _loadingRecent = true;
     errorMessage = null;
+    final read = _readRecent(_reportListReadError);
     notifyListeners();
-    if (_initialListLoad != revision) return;
-    try {
-      // Recent conversations and file candidates can be superseded separately.
-      final (updated, files) = await (
-        service.listRecentConversations().then<List<Conversation>?>(
-            (rows) => rows,
-            onError: (Object _) => null),
-        service.listAttachableFiles().then<List<ConversationFileRef>?>(
-            (rows) => rows,
-            onError: (Object _) => null),
-      ).wait;
-      if (_initialListLoad != revision) return;
-      if (files == null && filesRevision == _attachableFilesRevision) {
-        errorMessage = conversationReadSafeError;
-        return;
-      }
-      if (_recentRevision == revision) {
-        if (updated == null) {
-          errorMessage = conversationReadSafeError;
-          return;
-        }
-        recent = updated;
-      }
-      if (files != null) _updateAttachableFiles(files, filesRevision);
-    } catch (_) {
-      if (_initialListLoad == revision) {
-        errorMessage = conversationReadSafeError;
-      }
-    } finally {
-      if (_initialListLoad == revision) {
-        _initialListLoad = null;
-        notifyListeners();
-      }
-    }
+    await read;
   }
 
   Future<bool> refreshAttachableFiles({VoidCallback? onReadError}) async {
     if (_disposed || isRefreshingAttachableFiles) return false;
-    final request =
-        (revision: ++_attachableFilesRevision, selection: _selectionRevision);
-    _pendingFilePicker = request;
-    errorMessage = null;
+    final selection = _selectionRevision;
+    _pendingFilePickerSelection = selection;
     notifyListeners();
     try {
       final files = await service.listAttachableFiles();
-      return request.selection == _selectionRevision &&
-          _updateAttachableFiles(files, request.revision);
-    } catch (_) {
-      if (!_disposed &&
-          request.selection == _selectionRevision &&
-          request.revision == _attachableFilesRevision) {
-        errorMessage = conversationReadSafeError;
-        onReadError?.call();
+      if (_disposed || selection != _selectionRevision) return false;
+      attachableFiles = files;
+      // The picker exposes one page. Only refresh metadata for existing selections.
+      for (final file in files) {
+        if (_draftFiles.containsKey(file.fileId)) {
+          _draftFiles[file.fileId] = file;
+        }
       }
+      return true;
+    } catch (_) {
+      if (!_disposed && selection == _selectionRevision) onReadError?.call();
       return false;
     } finally {
-      if (_pendingFilePicker == request) {
-        _pendingFilePicker = null;
+      if (_pendingFilePickerSelection == selection) {
+        _pendingFilePickerSelection = null;
         notifyListeners();
       }
     }
@@ -1161,6 +1115,11 @@ final class ConversationController extends ChangeNotifier {
       if (!_disposed && revision == _recentRevision) recent = updated;
     } catch (error) {
       if (!_disposed && revision == _recentRevision) onError(error);
+    } finally {
+      if (!_disposed && revision == _recentRevision && _loadingRecent) {
+        _loadingRecent = false;
+        notifyListeners();
+      }
     }
   }
 
@@ -1206,7 +1165,8 @@ final class ConversationController extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _selectionRevision++;
-    _initialListLoad = null;
+    _loadingRecent = false;
+    _pendingFilePickerSelection = null;
     _projectListRequests.clear();
     loadingProjectIds.clear();
     _pendingOpen = null;
