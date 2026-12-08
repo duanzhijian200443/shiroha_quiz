@@ -31,6 +31,165 @@ import 'conversation_preflight_cases.dart';
 void main() {
   registerConversationPreflightTests();
 
+  group('unsent conversation text', () {
+    late _MemoryRepository repo;
+    late _ConfigStore settings;
+    late _TurnHarness turn;
+    late ConversationController controller;
+
+    setUp(() async {
+      repo = _MemoryRepository();
+      await repo.seedConversation('A', 'seed-a');
+      await repo.seedConversation('B', 'seed-b');
+      settings = _ConfigStore(_ConfigStore.readyConfig, null);
+      turn = _TurnHarness();
+      controller =
+          _controller(repo, settingsStore: settings, start: turn.start);
+    });
+    tearDown(() => controller.dispose());
+
+    test('only a successful current open swaps the latest inputs', () async {
+      await controller.openConversation('B');
+      controller.composer.text = 'for B';
+      await controller.toggleFile('file-b');
+      controller.setRetrievalApproval(true);
+      await controller.openConversation('A');
+      expect(controller.selectedFiles, isEmpty);
+      expect(controller.retrievalApprovedForNextTurn, isFalse);
+      controller.composer.text = 'for A';
+
+      final stale = repo.openGate = Completer<void>();
+      final staleOpen = controller.openConversation('B');
+      controller.composer.text = 'edited while waiting';
+      repo.openGate = null;
+      expect(await controller.openConversation('missing'), isFalse);
+      stale.complete();
+      expect(await staleOpen, isFalse);
+      expect(controller.composer.text, 'edited while waiting');
+      expect(controller.activeThread!.conversation.conversationId, 'A');
+
+      final gate = repo.openGate = Completer<void>();
+      final opening = controller.openConversation('B');
+      controller.composer.text = 'latest edit to A';
+      gate.complete();
+      expect(await opening, isTrue);
+      expect(controller.composer.text, 'for B');
+      expect(controller.selectedFiles.single.fileId, 'file-b');
+      expect(controller.retrievalApprovedForNextTurn, isFalse);
+
+      await controller.openConversation('A');
+      expect(controller.composer.text, 'latest edit to A');
+      final currentEdit = controller.composer.value;
+      await controller.openConversation('A');
+      expect(controller.composer.value, same(currentEdit));
+      controller.composer.clear();
+      await controller.openConversation('B');
+      await controller.openConversation('A');
+      expect(controller.composer.text, isEmpty);
+    });
+
+    test(
+        'an unnamed draft survives failed navigation until explicitly replaced',
+        () async {
+      controller.composer.text = 'temporary input';
+      expect(await controller.openConversation('missing'), isFalse);
+      expect(controller.composer.text, 'temporary input');
+      expect(controller.startNew(), isTrue);
+      expect(controller.composer.text, isEmpty);
+      expect(repo.messages, hasLength(2));
+    });
+
+    for (final firstSend in [false, true]) {
+      test('saving preserves a later edit (first send: $firstSend)', () async {
+        await controller.openConversation('B');
+        controller.composer.text = 'for B';
+        if (firstSend) {
+          controller.startNew();
+        } else {
+          await controller.openConversation('A');
+        }
+        controller.composer.text = 'submitted';
+        final gate = settings.readGate = Completer<void>();
+        final sending = controller.send(controller.composer.text);
+        controller.composer.text = 'next message';
+        if (!firstSend) controller.composer.text = 'submitted';
+        gate.complete();
+        expect(await sending, isTrue);
+        final id = firstSend ? 'conversation-1' : 'A';
+        final laterText = firstSend ? 'next message' : 'submitted';
+        expect((repo.messages.last.conversationId, repo.messages.last.content),
+            (id, 'submitted'));
+        expect(controller.composer.text, laterText);
+        turn.complete(const AgentTurnFailed(AgentTurnFailure.cancelled));
+        await _flush();
+        await controller.openConversation('B');
+        expect(controller.composer.text, 'for B');
+        await controller.openConversation(id);
+        expect(controller.composer.text, laterText);
+      });
+    }
+
+    test('failed writes keep saved conversations independently editable',
+        () async {
+      await controller.openConversation('A');
+      controller.composer.text = '  unsaved A  ';
+      repo.appendThrows = true;
+      expect(await controller.send(controller.composer.text), isFalse);
+      expect(repo.messages, hasLength(2));
+      await controller.openConversation('B');
+      expect(controller.composer.text, isEmpty);
+      await controller.openConversation('A');
+      expect(controller.composer.text, '  unsaved A  ');
+    });
+
+    test('deletion forgets its text and cancels an older open of that ID',
+        () async {
+      await controller.openConversation('B');
+      controller.composer.text = 'old B';
+      await controller.openConversation('A');
+      controller.composer.text = 'for A';
+      final gate = repo.openGate = Completer<void>();
+      final reopening = controller.openConversation('B');
+      expect(await controller.deleteConversation('B'), isTrue);
+      await repo.seedConversation('B', 'replacement-b');
+      gate.complete();
+      expect(await reopening, isFalse);
+      expect(controller.composer.text, 'for A');
+      await controller.openConversation('B');
+      expect(controller.composer.text, isEmpty);
+      controller.composer.text = 'new B';
+      repo.deleteThrows = true;
+      expect(await controller.deleteActiveConversation(), isFalse);
+      expect(controller.composer.text, 'new B');
+      repo.deleteThrows = false;
+      expect(await controller.deleteActiveConversation(), isTrue);
+      expect(controller.isDraft, isTrue);
+      expect(controller.composer.text, isEmpty);
+      await controller.openConversation('A');
+      expect(controller.composer.text, 'for A');
+    });
+
+    test('a fresh workspace starts empty after pending operations settle',
+        () async {
+      await controller.openConversation('A');
+      controller.composer.text = 'old A';
+      await controller.openConversation('B');
+      controller.composer.text = 'old B';
+      final openingGate = repo.openGate = Completer<void>();
+      final opening = controller.openConversation('A');
+      final deleteGate = repo.deleteGate = Completer<void>();
+      final deleting = controller.deleteActiveConversation();
+      controller.dispose();
+      controller = _controller(repo, start: turn.start);
+      deleteGate.complete();
+      expect(await deleting, isTrue);
+      openingGate.complete();
+      expect(await opening, isFalse);
+      expect(await controller.openConversation('A'), isTrue);
+      expect(controller.composer.text, isEmpty);
+    });
+  });
+
   group('message list refresh', () {
     for (final projectId in <String?>[null, 'A', 'unopened']) {
       test('send and reply refresh the lists for ${projectId ?? "Global"}',
@@ -3247,6 +3406,7 @@ final class _MemoryRepository extends Fake
   _MemoryRepository({this.pageSize});
 
   final int? pageSize;
+  bool appendThrows = false;
   Completer<void>? olderPageGate;
   final olderReads = <(String, int)>[];
   final List<ConversationFileRef> attachableFiles = <ConversationFileRef>[];
@@ -3329,6 +3489,10 @@ final class _MemoryRepository extends Fake
     required String content,
     required DateTime createdAt,
   }) async {
+    if (appendThrows) {
+      throw const ConversationException(
+          ConversationFailure.temporarilyUnavailable);
+    }
     final current = _conversationsById[conversationId];
     if (current == null) {
       throw const ConversationException(

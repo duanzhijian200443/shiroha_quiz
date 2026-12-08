@@ -1786,6 +1786,72 @@ void main() {
     });
   });
 
+  testWidgets('sidebar restores unsent text for each saved conversation',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1300, 800));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final repo = _MemoryConversations();
+    final turn = _UiTurnHarness();
+    final ids = ['A', 'B'];
+    var nextMessage = 0;
+    final service = ConversationService(
+      repository: repo,
+      conversationIdFactory: () => ids.removeAt(0),
+      messageIdFactory: () => 'message-${++nextMessage}',
+    );
+    for (final scope in [
+      ConversationScope.global(),
+      ConversationScope.learningSpace('project-deep'),
+    ]) {
+      await service.startWithUserMessage(scope: scope, content: 'Same title');
+    }
+    await tester.pumpWidget(MaterialApp(
+      home: AssistantWorkspaceShell(
+        facade: _facade(),
+        conversationService: service,
+        agentSettingsService: _agentSettingsService(),
+        startAgentTurn: turn.start,
+      ),
+    ));
+    await tester.pumpAndSettle();
+    final composer = find.byKey(const ValueKey('u1-ux0-composer'));
+    final controller = tester
+        .widget<AssistantScreen>(find.byType(AssistantScreen))
+        .conversationController;
+    Future<void> open(String id, String expectedText) async {
+      await tester.tap(find.byKey(ValueKey('c0-recent-$id')));
+      await tester.pumpAndSettle();
+      expect(controller.activeThread!.conversation.conversationId, id);
+      expect(tester.widget<TextField>(composer).controller!.text, expectedText);
+    }
+
+    const textA = '  first line\nsecond line  ';
+    await open('A', '');
+    await tester.enterText(composer, textA);
+    await open('B', '');
+    await tester.enterText(composer, 'question for B');
+    await open('A', textA);
+    await tester.tap(find.byKey(const ValueKey('u1-ux01-new-conversation')));
+    await tester.pumpAndSettle();
+    expect(tester.widget<TextField>(composer).controller!.text, isEmpty);
+    await tester.enterText(composer, 'temporary question');
+    await open('A', textA);
+    await open('B', 'question for B');
+    expect(repo.messages, hasLength(2));
+    await tester.tap(find.byKey(const ValueKey('u1-ux0-send')));
+    await tester.pump();
+    expect(repo.messages, hasLength(3));
+    expect((repo.messages.last.conversationId, repo.messages.last.content),
+        ('B', 'question for B'));
+    final reply = await service.appendAssistantMessage(
+        conversationId: 'B', content: 'synthetic reply');
+    turn.complete(AgentTurnSuccess(assistantMessage: reply.message));
+    await _pumpProjectedSuccess(tester, controller,
+        count: 3, lastMessageId: reply.message.messageId);
+    await open('A', textA);
+    await open('B', '');
+  });
+
   for (final (scopeChanged, visit) in [
     (true, 'B'),
     (true, 'A via B'),

@@ -85,8 +85,11 @@ Non-goals:
 - **Two-Phase Durable Delete**:
   - **Phase A (Authoritative Delete)**: `service.deleteConversation(conversationId)`. If fails, active state unchanged and returns `false`.
   - **Phase B (Best-effort Projection Refresh)**: Refresh lists. Once Phase A succeeds, projection refresh failures never retroactively revert deletion to `false`.
+  - A successful deletion discards that Conversation's unsent text, including
+    when another Conversation is active.
 - **Post-Delete State (Active Thread)**:
   - `activeThread = null`;
+  - The new draft has an empty composer.
   - `_threadRevision++`;
   - `draftScope = ConversationScope.global()`;
   - `draftFileIds.clear()`;

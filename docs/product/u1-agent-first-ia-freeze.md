@@ -306,6 +306,14 @@ ConversationScope
 - Clicking New Conversation creates only a transient draft. The first valid
   User Message atomically persists the Conversation, Message, and selected File
   relations.
+- Within an open Assistant workspace, each saved Conversation keeps its own
+  unsent text. A successful history switch restores the destination's text,
+  including an empty input. Edits made while opening stay with the outgoing
+  Conversation. A failed or superseded open leaves the current input in place.
+  New Conversation starts with an empty input. Text from a transient draft is
+  discarded when the user starts another draft or successfully opens history.
+  Deleting a Conversation discards its unsent text. Closing the workspace
+  discards all unsent text.
 - The Assistant loads recent conversations independently at startup and on
   history retry. Opening the attachment picker reads the 100 most recent
   Files once for that opening. If the read is slow or fails, recent
@@ -319,6 +327,8 @@ ConversationScope
 - A send binds its draft or persisted Conversation, scope, attachments and
   per-turn file approval when the user presses Send. From the settings check
   through generation, the header and Sidebar keep that selection fixed.
+  Saving the User Message clears the submitted input. Any later text edit
+  stays in the composer. A settings or write failure preserves the input.
   An accepted send supersedes outstanding history opens, including after a
   configuration failure. For a persisted Conversation, sending waits for the
   user's attachment edits to finish before accepting another click.
