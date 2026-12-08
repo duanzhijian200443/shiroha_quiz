@@ -104,19 +104,32 @@ enum _BankNameEncoding {
 final class _SqlQuestionListCursor implements QuestionListCursor {
   _SqlQuestionListCursor(Map<String, Object?> row)
       : _values = [row['sort_time']!, row['sort_id']!, row['row_key']!],
-        _textIdBytes = row['text_id_bytes'] == 1;
+        _textTime = row['sort_time_is_text'] == 1,
+        _textId = row['sort_id_is_text'] == 1;
 
   final List<Object> _values;
-  final bool _textIdBytes;
+  final bool _textTime;
+  final bool _textId;
+
+  static String selectKey(String column) => """
+    typeof(page.$column) = 'text' AS ${column}_is_text,
+    CASE WHEN typeof(page.$column) = 'text' THEN CAST(page.$column AS BLOB)
+         ELSE page.$column END AS $column""";
+
+  // Concatenation restores TEXT in the database encoding without stripping a
+  // BOM or losing a NUL. It adds no affinity to the SQLite comparison.
+  static String _parameter(bool text, int index) =>
+      text ? "('' || ?$index)" : '?$index';
+
+  String timeParameter(int index) => _parameter(_textTime, index);
+  String idParameter(int index) => _parameter(_textId, index);
 }
 
 const _questionListOrder = 'sort_time DESC, sort_id DESC, row_key DESC';
 
 String _ordinaryQuestionListContinuation(
     String keys, String sortId, _SqlQuestionListCursor cursor) {
-  // Concatenation restores TEXT in this database's encoding without decoding
-  // BOMs or NULs. Its lack of affinity lets the COALESCE index seek the ID.
-  final id = cursor._textIdBytes ? "('' || ?3)" : '?3';
+  final id = cursor.idParameter(3);
   String range(String bounds, String remainingOrder) => '''
     SELECT * FROM (
       $keys AND $bounds ORDER BY $remainingOrder LIMIT ?5
@@ -1117,16 +1130,17 @@ class QuestionRepository
     };
     final keys = 'SELECT q.rowid AS row_key, $sortTime AS sort_time, '
         '$sortId AS sort_id $membership';
-    final cursorFilter =
-        cursor == null ? '' : 'AND ($sortTime, $sortId, q.rowid) < (?, ?, ?)';
+    final cursorFilter = wrongBook && cursor != null
+        ? 'AND ($sortTime, $sortId, q.rowid) < '
+            '(${cursor.timeParameter(1)}, ${cursor.idParameter(2)}, ?3)'
+        : '';
     final pageKeys = !wrongBook && cursor != null
         ? _ordinaryQuestionListContinuation(keys, sortId, cursor)
         : '$keys $cursorFilter ORDER BY $_questionListOrder LIMIT ?';
-    final cursorId = wrongBook
-        ? 'page.sort_id'
-        : """typeof(page.sort_id) = 'text' AS text_id_bytes,
-             CASE WHEN typeof(page.sort_id) = 'text' THEN CAST(page.sort_id AS BLOB)
-                  ELSE page.sort_id END AS sort_id""";
+    final cursorTime = wrongBook
+        ? _SqlQuestionListCursor.selectKey('sort_time')
+        : 'page.sort_time';
+    final cursorId = _SqlQuestionListCursor.selectKey('sort_id');
     final countOrdinaryBank = !wrongBook && cursor == null;
 
     Future<QuestionListPage> read(DatabaseExecutor reader, int? count) async {
@@ -1134,7 +1148,7 @@ class QuestionRepository
       // snapshot even on read-only sqflite handles that elide BEGIN.
       final rows = await reader.rawQuery("""
         WITH page AS ($pageKeys)
-        SELECT q.*, page.row_key, page.sort_time, $cursorId,
+        SELECT q.*, page.row_key, $cursorTime, $cursorId,
           ${countOrdinaryBank ? '(SELECT COUNT(*) $membership) AS bank_count,' : ''}
           ${wrongBook ? 'r.lapses, r.difficulty, r.stability, r.last_lapse_time,' : ''}
           p.payload_schema_version AS ${QuestionV2PersistenceMapper.payloadSchemaVersionAlias},
