@@ -3,6 +3,7 @@
 // (r7d-style repository/file seam) plus tester.runAsync. Synthetic sqflite
 // FFI only; no real database, OCR, Provider, Replay, network, private PDF,
 // or external fixture is touched.
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -131,6 +132,29 @@ class _FileDatabaseHelper extends Fake implements DatabaseHelper {
     final db = _database;
     _database = null;
     if (db != null) await db.close();
+  }
+}
+
+class _DelayedAnswerWrites implements TypedAnswerPersistencePort {
+  _DelayedAnswerWrites(this.delegate);
+
+  final TypedAnswerPersistencePort delegate;
+  final attempts = <Completer<void>>[];
+
+  @override
+  Future<void> updateTypedAnswer({
+    required String storageId,
+    required QuestionDraftV2 expectedDraft,
+    required QuestionAnswer? newAnswer,
+  }) async {
+    final release = Completer<void>();
+    attempts.add(release);
+    await release.future;
+    await delegate.updateTypedAnswer(
+      storageId: storageId,
+      expectedDraft: expectedDraft,
+      newAnswer: newAnswer,
+    );
   }
 }
 
@@ -344,6 +368,179 @@ void main() {
     await tester.pump();
   }
 
+  Future<({Database db, _DelayedAnswerWrites writes})> openListRepair(
+    WidgetTester tester,
+    QuestionDraftV2 draft, {
+    ValueChanged<int?>? onLoadFinished,
+  }) async {
+    final helper = newFileHelper('p5_back.db');
+    final db = await openDb(tester, helper);
+    await tester
+        .runAsync(() => _insertTypedRow(db, draft, storageId: _storageId));
+    final repository = QuestionRepository(databaseHelper: helper);
+    final writes = _DelayedAnswerWrites(repository);
+    await tester.pumpWidget(MaterialApp(
+      home: QuestionListScreen(
+        bankName: _bankName,
+        questionListQuery: repository,
+        questionMutationPersistence: repository,
+        typedAnswerPersistence: writes,
+        onLoadFinished: onLoadFinished,
+      ),
+    ));
+    await _pumpUntilFound(tester, find.text('修正答案'));
+    await openRepairFromButton(tester);
+    return (db: db, writes: writes);
+  }
+
+  testWidgets('back: text fallback keeps, discards or exits after reverting',
+      (tester) async {
+    final loads = <int?>[];
+    final (:db, :writes) = await openListRepair(
+      tester,
+      _singleOptionChoiceDraft(answer: ChoiceAnswer(optionIds: ['opt_a'])),
+      onLoadFinished: loads.add,
+    );
+    final originalPayload = await readPayloadJson(tester, db);
+    final originalProjection = await readStandardAnswer(tester, db);
+    final field = _inRepair(find.byType(TextField));
+    final back = _inRepair(find.byType(BackButton));
+    expect(tester.widget<TextField>(field).controller!.text, '甲');
+    expect(ModalRoute.of(tester.element(field))!.popDisposition,
+        RoutePopDisposition.pop);
+    await tester.tap(back);
+    await tester.pumpAndSettle();
+    expect(find.byType(TypedAnswerRepairScreen), findsNothing);
+
+    await openRepairFromButton(tester);
+    await tester.enterText(field, 'changed');
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.text('放弃本次编辑？'), findsOneWidget);
+    await tester.tap(find.text('继续编辑'));
+    await tester.pumpAndSettle();
+    expect(tester.widget<TextField>(field).controller!.text, 'changed');
+    await tester.enterText(field, '甲');
+    expect(ModalRoute.of(tester.element(field))!.popDisposition,
+        RoutePopDisposition.pop);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.byType(TypedAnswerRepairScreen), findsNothing);
+
+    await openRepairFromButton(tester);
+    await tester.enterText(field, 'discard this');
+    final repeatBack = tester.widget<BackButton>(back).onPressed!;
+    await tester.tap(back);
+    repeatBack();
+    await tester.pumpAndSettle();
+    expect(find.byType(AlertDialog, skipOffstage: false), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.byType(AlertDialog), findsNothing);
+    expect(tester.widget<TextField>(field).controller!.text, 'discard this');
+    await tester.tap(back);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('放弃编辑'));
+    await tester.pumpAndSettle();
+    expect(find.byType(TypedAnswerRepairScreen), findsNothing);
+    expect(find.byType(QuestionListScreen), findsOneWidget);
+    expect(writes.attempts, isEmpty);
+    expect(loads, [1]);
+    expect(await readPayloadJson(tester, db), originalPayload);
+    expect(await readStandardAnswer(tester, db), originalProjection);
+  });
+
+  testWidgets('back: checkbox edits compare option identities as a set',
+      (tester) async {
+    final (:db, :writes) = await openListRepair(
+      tester,
+      _choiceDraft(answer: ChoiceAnswer(optionIds: ['opt_c', 'opt_a'])),
+    );
+    final originalPayload = await readPayloadJson(tester, db);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.byType(TypedAnswerRepairScreen), findsNothing);
+
+    await openRepairFromButton(tester);
+    final third = _inRepair(find.widgetWithText(CheckboxListTile, 'third'));
+    await tester.tap(third);
+    await tester.pump();
+    await tester.tap(_inRepair(find.byType(BackButton)));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('继续编辑'));
+    await tester.pumpAndSettle();
+    expect(tester.widget<CheckboxListTile>(third).value, isFalse);
+    await tester.tap(third);
+    await tester.tap(_inRepair(find.byType(BackButton)));
+    await tester.pumpAndSettle();
+    expect(find.byType(TypedAnswerRepairScreen), findsNothing);
+    expect(find.byType(QuestionListScreen), findsOneWidget);
+    await openRepairFromButton(tester);
+    await tester.tap(third);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    final discard = find.widgetWithText(FilledButton, '放弃编辑');
+    final repeatDiscard = tester.widget<FilledButton>(discard).onPressed!;
+    await tester.tap(discard);
+    repeatDiscard();
+    await tester.pumpAndSettle();
+    expect(find.byType(TypedAnswerRepairScreen), findsNothing);
+    expect(find.byType(QuestionListScreen), findsOneWidget);
+    expect(writes.attempts, isEmpty);
+    expect(await readPayloadJson(tester, db), originalPayload);
+  });
+
+  testWidgets('back: a pending save owns the route through failure and retry',
+      (tester) async {
+    final loads = <int?>[];
+    final (:db, :writes) = await openListRepair(
+      tester,
+      _contentDraft(answer: ContentAnswer(content: _text('original'))),
+      onLoadFinished: loads.add,
+    );
+    final field = _inRepair(find.byType(TextField));
+    final save = _inRepair(find.widgetWithText(FilledButton, '保存'));
+    final back = _inRepair(find.byType(BackButton));
+    await tester.enterText(field, 'repaired');
+    await tester.pump();
+    await tester.ensureVisible(save);
+    await tester.tap(save);
+    await tester.binding.handlePopRoute();
+    await tester.tap(back);
+    await tester.pump();
+    expect(writes.attempts, hasLength(1));
+    expect(field, findsOneWidget);
+    expect(ModalRoute.of(tester.element(field))!.isCurrent, isTrue);
+    expect(find.byType(AlertDialog), findsNothing);
+    writes.attempts.single.completeError(StateError('synthetic write failure'));
+    await tester.pumpAndSettle();
+    expect(find.text('保存失败，请稍后重试'), findsOneWidget);
+    expect(tester.widget<TextField>(field).controller!.text, 'repaired');
+
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('继续编辑'));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(save);
+    await tester.tap(save);
+    await tester.tap(save);
+    await tester.binding.handlePopRoute();
+    await tester.tap(back);
+    await tester.pump();
+    expect(find.byType(AlertDialog), findsNothing);
+    expect(tester.widget<TextField>(field).readOnly, isTrue);
+    expect(writes.attempts, hasLength(2));
+    expect(loads, [1]);
+    expect(await readStandardAnswer(tester, db), 'original|||Explanation.');
+    writes.attempts.last.complete();
+    await _pumpUntilGone(tester, find.byType(TypedAnswerRepairScreen));
+    await _pumpUntilFound(tester, find.text('repaired'));
+    expect(loads, [1, 1]);
+    expect(await readStandardAnswer(tester, db), 'repaired|||Explanation.');
+    expect(writes.attempts, hasLength(2));
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets(
       'QuestionList: null typed answer opens repair, saves a choice, '
       'and reloads the new answer', (tester) async {
@@ -420,6 +617,7 @@ void main() {
       (tester) async {
     final helper = newFileHelper('p5_ui_wrong.db');
     final repository = QuestionRepository(databaseHelper: helper);
+    final writes = _DelayedAnswerWrites(repository);
     await tester.runAsync(() async {
       await _insertTypedRow(
         await helper.database,
@@ -433,7 +631,7 @@ void main() {
         home: WrongBookPage(
           questionListQuery: repository,
           questionMutationCommand: QuestionMutationCommand(repository),
-          typedAnswerCommand: TypedAnswerCommand(repository),
+          typedAnswerCommand: TypedAnswerCommand(writes),
         ),
       ),
     );
@@ -450,7 +648,27 @@ void main() {
     await tester.pump();
     await tapSave(tester);
 
-    await _pumpUntilGone(tester, find.byType(TypedAnswerRepairScreen));
+    // If another route covers a pending repair, only the repair should
+    // finish. The dialog retains its own result and WrongBook still reloads.
+    final coveringDialog = showDialog<String>(
+      context: tester.element(find.byType(TypedAnswerRepairScreen)),
+      builder: (context) => AlertDialog(actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context, 'dismissed'),
+          child: const Text('Dismiss'),
+        ),
+      ]),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+    writes.attempts.single.complete();
+    await _pumpUntilGone(
+      tester,
+      find.byType(TypedAnswerRepairScreen, skipOffstage: false),
+    );
+    await tester.tap(find.text('Dismiss'));
+    await _pumpUntilGone(tester, find.byType(AlertDialog));
+    expect(await coveringDialog, 'dismissed');
     await _pumpUntilFound(
       tester,
       find.text('丙'),
@@ -914,6 +1132,7 @@ void main() {
       (tester) async {
     final helper = newFileHelper('p5_ui_noop.db');
     final repository = QuestionRepository(databaseHelper: helper);
+    final writes = _DelayedAnswerWrites(repository);
     await tester.runAsync(() async {
       await _insertTypedRow(
         await helper.database,
@@ -930,7 +1149,7 @@ void main() {
           bankName: _bankName,
           questionListQuery: repository,
           questionMutationPersistence: repository,
-          typedAnswerPersistence: repository,
+          typedAnswerPersistence: writes,
         ),
       ),
     );
@@ -941,7 +1160,19 @@ void main() {
     // as a TextNode instead of being re-parsed as math.
     final field = tester.widget<TextField>(_inRepair(find.byType(TextField)));
     expect(field.controller!.text, r'\$x\$');
-    await tapSave(tester);
+    final save = _inRepair(find.widgetWithText(FilledButton, '保存'));
+    await tester.ensureVisible(save);
+    // Back may arrive before the first frame of an unchanged answer's save.
+    await tester.tap(save);
+    await tester.binding.handlePopRoute();
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(find.byType(TypedAnswerRepairScreen), findsOneWidget);
+    expect(
+        ModalRoute.of(tester.element(find.byType(TypedAnswerRepairScreen)))!
+            .isCurrent,
+        isTrue);
+    expect(find.byType(AlertDialog), findsNothing);
+    writes.attempts.single.complete();
 
     await _pumpUntilGone(tester, find.byType(TypedAnswerRepairScreen));
     final typed = (await tester.runAsync(
@@ -1057,6 +1288,11 @@ void main() {
     expect(await tester.runAsync(() => _standardAnswer(db, _storageId)),
         standardBefore);
     expect(find.byType(TypedAnswerRepairScreen), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.byType(AlertDialog), findsNothing);
+    expect(find.byType(TypedAnswerRepairScreen), findsNothing);
+    expect(find.byType(QuestionListScreen), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 
