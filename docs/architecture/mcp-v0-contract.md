@@ -388,6 +388,9 @@ Envelope rules:
 Cursor rules:
 
 - cursors are opaque application tokens;
+- bank catalog pagination continues after the last item's exact stored name
+  in SQLite BINARY order. Distinct names with the same display spelling each
+  retain their own place, folder and counts.
 - an empty `items` array marks the end of a page sequence;
 - no SQL `OFFSET` may back a cursor;
 - no cursor or page ordering is guaranteed across app rebuilds or upgrades;

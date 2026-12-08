@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:typed_data';
 
 import '../../application/import/snapshot_import.dart';
 import '../../application/import_review/typed_review_snapshot.dart';
@@ -55,6 +56,47 @@ part 'snapshot_import_repository.dart';
 
 const String _globalWrongBookBankName = '🔥 全局错题本';
 const String _uncategorizedFolderName = '📁 未分类题库';
+
+/// Raw SQLite TEXT uses the database encoding. Passing the key as a BLOB
+/// avoids text bridges that strip a BOM or truncate an embedded NUL.
+enum _BankNameEncoding {
+  utf8Text(null),
+  utf16le(Endian.little),
+  utf16be(Endian.big);
+
+  const _BankNameEncoding(this.endian);
+  final Endian? endian;
+
+  static Future<_BankNameEncoding> read(Database db) async {
+    final rows = await db.rawQuery('PRAGMA encoding');
+    return switch (rows.single['encoding']) {
+      'UTF-8' => utf8Text,
+      'UTF-16le' => utf16le,
+      'UTF-16be' => utf16be,
+      _ => throw const FormatException('Unknown database encoding'),
+    };
+  }
+
+  Uint8List encode(String name) {
+    final order = endian;
+    if (order == null) return utf8.encode(name);
+    final bytes = ByteData(name.length * 2);
+    for (var i = 0; i < name.length; i++) {
+      bytes.setUint16(i * 2, name.codeUnitAt(i), order);
+    }
+    return bytes.buffer.asUint8List();
+  }
+
+  String decode(Uint8List bytes) {
+    final order = endian;
+    // Dart's UTF-8 decoder drops one leading BOM. Give it a neutral prefix.
+    if (order == null) return utf8.decode([0x20, ...bytes]).substring(1);
+    final data = ByteData.sublistView(bytes);
+    return String.fromCharCodes([
+      for (var i = 0; i < bytes.length; i += 2) data.getUint16(i, order),
+    ]);
+  }
+}
 
 /// Keep SQLite values private and bind them with the same storage classes as
 /// the ORDER BY expressions. Historical review metrics can be fractional or
@@ -1332,11 +1374,14 @@ class QuestionRepository
     required int nowUnixSeconds,
     required int limit,
     String? afterBankName,
-  }) async {
-    final rows = await _studyQueryRows((db) {
-      return db.rawQuery(
+  }) {
+    return _studyQuery((db) async {
+      late final encoding = _BankNameEncoding.read(db);
+      final rows = await db.rawQuery(
         '''
         SELECT q.bank_name,
+               CASE WHEN length(CAST(q.bank_name AS BLOB)) <= ${OpaqueCursor.maxEncodedLength * 2}
+                    THEN CAST(q.bank_name AS BLOB) END AS bank_key,
                COALESCE(bf.folder_name, ?) AS folder_name,
                COUNT(q.id) AS question_count,
                COALESCE(SUM(CASE WHEN rs.next_review_time <= ? THEN 1 ELSE 0 END), 0) AS due_count,
@@ -1344,21 +1389,28 @@ class QuestionRepository
         FROM questions q
         LEFT JOIN bank_folders bf ON bf.bank_name = q.bank_name
         LEFT JOIN review_states rs ON rs.question_id = q.id
-        WHERE (? IS NULL OR q.bank_name > ?)
+        ${afterBankName == null ? '' : "WHERE q.bank_name COLLATE BINARY > ('' || ?)"}
         GROUP BY q.bank_name, bf.folder_name
-        ORDER BY q.bank_name ASC
+        ORDER BY q.bank_name COLLATE BINARY ASC
         LIMIT ?
       ''',
         <Object?>[
           _uncategorizedFolderName,
           nowUnixSeconds,
-          afterBankName,
-          afterBankName,
+          if (afterBankName != null) (await encoding).encode(afterBankName),
           limit + 1,
         ],
       );
+      String? nextKey;
+      if (rows.length > limit) {
+        // A representable token needs at most two database bytes per encoded
+        // character (UTF-16). Avoid doubling large display rows on native cursors.
+        final bytes = rows[limit - 1]['bank_key'] as Uint8List?;
+        if (bytes == null) throw const FormatException('Oversized bank key');
+        nextKey = (await encoding).decode(bytes);
+      }
+      return _bankPageFromRows(rows, limit, nextKey);
     });
-    return _bankPageFromRows(rows, limit);
   }
 
   @override
@@ -1371,7 +1423,7 @@ class QuestionRepository
     String? afterId,
   }) async {
     final pattern = '%${_escapeLikePattern(query)}%';
-    final rows = await _studyQueryRows((db) {
+    final rows = await _studyQuery((db) {
       return db.rawQuery(
         '''
         SELECT q.*, r.state, r.difficulty, r.stability, r.reps,
@@ -1408,7 +1460,7 @@ class QuestionRepository
     String questionId, {
     required int nowUnixSeconds,
   }) async {
-    final rows = await _studyQueryRows((db) {
+    final rows = await _studyQuery((db) {
       return db.rawQuery(
         '''
         SELECT q.*, r.state, r.difficulty, r.stability, r.reps,
@@ -1437,7 +1489,7 @@ class QuestionRepository
     int? afterLastLapseTime,
     String? afterId,
   }) async {
-    final rows = await _studyQueryRows((db) {
+    final rows = await _studyQuery((db) {
       return db.rawQuery(
         '''
         SELECT q.*, r.state, r.difficulty, r.stability, r.reps,
@@ -1471,8 +1523,8 @@ class QuestionRepository
   /// Runs one study query with the fixed boundary failure mapping. Only
   /// [StudyQueryRepositoryException] and [DatabaseException] are translated;
   /// mapper corruption is mapped by [_decodeJoinedForStudy] inside the query.
-  Future<List<Map<String, Object?>>> _studyQueryRows(
-    Future<List<Map<String, Object?>>> Function(Database db) query,
+  Future<T> _studyQuery<T>(
+    Future<T> Function(Database db) query,
   ) async {
     try {
       final db = await _databaseHelper.database;
@@ -1493,8 +1545,8 @@ class QuestionRepository
   StudyPage<QuestionBankSummary> _bankPageFromRows(
     List<Map<String, Object?>> rows,
     int limit,
+    String? nextKey,
   ) {
-    final hasMore = rows.length > limit;
     final items = rows.take(limit).map((row) {
       return QuestionBankSummary(
         bankName: row['bank_name']! as String,
@@ -1504,7 +1556,7 @@ class QuestionRepository
         masteredCount: (row['mastered_count'] as num?)?.toInt() ?? 0,
       );
     }).toList(growable: false);
-    return StudyPage(items: items, hasMore: hasMore);
+    return StudyPage.byTextKey(items: items, nextTextKey: nextKey);
   }
 
   StudyPage<StudyQuestionRead> _studyPageFromRows(

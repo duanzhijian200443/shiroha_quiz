@@ -41,6 +41,35 @@ void _expectMembershipReads(
 void _unclassifiedAssetCases(
     U1WorkspaceFacade Function(StudyQuestionQueryPort) withCatalog) {
   _exactMembershipKeyCases();
+  test('all 101 catalog banks survive a BOM-prefixed page boundary', () async {
+    await _openObservedDatabase((_) {});
+    final db = await DatabaseHelper.instance.database;
+    final ordinary = [
+      for (var i = 0; i < 99; i++) 'a${i.toString().padLeft(3, '0')}',
+    ];
+    final names = [...ordinary, '\uFEFFA', '\uFEFFB'];
+    final display = [...ordinary, 'A', 'B'];
+    final writes = db.batch();
+    for (var i = 0; i < names.length; i++) {
+      writes.insert('questions', {
+        'id': 'q-$i',
+        'type': 0,
+        'content': 'Synthetic',
+        'standard_answer': 'A',
+        'created_at': 1,
+        'bank_name': names[i],
+      });
+      writes.insert(
+          'bank_folders', {'bank_name': names[i], 'folder_name': 'f$i'});
+    }
+    await writes.commit(noResult: true);
+    final result =
+        await withCatalog(QuestionRepository()).getUnclassifiedAssets();
+    expect(result.banks.map(_bankFields), [
+      for (var i = 0; i < names.length; i++) (display[i], 'f$i', 1, 0, 0),
+    ]);
+  });
+
   for (final (fileCount, bankCount, fileBatches, bankBatches) in [
     (0, 0, <int>[], <int>[]),
     (256, 256, [256], [256]),
@@ -231,7 +260,8 @@ void _unclassifiedAssetCases(
           throw const StudyQueryRepositoryException(
               StudyQueryRepositoryFailure.unavailable);
         }
-        return StudyPage(items: [catalog[99]], hasMore: true);
+        return StudyPage.byTextKey(
+            items: [catalog[99]], nextTextKey: afterBankName);
       });
       events.clear();
       await expectLater(

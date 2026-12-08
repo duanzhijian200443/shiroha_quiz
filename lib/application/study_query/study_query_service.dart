@@ -70,9 +70,14 @@ final class StudyQueryService {
         afterBankName: afterBankName,
       ),
     );
-    final nextCursor = page.hasMore && page.items.isNotEmpty
-        ? _encodeCursor(_bankCursorKind, <Object>[page.items.last.bankName])
-        : null;
+    OpaqueCursor? nextCursor;
+    if (page.hasMore) {
+      final key = page.nextTextKey;
+      if (key == null) {
+        throw const StudyQueryException(StudyQueryFailure.internalError);
+      }
+      nextCursor = _encodeCursor(_bankCursorKind, <Object>[key]);
+    }
     return BankListPage(items: page.items, nextCursor: nextCursor);
   }
 

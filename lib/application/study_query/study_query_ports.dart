@@ -121,16 +121,24 @@ final class StudyOverviewCounts {
 
 /// Keyset page result. `hasMore` is true only when a following page exists.
 final class StudyPage<T> {
-  const StudyPage({required this.items, required this.hasMore});
+  const StudyPage({required this.items, required this.hasMore})
+      : nextTextKey = null;
+
+  const StudyPage.byTextKey({required this.items, required this.nextTextKey})
+      : hasMore = nextTextKey != null;
 
   final List<T> items;
   final bool hasMore;
+
+  /// Exact ordering text for queries whose displayed item can lose spelling.
+  /// Required on a bank catalog page with a successor.
+  final String? nextTextKey;
 }
 
 /// Read port for question content (bank list, search, detail, weak list).
 abstract interface class StudyQuestionQueryPort {
-  /// Lists banks ordered by bank name. Returns at most `limit` items plus a
-  /// sentinel row signal via [StudyPage.hasMore].
+  /// Lists banks in stored-name order. On a nonterminal page [StudyPage.nextTextKey]
+  /// is the last returned bank's full name for [afterBankName].
   Future<StudyPage<QuestionBankSummary>> listStudyQuestionBanks({
     required int nowUnixSeconds,
     required int limit,
