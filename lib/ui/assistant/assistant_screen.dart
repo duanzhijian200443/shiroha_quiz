@@ -115,6 +115,7 @@ class _AssistantScreenState extends State<AssistantScreen> {
   int _scrollGeneration = 0;
   String? _scrollConversationId;
   int _lastComposerPrefillEpoch = 0;
+  int? _drawerHistoryNavigation;
   AssistantGlobalDrawerScope? _globalDrawer;
 
   @override
@@ -159,6 +160,9 @@ class _AssistantScreenState extends State<AssistantScreen> {
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    if (ModalRoute.isCurrentOf(context) == false) {
+      _drawerHistoryNavigation = null;
+    }
     final prefillScope = AssistantComposerPrefillScope.maybeOf(context);
     final globalDrawer = AssistantGlobalDrawerScope.maybeOf(context);
     if (!identical(globalDrawer, _globalDrawer)) {
@@ -272,9 +276,24 @@ class _AssistantScreenState extends State<AssistantScreen> {
 
   Future<void> _openConversation(String conversationId) async {
     if (widget.showGlobalMenu) Navigator.pop(context);
-    _followLatest = true;
-    await widget.conversationController.openConversation(conversationId);
-    _scheduleScrollToLatest();
+    // Closing this drawer ends its previous navigation. The history tap starts
+    // a new intent that can still be interrupted by leaving the Assistant.
+    final spaces = widget.spacesController;
+    final conversations = widget.conversationController;
+    final intent = _drawerHistoryNavigation = spaces.beginNavigation();
+    final route = ModalRoute.of(context);
+    bool canOpen() =>
+        mounted &&
+        _drawerHistoryNavigation == intent &&
+        widget.conversationController == conversations &&
+        spaces.ownsNavigation(intent) &&
+        route?.isCurrent == true;
+    final opened = await conversations.openConversation(
+      conversationId,
+      canOpen: canOpen,
+    );
+    if (opened && canOpen()) _scheduleScrollToLatest(force: true);
+    if (_drawerHistoryNavigation == intent) _drawerHistoryNavigation = null;
   }
 
   void _drawerFeedback(String message) {

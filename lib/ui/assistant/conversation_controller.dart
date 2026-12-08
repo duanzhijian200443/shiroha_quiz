@@ -79,6 +79,8 @@ final class ConversationController extends ChangeNotifier {
   final Set<String> loadingProjectIds = <String>{};
   final _draftFiles = <String, ConversationFileRef>{};
   final TextEditingController composer = TextEditingController();
+  // Only inactive saved conversations live here. The composer owns the active text.
+  final _unsentTextByConversation = <String, String>{};
   final Set<String> _pendingAttachmentWrites = <String>{};
   bool retrievalApprovedForNextTurn = false;
 
@@ -191,7 +193,7 @@ final class ConversationController extends ChangeNotifier {
   bool get isUpdatingAttachments => _pendingAttachmentWrites
       .contains(activeThread?.conversation.conversationId);
   bool get canChangeConversation =>
-      !isSending && !hasActiveTurn && !isMovingConversation;
+      !_disposed && !isSending && !hasActiveTurn && !isMovingConversation;
   bool get canRetry =>
       !isSending &&
       !hasActiveTurn &&
@@ -265,6 +267,13 @@ final class ConversationController extends ChangeNotifier {
     }
   }
 
+  void _rememberUnsentText() {
+    final id = activeThread?.conversation.conversationId;
+    if (id != null && composer.text.isNotEmpty) {
+      _unsentTextByConversation[id] = composer.text;
+    }
+  }
+
   bool startNew({ConversationScope? scope}) {
     if (!canChangeConversation) {
       if (isSending || hasActiveTurn) {
@@ -276,8 +285,8 @@ final class ConversationController extends ChangeNotifier {
     _pendingOpen = null;
     _pendingOlderPage = null;
     _selectionRevision++;
+    _rememberUnsentText();
     activeThread = null;
-    composer.clear();
     _threadRevision++;
     draftScope = scope ?? ConversationScope.global();
     _draftFiles.clear();
@@ -285,6 +294,7 @@ final class ConversationController extends ChangeNotifier {
     _clearTurnPresentation(clearRetry: true);
     errorMessage = null;
     statusMessage = null;
+    composer.clear();
     notifyListeners();
     return true;
   }
@@ -391,7 +401,12 @@ final class ConversationController extends ChangeNotifier {
     return true;
   }
 
-  Future<bool> openConversation(String conversationId) async {
+  Future<bool> openConversation(
+    String conversationId, {
+    bool Function()? canOpen,
+  }) async {
+    // A later selection supersedes its predecessor even when admission fails.
+    _pendingOpen = null;
     if (!canChangeConversation) {
       errorMessage = isMovingConversation ? '请等待对话移动完成' : '请先停止当前生成';
       notifyListeners();
@@ -403,6 +418,10 @@ final class ConversationController extends ChangeNotifier {
       return false;
     }
     final request = (conversationId: conversationId, token: Object());
+    bool canPublish() =>
+        _pendingOpen == request &&
+        canChangeConversation &&
+        (canOpen?.call() ?? true);
     _pendingOpen = request;
     _pendingOlderPage = null;
     errorMessage = null;
@@ -411,7 +430,10 @@ final class ConversationController extends ChangeNotifier {
       final loaded = await service.loadConversation(
         conversationId: conversationId,
       );
-      if (_pendingOpen != request || !canChangeConversation) return false;
+      if (!canPublish()) return false;
+      final switching =
+          activeThread?.conversation.conversationId != conversationId;
+      if (switching) _rememberUnsentText();
       _selectionRevision++;
       activeThread = loaded;
       _threadRevision++;
@@ -420,12 +442,19 @@ final class ConversationController extends ChangeNotifier {
       _clearTurnPresentation(clearRetry: true);
       artifacts.restoreConversation(conversationId);
       statusMessage = null;
+      if (switching) {
+        final text = _unsentTextByConversation.remove(conversationId) ?? '';
+        composer.value = TextEditingValue(
+          text: text,
+          selection: TextSelection.collapsed(offset: text.length),
+        );
+      }
       return true;
     } on ConversationException catch (error) {
-      if (_pendingOpen == request) errorMessage = _safeReadError(error.failure);
+      if (canPublish()) errorMessage = _safeReadError(error.failure);
       return false;
     } catch (_) {
-      if (_pendingOpen == request) errorMessage = conversationReadSafeError;
+      if (canPublish()) errorMessage = conversationReadSafeError;
       return false;
     } finally {
       if (_pendingOpen == request) {
@@ -436,6 +465,7 @@ final class ConversationController extends ChangeNotifier {
   }
 
   Future<bool> send(String content) async {
+    if (_disposed) return false;
     if (isSending || hasActiveTurn) {
       errorMessage = _agentFailureMessage(AgentTurnFailure.alreadyRunning);
       notifyListeners();
@@ -464,6 +494,13 @@ final class ConversationController extends ChangeNotifier {
         selectedFiles.map((file) => file.fileId).toList(growable: false);
     final approvedFileIds =
         retrievalApprovedForNextTurn ? fileIds : const <String>[];
+    // A later edit can have the same text as the message being saved.
+    var submittedTextIsCurrent = composer.text == content;
+    void trackComposerEdit() {
+      if (composer.text != content) submittedTextIsCurrent = false;
+    }
+
+    composer.addListener(trackComposerEdit);
     isSending = true;
     errorMessage = null;
     statusMessage = null;
@@ -511,7 +548,7 @@ final class ConversationController extends ChangeNotifier {
         );
       }
       _threadRevision++;
-      if (composer.text == content) composer.clear();
+      if (submittedTextIsCurrent) composer.clear();
       // Clearing the input can synchronously invalidate this scope.
       if (_disposed ||
           activeThread?.conversation.conversationId != saved.conversationId) {
@@ -550,6 +587,7 @@ final class ConversationController extends ChangeNotifier {
       }
       return false;
     } finally {
+      composer.removeListener(trackComposerEdit);
       if (!hasActiveTurn) {
         isSending = false;
         notifyListeners();
@@ -965,6 +1003,7 @@ final class ConversationController extends ChangeNotifier {
   void rejectStudyPlan() => artifacts.rejectStudyPlan();
 
   Future<bool> deleteConversation(String conversationId) async {
+    if (_disposed) return false;
     if (hasActiveTurn || isSending) {
       errorMessage = '请先停止当前生成';
       notifyListeners();
@@ -988,6 +1027,9 @@ final class ConversationController extends ChangeNotifier {
       return false;
     }
 
+    if (_disposed) return true;
+    if (_pendingOpen?.conversationId == conversationId) _pendingOpen = null;
+    _unsentTextByConversation.remove(conversationId);
     artifacts.forgetConversation(conversationId);
     if (_retryConversationId == conversationId) {
       _retryConversationId = null;
@@ -1001,6 +1043,7 @@ final class ConversationController extends ChangeNotifier {
       draftScope = ConversationScope.global();
       _draftFiles.clear();
       retrievalApprovedForNextTurn = false;
+      composer.clear();
     }
 
     await _refreshLists();
@@ -1171,6 +1214,7 @@ final class ConversationController extends ChangeNotifier {
     loadingProjectIds.clear();
     _pendingOpen = null;
     _pendingOlderPage = null;
+    _unsentTextByConversation.clear();
     composer.dispose();
     artifacts.removeListener(_handleArtifactsChanged);
     artifacts.dispose();

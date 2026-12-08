@@ -161,6 +161,7 @@ final class _MemoryConversations extends Fake
   int recentReads = 0;
   int fileReads = 0;
   FutureOr<ConversationThreadSlice>? olderPage;
+  _PendingRead<void>? nextThreadRead;
   _PendingRead<void>? nextRecentRead;
   _PendingRead<List<ConversationFileRef>>? nextFileRead;
 
@@ -170,6 +171,11 @@ final class _MemoryConversations extends Fake
     required int limit,
     int? beforeSequence,
   }) async {
+    if (beforeSequence == null && nextThreadRead != null) {
+      final pending = nextThreadRead!;
+      nextThreadRead = null;
+      await pending.read();
+    }
     if (olderPage case final page?) return page;
     return ConversationThreadSlice(
       conversation: conversations
@@ -983,13 +989,15 @@ void main() {
     Finder key(String name) => find.byKey(ValueKey(name));
 
     Future<_SpaceRouteObserver> pumpShell(WidgetTester tester,
-        {bool mobile = false, bool main = false}) async {
+        {bool mobile = false,
+        bool main = false,
+        ConversationService? conversationService}) async {
       await tester.binding.setSurfaceSize(
           mobile ? const Size(390, 844) : const Size(1300, 900));
       addTearDown(() => tester.binding.setSurfaceSize(null));
       final observer = _SpaceRouteObserver();
       final ports = _UnusedMainPorts();
-      final service = _conversationService();
+      final service = conversationService ?? _conversationService();
       final settings = _agentSettingsService();
       await tester.pumpWidget(MaterialApp(
         theme: AppTheme.lightTheme,
@@ -1024,6 +1032,113 @@ void main() {
     Future<void> openDrawer(WidgetTester tester) async {
       await tester.tap(key('u1-ux0-open-drawer'));
       await tester.pumpAndSettle();
+    }
+
+    for (final (mobile, destination, readFails) in [
+      (false, 'Library', false),
+      (false, 'Library', true),
+      (false, 'file detail', false),
+      (false, 'Today', false),
+      (true, 'Library', false),
+      (true, 'Today', false),
+      (true, 'scope picker', false),
+      (true, 'conversation', false),
+    ]) {
+      testWidgets(
+          'pending history after navigation to $destination (mobile=$mobile, failure=$readFails)',
+          (tester) async {
+        final repo = _MemoryConversations();
+        final service = _conversationService(repo: repo);
+        final history = await service.startWithUserMessage(
+            scope: ConversationScope.global(), content: 'saved history');
+        await pumpShell(tester,
+            main: true, mobile: mobile, conversationService: service);
+        final controller = tester
+            .widget<AssistantScreen>(find.byType(AssistantScreen))
+            .conversationController;
+        await controller.refreshAttachableFiles();
+        await controller.toggleFile('file-notes');
+        controller.setRetrievalApproval(true);
+        final composer = key('u1-ux0-composer');
+        await tester.enterText(composer, 'current temporary draft');
+        final visit = controller.selectionRevision;
+        if (destination == 'file detail') {
+          await tester.tap(key('u1-ux01-open-file-library'));
+          await tester.pumpAndSettle();
+        }
+        if (mobile) await openDrawer(tester);
+        final read = repo.nextThreadRead = _PendingRead<void>();
+        await tester.tap(key('c0-recent-conversation-test'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
+        expect(read.started.isCompleted, isTrue);
+        final navBar = find.byType(BottomNavigationBar);
+        if (destination == 'Library') {
+          if (mobile) {
+            await tester.tap(key('u1-ux0-open-drawer'));
+            // The main scaffold starts the drawer from a post-frame callback.
+            await tester.pump();
+            await tester.pump();
+            await tester.pump(const Duration(milliseconds: 400));
+          }
+          await tester.tap(key('u1-ux01-open-file-library').hitTestable());
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 400));
+          expect(find.byType(FileLibraryWorkspace), findsOneWidget);
+        } else if (destination == 'file detail') {
+          await tester.tap(key('u1-ux01-file-file-notes'));
+          await tester.pumpAndSettle();
+          expect(find.text('文件详情'), findsOneWidget);
+          await tester.pageBack();
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 400));
+        } else if (destination == 'Today') {
+          await tester
+              .tap(find.descendant(of: navBar, matching: find.text('今日')));
+          await tester.pump();
+        } else if (destination == 'scope picker') {
+          await tester.tap(key('u1-ux0-space-selector'));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 400));
+          await tester.tap(key('assistant-scope-$a'));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 400));
+          expect(controller.currentScope, ConversationScope.learningSpace(a));
+        }
+        if (readFails) {
+          read.result.completeError(StateError('abandoned history'));
+        } else {
+          read.result.complete();
+        }
+        await tester.pumpAndSettle();
+        if (destination == 'Library' || destination == 'file detail') {
+          expect(find.byType(FileLibraryWorkspace), findsOneWidget);
+          if (mobile) {
+            await tester.pageBack();
+          } else {
+            await tester.tap(key('u1-workspace-return-assistant'));
+          }
+        } else if (destination == 'Today') {
+          await tester
+              .tap(find.descendant(of: navBar, matching: find.text('助手')));
+        }
+        await tester.pumpAndSettle();
+        final input = tester.widget<TextField>(composer).controller!.text;
+        if (destination == 'conversation') {
+          expect(controller.activeThread!.conversation, history.conversation);
+          expect(input, isEmpty);
+          expect(controller.selectedFiles, isEmpty);
+          expect(controller.retrievalApprovedForNextTurn, isFalse);
+        } else {
+          expect(controller.isDraft, isTrue);
+          expect(controller.selectionRevision, visit);
+          expect(input, 'current temporary draft');
+          expect(controller.selectedFiles.single.fileId, 'file-notes');
+          expect(controller.retrievalApprovedForNextTurn, isTrue);
+        }
+        expect(controller.errorMessage, isNull);
+        expect(repo.messages, hasLength(1));
+      });
     }
 
     Future<void> openFromMenu(WidgetTester tester, String id) async {
@@ -1784,6 +1899,72 @@ void main() {
       await tester.pumpAndSettle();
       expect(tester.widget<TextField>(composer).controller!.text, isEmpty);
     });
+  });
+
+  testWidgets('sidebar restores unsent text for each saved conversation',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1300, 800));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final repo = _MemoryConversations();
+    final turn = _UiTurnHarness();
+    final ids = ['A', 'B'];
+    var nextMessage = 0;
+    final service = ConversationService(
+      repository: repo,
+      conversationIdFactory: () => ids.removeAt(0),
+      messageIdFactory: () => 'message-${++nextMessage}',
+    );
+    for (final scope in [
+      ConversationScope.global(),
+      ConversationScope.learningSpace('project-deep'),
+    ]) {
+      await service.startWithUserMessage(scope: scope, content: 'Same title');
+    }
+    await tester.pumpWidget(MaterialApp(
+      home: AssistantWorkspaceShell(
+        facade: _facade(),
+        conversationService: service,
+        agentSettingsService: _agentSettingsService(),
+        startAgentTurn: turn.start,
+      ),
+    ));
+    await tester.pumpAndSettle();
+    final composer = find.byKey(const ValueKey('u1-ux0-composer'));
+    final controller = tester
+        .widget<AssistantScreen>(find.byType(AssistantScreen))
+        .conversationController;
+    Future<void> open(String id, String expectedText) async {
+      await tester.tap(find.byKey(ValueKey('c0-recent-$id')));
+      await tester.pumpAndSettle();
+      expect(controller.activeThread!.conversation.conversationId, id);
+      expect(tester.widget<TextField>(composer).controller!.text, expectedText);
+    }
+
+    const textA = '  first line\nsecond line  ';
+    await open('A', '');
+    await tester.enterText(composer, textA);
+    await open('B', '');
+    await tester.enterText(composer, 'question for B');
+    await open('A', textA);
+    await tester.tap(find.byKey(const ValueKey('u1-ux01-new-conversation')));
+    await tester.pumpAndSettle();
+    expect(tester.widget<TextField>(composer).controller!.text, isEmpty);
+    await tester.enterText(composer, 'temporary question');
+    await open('A', textA);
+    await open('B', 'question for B');
+    expect(repo.messages, hasLength(2));
+    await tester.tap(find.byKey(const ValueKey('u1-ux0-send')));
+    await tester.pump();
+    expect(repo.messages, hasLength(3));
+    expect((repo.messages.last.conversationId, repo.messages.last.content),
+        ('B', 'question for B'));
+    final reply = await service.appendAssistantMessage(
+        conversationId: 'B', content: 'synthetic reply');
+    turn.complete(AgentTurnSuccess(assistantMessage: reply.message));
+    await _pumpProjectedSuccess(tester, controller,
+        count: 3, lastMessageId: reply.message.messageId);
+    await open('A', textA);
+    await open('B', '');
   });
 
   for (final (scopeChanged, visit) in [

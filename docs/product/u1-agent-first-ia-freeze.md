@@ -306,6 +306,20 @@ ConversationScope
 - Clicking New Conversation creates only a transient draft. The first valid
   User Message atomically persists the Conversation, Message, and selected File
   relations.
+- Within an open Assistant workspace, each saved Conversation keeps its own
+  unsent text. A successful history switch restores the destination's text,
+  including an empty input. Edits made while opening stay with the outgoing
+  Conversation. A later history selection supersedes an earlier read even if
+  the new selection is blocked by an attachment edit. A history tap in the
+  compact drawer continues on the Assistant page after the drawer closes.
+  Leaving the initiating route, opening another workspace destination or
+  switching away from the Assistant tab cancels a pending history selection.
+  A failed or superseded open preserves the current text, attachments and
+  per-turn file approval. Only the current open can report a read failure.
+  New Conversation starts with an empty input. Text from a transient draft is
+  discarded when the user starts another draft or successfully opens history.
+  Deleting a Conversation discards its unsent text. Closing the workspace
+  discards all unsent text.
 - The Assistant loads recent conversations independently at startup and on
   history retry. Opening the attachment picker reads the 100 most recent
   Files once for that opening. If the read is slow or fails, recent
@@ -319,6 +333,8 @@ ConversationScope
 - A send binds its draft or persisted Conversation, scope, attachments and
   per-turn file approval when the user presses Send. From the settings check
   through generation, the header and Sidebar keep that selection fixed.
+  Saving the User Message clears the submitted input. Any later text edit
+  stays in the composer. A settings or write failure preserves the input.
   An accepted send supersedes outstanding history opens, including after a
   configuration failure. For a persisted Conversation, sending waits for the
   user's attachment edits to finish before accepting another click.
