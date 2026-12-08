@@ -238,6 +238,16 @@ for projection. Name search filters the files in the selected view. All,
 Unclassified, individual folders and the Learning Space file picker retain
 their complete candidate sets.
 
+The File Library’s “＋ → 上传文件” picker accepts one or more files. The workspace
+submits files in picker order through the existing single-file ingestion action.
+Each success creates a separate unclassified file, even when names match. A
+missing path or failed ingestion counts as one failure, and processing continues
+with the next file. If any files were added, the live owner refreshes the current
+view once at the end. For multiple files, feedback gives the number added and
+the number that failed. Cancelling closes the picker without writing or
+refreshing. Disposing the owner lets an already submitted file finish and stops
+further submissions, refreshes and feedback for that selection.
+
 File detail reads the summaries of the file's linked Learning Spaces in one
 SQLite statement, with the list's ordering and full relation counts. Matching
 preserves the case-sensitive Project IDs exposed by SQLite text decoding,

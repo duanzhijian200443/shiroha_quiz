@@ -658,18 +658,44 @@ class FileLibraryController extends ChangeNotifier {
     required String externalPath,
     required String displayName,
   }) async {
-    if (_disposed) return false;
-    try {
-      await facade.ingestSelectedFile(
-        externalPath: externalPath,
-        displayName: displayName,
-      );
-      await load();
-      return true;
-    } catch (_) {
-      _reportActionError('无法添加文件，请确认文件可读取后重试');
-      return false;
+    final outcome =
+        await ingestFiles([(path: externalPath, name: displayName)]);
+    return outcome.added == 1;
+  }
+
+  Future<({int added, String message})> ingestFiles(
+    Iterable<({String? path, String name})> selection,
+  ) async {
+    var added = 0;
+    var failed = 0;
+    String? ingestionError;
+    for (final file in selection) {
+      if (_disposed) break;
+      final path = file.path;
+      if (path == null || path.trim().isEmpty) {
+        failed++;
+        continue;
+      }
+      try {
+        await facade.ingestSelectedFile(
+            externalPath: path, displayName: file.name);
+        added++;
+      } catch (_) {
+        ingestionError = '无法添加文件，请确认文件可读取后重试';
+        failed++;
+      }
     }
+    final message = switch ((added, failed)) {
+      (1, 0) => '文件已添加到“未分类”',
+      (0, 1) => ingestionError ?? '无法读取所选文件',
+      _ => '已添加 $added 个文件，失败 $failed 个',
+    };
+    if (added > 0 && !_disposed) {
+      await load();
+    } else if (ingestionError != null) {
+      _reportActionError(message);
+    }
+    return (added: added, message: message);
   }
 
   Future<void> setProjectRelation({

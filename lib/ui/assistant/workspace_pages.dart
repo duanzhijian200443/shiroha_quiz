@@ -20,23 +20,13 @@ class FileLibraryWorkspace extends StatelessWidget {
 
   Future<void> _addFile(BuildContext context) async {
     final result = await (pickFile?.call() ??
-        FilePicker.platform.pickFiles(allowMultiple: false));
+        FilePicker.platform.pickFiles(allowMultiple: true));
     if (controller.isDisposed || result == null || result.files.isEmpty) return;
-    final selected = result.files.single;
-    final path = selected.path;
-    if (path == null) {
-      if (context.mounted) _feedback(context, '无法读取所选文件');
-      return;
-    }
-    final success = await controller.ingest(
-      externalPath: path,
-      displayName: selected.name,
+    final outcome = await controller.ingestFiles(
+      result.files.map((file) => (path: file.path, name: file.name)),
     );
     if (context.mounted && !controller.isDisposed) {
-      _feedback(
-        context,
-        success ? '文件已添加到“未分类”' : controller.errorMessage!,
-      );
+      _feedback(context, outcome.message);
     }
   }
 
